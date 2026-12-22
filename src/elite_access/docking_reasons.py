@@ -11,7 +11,7 @@ _DOCKING_DENIED_REASONS: dict[str, tuple[str, str]] = {
     'Hostile': ('적대 관계', 'the station is hostile to you'),
     'Offences': ('위반 기록 있음', 'you have outstanding offences'),
     'Distance': ('거리가 너무 멂, 7.5km 이내로 접근', 'too far away, move within 7.5 km'),
-    'ActiveFighter': ('전투기가 출격 중', 'your fighter is still deployed'),
+    'ActiveFighter': ('함재기 미회수', 'your fighter is still deployed'),
     'JumpImminent': ('항공모함 도약 임박', 'the carrier is about to jump'),
     'RestrictedAccess': ('출입 제한', 'access is restricted'),
     'DockOffline': ('도킹 시설 작동 중지', 'the dock is offline'),
