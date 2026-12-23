@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
 
 from elite_access.enhanced_beacon.speech import format_turn_directive
+from elite_access.i18n import use_language
 from elite_access.spatial_beacon import SpatialCompassBeacon
 from native.scaleform.hud.compass_math import (
     cargo_scoop_true_deg,
@@ -62,7 +62,7 @@ class ScoopPathAlignmentTests(unittest.TestCase):
 
     def test_capture_zone_is_spoken_only_when_the_path_reaches_the_scoop(self):
         for lang, inside, outside in (('en', 'in capture zone', 'outside capture zone'), ('ko', '포획 구역', '포획 구역 밖')):
-            with patch.dict('os.environ', {'ELITE_ACCESS_LANG': lang}):
+            with use_language(lang):
                 self.assertTrue(format_compass_direction(snapshot('100m', 2240, 1680)).endswith(inside))
                 self.assertTrue(format_compass_direction(snapshot(*MISS[1])).endswith(outside))
                 # Close enough to centre from far away, but nobody can tell yet whether it will reach.
@@ -72,7 +72,7 @@ class ScoopPathAlignmentTests(unittest.TestCase):
 
     def test_spoken_degrees_are_real_ones(self):
         self.assertAlmostEqual(cargo_scoop_true_deg(16.0), 8.0, places=3)
-        with patch.dict('os.environ', {'ELITE_ACCESS_LANG': 'en'}):
+        with use_language('en'):
             # Recorded: 12.7 m left and 12.4 m below the scoop line at 259 m, 3 degrees each way.
             text = format_turn_directive(snapshot('259m', 1789, 1927), concise=True)
         self.assertEqual(text, 'left 3 degrees, down 3 degrees')
