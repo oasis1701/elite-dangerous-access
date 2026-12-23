@@ -36,7 +36,7 @@ CARGO_SCOOP_REACH_M = 2.2
 # Beyond this range the allowed error widens, because a player cannot hold metres from far away.
 CARGO_SCOOP_REACH_RANGE_M = 100.0
 CARGO_SCOOP_REACH_WIDENING = 0.035
-_SCOOP_DISTANCE_RE = re.compile(r'^\s*([\d,]+(?:\.\d+)?)\s*(km|m)\s*$', re.IGNORECASE)
+_SCOOP_DISTANCE_RE = re.compile(r'^\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(km|m)\s*$', re.IGNORECASE)
 
 
 def cargo_scoop_true_deg(guide_deg: float) -> float:

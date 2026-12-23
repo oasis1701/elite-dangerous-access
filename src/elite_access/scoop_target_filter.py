@@ -21,6 +21,26 @@ MAX_ANGLE_DEG = 25.0
 COLLECTED_GRACE_S = 3.0
 # This close, the direction swings too fast between readings to compare.
 ANGLE_IGNORED_BELOW_M = 30.0
+# Readings arrive many times a second. An older one says nothing about where the canister is now.
+REFERENCE_MAX_AGE_S = 1.5
+
+
+def fresh_scoop_reference(compass_snap: Any, captured_mono: float, now: float) -> Any:
+    """The stored compass reading, or None once it is too old to stand for the canister."""
+    captured = float(captured_mono or 0.0)
+    return compass_snap if captured > 0.0 and now - captured <= REFERENCE_MAX_AGE_S else None
+
+
+def _canister_direction(compass_snap: Any) -> Any:
+    """Real direction (right, forward, up). Readings from the scoop panel use a doubled scale."""
+    if getattr(compass_snap, 'scoop_path_error', None) is None:
+        return getattr(compass_snap, 'vector', None)
+    from native.scaleform.hud.compass_math import cargo_scoop_true_deg
+
+    return (
+        math.tan(math.radians(cargo_scoop_true_deg(compass_snap.azimuth_deg))), 1.0,
+        math.tan(math.radians(cargo_scoop_true_deg(compass_snap.elevation_deg))),
+    )
 
 
 def scoop_target_distance_m(compass_snap: Any) -> float | None:
@@ -59,7 +79,7 @@ def is_scoop_target(collision_snap: Any, compass_snap: Any) -> bool:
         return False
     if target_m <= ANGLE_IGNORED_BELOW_M:
         return True
-    angle = _angle_deg(getattr(collision_snap, 'impact_local_ruf', None), getattr(compass_snap, 'vector', None))
+    angle = _angle_deg(getattr(collision_snap, 'impact_local_ruf', None), _canister_direction(compass_snap))
     return angle is not None and angle <= MAX_ANGLE_DEG
 
 

@@ -10,7 +10,7 @@ from ..enhanced_beacon import (
     ColliderSoundscapeEngine,
     ship_angular_speed_deg_s,
 )
-from ..scoop_target_filter import ScoopTargetFilter
+from ..scoop_target_filter import ScoopTargetFilter, fresh_scoop_reference
 from ..ui import UIProvider
 
 
@@ -139,6 +139,8 @@ class EnhancedBeaconSyncMixin:
                 countdown.reset()
             self._latest_enhanced_solution = None
             self._latest_raw_compass_snap = None
+            self._latest_raw_compass_mono = 0.0
+            self._scoop_filter_beacon = self._scoop_filter_alerts = None
             self._latest_collision_snap = None
             self._latest_collision_snap_mono = 0.0
             self._latest_radar_snap = None
@@ -464,7 +466,9 @@ class EnhancedBeaconSyncMixin:
             fresh_heat = self._fresh_heat_pct()
             if not supercruise_now:
                 self._scoop_filter_beacon = getattr(self, '_scoop_filter_beacon', None) or ScoopTargetFilter()
-                col_snap = self._scoop_filter_beacon.apply(col_snap, raw_cmp, now_m)
+                scoop_ref = compass_snap if compass_snap is not None else fresh_scoop_reference(
+                    raw_cmp, getattr(self, '_latest_raw_compass_mono', 0.0), now_m)
+                col_snap = self._scoop_filter_beacon.apply(col_snap, scoop_ref, now_m)
             solution = router.evaluate(
                 raw_cmp,
                 radar_snap=rad_snap,

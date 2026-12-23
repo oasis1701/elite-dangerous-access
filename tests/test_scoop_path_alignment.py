@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import unittest
 
-from elite_access.enhanced_beacon.speech import format_turn_directive
+from elite_access.enhanced_beacon.models import _clone_compass_snapshot
+from elite_access.enhanced_beacon.speech import TurnCountdownMonitor, format_turn_directive
 from elite_access.i18n import use_language
 from elite_access.spatial_beacon import SpatialCompassBeacon
 from native.scaleform.hud.compass_math import (
@@ -76,6 +77,24 @@ class ScoopPathAlignmentTests(unittest.TestCase):
             # Recorded: 12.7 m left and 12.4 m below the scoop line at 259 m, 3 degrees each way.
             text = format_turn_directive(snapshot('259m', 1789, 1927), concise=True)
         self.assertEqual(text, 'left 3 degrees, down 3 degrees')
+
+    def test_turn_countdown_speaks_real_degrees(self):
+        for lang, expected in (('en', 'Left 8 degrees'), ('ko', '왼쪽으로 8도')):
+            with use_language(lang):
+                monitor, spoken = TurnCountdownMonitor(step_cooldown_s=0.35), []
+                for i, x in enumerate((640, 900, 1000, 1080, 1160)):  # 20 down to 13.5 on the doubled scale
+                    spoken.append(monitor.update(snapshot('300m', x, 1680), now_mono=10.0 + i * 0.5))
+                self.assertIn(expected, [s[0] for s in spoken if s])
+
+    def test_a_detour_drops_the_path_error(self):
+        snap = snapshot(*MISS[0])
+        self.assertIsNotNone(snap.scoop_path_error)
+        self.assertIsNone(_clone_compass_snapshot(snap, (0.5, 0.8, 0.0)).scoop_path_error)
+
+    def test_unreadable_distances_fall_back_to_the_panel(self):
+        for text in (',m', '1,2m', '', '3.2Mm', None):
+            self.assertIsNone(snapshot(text, 2240, 1680).scoop_path_error, text)
+        self.assertIsNotNone(snapshot('1,250m', 2240, 1680).scoop_path_error)
 
     def test_without_a_distance_the_panel_position_still_decides(self):
         snap = snapshot(None, 2240, 1680)

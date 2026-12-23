@@ -1,6 +1,7 @@
 """The canister being scooped must never raise an obstacle warning or a detour."""
 from __future__ import annotations
 
+import math
 import queue
 from threading import Event, RLock, get_ident
 import time
@@ -11,6 +12,7 @@ from elite_access.accessibility import AccessibilityEngine
 from elite_access.enhanced_beacon import EnhancedBeaconRouter
 from elite_access.obstacle_avoidance import FlightTrajectoryRecorder, ObstacleAvoidanceAdvisor
 from elite_access.runtime import ProductWorker
+from elite_access.runtime.radar_compass import RadarCompassMixin
 from elite_access.scoop_target_filter import ScoopTargetFilter, is_scoop_target
 from elite_access.ship_computer_monitor import ShipComputerMonitor
 from native.collision_bridge import CollisionSpatialSnapshot
@@ -71,6 +73,20 @@ class ScoopTargetMatchTests(unittest.TestCase):
         self.assertIsNone(without_scoop_target(None, _canister()))
 
 
+class PanelDirectionTests(unittest.TestCase):
+    def test_panel_angles_are_halved_before_comparing(self):
+        # 20 degrees on the panel's doubled scale is about 10 real degrees to the right.
+        canister = CompassSnapshot(
+            active=True, in_front=True, prev_dir=1, vector=(0.342, 0.94, 0.0), azimuth_deg=20.0, off_axis_deg=20.0,
+            validated=True, source='cargo_scoop', scoop_path_error=9.0, target_distance='100m',
+        )
+        for degrees, fits in ((-12.0, True), (10.0, True), (40.0, False)):
+            a = math.radians(degrees)
+            col = _collision(1, 0, 100.0, (100.0 * math.sin(a), 0.0, 100.0 * math.cos(a)))
+            with self.subTest(degrees=degrees):
+                self.assertEqual(is_scoop_target(col, canister), fits)
+
+
 class JustCollectedTests(unittest.TestCase):
     GONE = _canister(None, active=False)
 
@@ -105,8 +121,14 @@ class ScoopApproachTests(unittest.TestCase):
                 self.assertIs(after.guided_snapshot, cmp_snap)
 
     def test_live_beacon_update_uses_the_filter(self):
-        for cmp_snap, detour in ((_canister('48m'), False), (_canister('48m', source='compass'), True)):
-            with self.subTest(source=cmp_snap.source):
+        stored = _canister('48m')
+        for name, cmp_snap, age, detour in (
+            ('canister', _canister('48m'), 0.0, False),
+            ('ordinary destination', _canister('48m', source='compass'), 0.0, True),
+            ('stored canister, fresh', None, 0.1, False),
+            ('stored canister, scooping given up', None, 5.0, True),
+        ):
+            with self.subTest(name=name):
                 worker = object.__new__(ProductWorker)
                 worker.stop, worker.state = Event(), {}
                 worker.engine = SimpleNamespace(read_state=lambda _sid: None)
@@ -120,7 +142,8 @@ class ScoopApproachTests(unittest.TestCase):
                 worker._owner_thread_id = get_ident()
                 worker._proximity_audio_enabled = False
                 worker._latest_radar_snap = worker._latest_hud_speed_text = worker._latest_enhanced_solution = None
-                worker._latest_raw_compass_snap = None
+                worker._latest_raw_compass_snap = stored
+                worker._latest_raw_compass_mono = time.monotonic() - age
                 worker._latest_collision_snap, worker._latest_collision_snap_mono = PROX, time.monotonic()
                 worker._last_sc_impact_mono = worker._last_fsd_jump_arrival_mono = -1e9
                 worker._escape_align_active = worker._star_blocks_forward_path = False
@@ -133,7 +156,7 @@ class ScoopApproachTests(unittest.TestCase):
                 sol = worker._evaluate_enhanced_beacon(compass_snap=cmp_snap, enqueue_speech=False, from_callback=True)
                 self.assertEqual(sol.detour_active, detour)
 
-    def _spoken(self, col, cmp_snap, *, scoop=True):
+    def _spoken(self, col, cmp_snap, *, scoop=True, age=0.0):
         worker = object.__new__(ProductWorker)
         worker.stop = Event()
         worker.engine = AccessibilityEngine()
@@ -144,6 +167,7 @@ class ScoopApproachTests(unittest.TestCase):
         worker.trajectory_recorder = FlightTrajectoryRecorder()
         worker._collision_samples = queue.SimpleQueue()
         worker._latest_raw_compass_snap = cmp_snap
+        worker._latest_raw_compass_mono = time.monotonic() - age
         worker.state, spoken, records = {}, [], []
         worker.deliver = lambda msgs: spoken.extend(m.key.split(':')[0] for m in msgs)
         worker.record = lambda source, kind, payload: records.append((kind, payload))
@@ -151,6 +175,7 @@ class ScoopApproachTests(unittest.TestCase):
         worker._read_valid_state = {'controls.cargo_scoop': scoop}.get
         worker._collision_samples.put(col)
         worker._poll_collision_monitor()
+        self.worker = worker
         trajectory = [payload for kind, payload in records if kind == 'flight_trajectory']
         return spoken, trajectory
 
@@ -160,6 +185,25 @@ class ScoopApproachTests(unittest.TestCase):
         self.assertEqual(trajectory[0]['impact_state'], 1, 'the log must keep the raw reading')
         self.assertEqual(self._spoken(AHEAD_155, _canister('161m'), scoop=False)[0], ['collision'])
         self.assertEqual(self._spoken(_collision(2, 1, 20.0, (0.0, 0.0, 20.0)), _canister('161m'))[0], ['collision'])
+
+    def test_a_frozen_canister_reading_does_not_hide_an_obstacle(self):
+        # Beacon switched off with the scoop still open: no new readings arrive.
+        self.assertEqual(self._spoken(AHEAD_155, _canister('161m'), age=5.0)[0], ['collision'])
+
+    def test_closing_the_scoop_forgets_the_canister(self):
+        for scoop, forgotten in ((False, True), (None, False)):  # None: the state cannot be read for a moment
+            with self.subTest(scoop=scoop):
+                self._spoken(PROX, _canister('48m'), scoop=scoop)
+                self.assertEqual(self.worker._latest_raw_compass_mono == 0.0, forgotten)
+
+    def test_new_compass_readings_are_timed(self):
+        worker = object.__new__(ProductWorker)
+        worker._latest_raw_compass_mono = 0.0
+        try:
+            RadarCompassMixin._push_effective_compass_to_assists(worker, _canister('48m'))
+        except AttributeError:
+            pass  # the rest needs a full worker
+        self.assertAlmostEqual(worker._latest_raw_compass_mono, time.monotonic(), delta=5.0)
 
 
 if __name__ == '__main__':

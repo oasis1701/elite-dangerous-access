@@ -9,7 +9,7 @@ from ..accessibility import AccessibilityEngine
 from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, resolve_firing_cone_deg
 from ..combat_tactical_monitor import _parse_pct
 from ..proximity_beacon import ProximityAudioBeacon
-from ..scoop_target_filter import ScoopTargetFilter
+from ..scoop_target_filter import ScoopTargetFilter, fresh_scoop_reference
 from ..state_catalog import state_entry_value
 from ..ui import UIProvider
 
@@ -55,7 +55,12 @@ class TacticalMonitorsMixin:
 
         obs_adv = getattr(self, 'obstacle_advisor', None)
         traj_rec = getattr(self, 'trajectory_recorder', None)
-        scoop_open = _val('controls.cargo_scoop') is True and not supercruise_now
+        scoop_state = _val('controls.cargo_scoop')
+        scoop_open = scoop_state is True and not supercruise_now
+        if scoop_state is False:
+            # Closed for certain, not just unreadable for a moment: forget the canister at once.
+            self._latest_raw_compass_mono = 0.0
+            self._scoop_filter_beacon = self._scoop_filter_alerts = None
         latest_snap = None
         samples: list = []
         while not self.stop.is_set() and not col_q.empty():
@@ -71,8 +76,10 @@ class TacticalMonitorsMixin:
                     self.record('native', 'flight_trajectory', trec)
             if scoop_open:
                 self._scoop_filter_alerts = getattr(self, '_scoop_filter_alerts', None) or ScoopTargetFilter()
-                snap = self._scoop_filter_alerts.apply(
-                    snap, getattr(self, '_latest_raw_compass_snap', None), time.monotonic())
+                now_scoop = time.monotonic()
+                snap = self._scoop_filter_alerts.apply(snap, fresh_scoop_reference(
+                    getattr(self, '_latest_raw_compass_snap', None),
+                    getattr(self, '_latest_raw_compass_mono', 0.0), now_scoop), now_scoop)
             latest_snap = snap
             samples.append(snap)
 
