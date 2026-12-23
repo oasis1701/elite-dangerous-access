@@ -35,6 +35,8 @@ from ._spatial_synth import (
 DEFAULT_RADIUS = 2.0
 ALIGN_ENTER_DEG = 6.5
 ALIGN_EXIT_DEG = 9.5
+# Cargo scoop: predicted miss / allowed miss at which a locked beacon starts sounding again.
+SCOOP_PATH_EXIT_ERROR = 1.25
 STALE_TIMEOUT_NS = 2_500_000_000
 SOLID_MAX_GAIN = 0.68
 CHIME_GAIN = 0.68
@@ -577,16 +579,23 @@ class SpatialCompassBeacon:
                 self._pending_chime = False
             else:
                 off_deg = float(getattr(snapshot, 'off_axis_deg', 180.0))
+                lined_up = in_front and off_deg <= self._align_enter_deg
+                drifted = not in_front or off_deg > self._align_exit_deg
+                path_error = getattr(snapshot, 'scoop_path_error', None)
+                if path_error is not None:
+                    # A small angle can still miss the scoop, so a canister is judged by the path.
+                    lined_up = in_front and path_error <= 1.0
+                    drifted = not in_front or path_error > SCOOP_PATH_EXIT_ERROR
                 if self._suppress_lock_chime:
                     # While curving around a collider detour, keep guiding smoothly without
                     # firing the final-destination lock chime prematurely.
                     self._locked_aligned = False
                     self._pending_chime = False
                 elif self._locked_aligned:
-                    if not in_front or off_deg > self._align_exit_deg:
+                    if drifted:
                         self._locked_aligned = False
                 else:
-                    if in_front and off_deg <= self._align_enter_deg:
+                    if lined_up:
                         self._locked_aligned = True
                         if self._context_allows_audio_locked():
                             self._pending_chime = True

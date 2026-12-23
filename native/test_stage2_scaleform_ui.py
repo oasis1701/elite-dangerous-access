@@ -273,7 +273,7 @@ class Part1BilingualAndControlFlowTests(unittest.TestCase):
             self.assertEqual(out_bu, 'behind 142 degrees, left, up 25 degrees')
             out_sc = format_compass_direction(scoop)
             self.assertIn('Cargo scoop, Gold, distance 150m', out_sc)
-            self.assertIn('right 10 degrees, down 5 degrees, outside capture zone, ALIGN SHIP', out_sc)
+            self.assertIn('right 5 degrees, down 3 degrees, outside capture zone, ALIGN SHIP', out_sc)
             self.assertFalse(_HANGUL_RE.search(out_sc))
         with use_language('ko'):
             out_sc_ko = format_compass_direction(scoop)

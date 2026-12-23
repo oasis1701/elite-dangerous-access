@@ -383,6 +383,7 @@ class CompassSnapshot:
     source: str = 'compass'
     scoop_in_range: bool | None = None
     scoop_out_of_cone: bool = False
+    scoop_path_error: float | None = None  # predicted miss / allowed miss; 1 or less is lined up
     scoop_warning: str | None = None
     target_name: str | None = None
     target_distance: str | None = None
@@ -408,6 +409,8 @@ class CompassSnapshot:
             rec['scoop_in_range'] = self.scoop_in_range
         if self.scoop_out_of_cone:
             rec['scoop_out_of_cone'] = True
+        if self.scoop_path_error is not None:
+            rec['scoop_path_error'] = self.scoop_path_error
         if self.scoop_warning is not None:
             rec['scoop_warning'] = self.scoop_warning
         if self.target_name is not None:

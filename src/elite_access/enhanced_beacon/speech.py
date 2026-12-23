@@ -351,7 +351,12 @@ class TurnCountdownMonitor:
                 self._milestone_ref_off = off
                 self._last_step_spoke_mono = now
                 self._last_settled_off = float(milestone)
-                text = self._format_step_callout(milestone, az=az, el=el, in_front=in_front)
+                spoken_deg = milestone
+                if getattr(snapshot, 'scoop_path_error', None) is not None:
+                    from native.scaleform.hud.compass_math import cargo_scoop_true_deg
+
+                    spoken_deg = round(cargo_scoop_true_deg(milestone))
+                text = self._format_step_callout(spoken_deg, az=az, el=el, in_front=in_front)
                 return (text, 46, f'beacon:countdown:{milestone}')
 
         # 2. Settled exact-angle turn directive once steering pauses

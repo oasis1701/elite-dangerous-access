@@ -1,0 +1,88 @@
+"""Scooping: "lined up" has to mean that the canister will reach the scoop."""
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from elite_access.enhanced_beacon.speech import format_turn_directive
+from elite_access.spatial_beacon import SpatialCompassBeacon
+from native.scaleform.hud.compass_math import (
+    cargo_scoop_true_deg,
+    cargo_scoop_vector_from_twips,
+    format_compass_direction,
+)
+from native.scaleform.models import CompassSnapshot
+
+# Panel readings (distance, icon x, icon y) recorded on 4.5.0.2, 2026-12-22. Collected at 18 m/s.
+HIT = (('119m', 2070, 1648), ('101m', 2040, 1643), ('74m', 1969, 1630), ('52m', 1890, 1608),
+       ('38m', 1768, 1583), ('29m', 1633, 1555), ('20m', 1363, 1499))
+# Issue 28, steady heading at 8 m/s, missed. Azimuth and elevation were on the old 16 degree scale.
+MISS = tuple((d, round(2240 + az / 16 * 1280), round(1680 - el / 16 * 720)) for d, az, el in (
+    ('128m', 1.36, -3.89), ('105m', 1.66, -4.27), ('68m', 2.55, -5.76), ('44m', 3.98, -7.18)))
+
+
+def snapshot(distance: str | None, x: int, y: int) -> CompassSnapshot:
+    vec, az, el, off, aligned, in_zone, error = cargo_scoop_vector_from_twips(x, y, distance_text=distance)
+    return CompassSnapshot(
+        active=True, in_front=True, prev_dir=1, raw_x=x, raw_y=y, vector=vec, azimuth_deg=az, elevation_deg=el,
+        off_axis_deg=off, aligned=aligned, validated=True, source='cargo_scoop', scoop_in_range=in_zone,
+        scoop_path_error=error, target_name='Canister', target_distance=distance,
+    )
+
+
+class ScoopPathAlignmentTests(unittest.TestCase):
+    def beacon(self) -> SpatialCompassBeacon:
+        beacon = SpatialCompassBeacon(backend_factory=lambda **_: None, lazy_init=True)
+        self.addCleanup(beacon.close)
+        beacon.set_enabled(True)
+        return beacon
+
+    def test_beacon_stays_locked_on_the_recorded_hit(self):
+        beacon = self.beacon()
+        for reading in HIT:
+            beacon.update_compass(snapshot(*reading))
+            self.assertTrue(beacon.status()['locked_aligned'], reading)
+            self.assertTrue(snapshot(*reading).scoop_in_range or reading[0] in ('119m', '101m', '74m'), reading)
+
+    def test_beacon_keeps_guiding_on_the_recorded_miss(self):
+        beacon = self.beacon()
+        for reading in MISS:
+            snap = snapshot(*reading)
+            beacon.update_compass(snap)
+            self.assertFalse(beacon.status()['locked_aligned'], reading)
+            self.assertFalse(snap.aligned, reading)
+            self.assertFalse(snap.scoop_in_range, reading)
+
+    def test_locked_beacon_sounds_again_when_the_path_starts_to_miss(self):
+        beacon = self.beacon()
+        beacon.update_compass(snapshot('100m', 2240, 1680))
+        self.assertTrue(beacon.status()['locked_aligned'])
+        beacon.update_compass(snapshot(*MISS[-1]))
+        self.assertFalse(beacon.status()['locked_aligned'])
+
+    def test_capture_zone_is_spoken_only_when_the_path_reaches_the_scoop(self):
+        for lang, inside, outside in (('en', 'in capture zone', 'outside capture zone'), ('ko', '포획 구역', '포획 구역 밖')):
+            with patch.dict('os.environ', {'ELITE_ACCESS_LANG': lang}):
+                self.assertTrue(format_compass_direction(snapshot('100m', 2240, 1680)).endswith(inside))
+                self.assertTrue(format_compass_direction(snapshot(*MISS[1])).endswith(outside))
+                # Close enough to centre from far away, but nobody can tell yet whether it will reach.
+                far = snapshot('800m', 2340, 1680)
+                self.assertTrue(far.aligned)
+                self.assertNotIn(inside, format_compass_direction(far))
+
+    def test_spoken_degrees_are_real_ones(self):
+        self.assertAlmostEqual(cargo_scoop_true_deg(16.0), 8.0, places=3)
+        with patch.dict('os.environ', {'ELITE_ACCESS_LANG': 'en'}):
+            # Recorded: 12.7 m left and 12.4 m below the scoop line at 259 m, 3 degrees each way.
+            text = format_turn_directive(snapshot('259m', 1789, 1927), concise=True)
+        self.assertEqual(text, 'left 3 degrees, down 3 degrees')
+
+    def test_without_a_distance_the_panel_position_still_decides(self):
+        snap = snapshot(None, 2240, 1680)
+        self.assertIsNone(snap.scoop_path_error)
+        self.assertTrue(snap.aligned)
+        self.assertTrue(snap.scoop_in_range)
+
+
+if __name__ == '__main__':
+    unittest.main()

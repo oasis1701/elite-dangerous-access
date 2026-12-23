@@ -2180,14 +2180,14 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
 
         # Dead center (2240, 1680) -> aligned + in capture zone
-        vec0, az0, el0, off0, aligned0, zone0 = cargo_scoop_vector_from_twips(2240, 1680)
+        vec0, az0, el0, off0, aligned0, zone0, _err0 = cargo_scoop_vector_from_twips(2240, 1680)
         self.assertEqual(vec0, (0.0, 1.0, 0.0))
         self.assertEqual((az0, el0, off0), (0.0, 0.0, 0.0))
         self.assertTrue(aligned0)
         self.assertTrue(zone0)
 
         # Live observed sample (2465, 1364): slightly right and above center, inside capture zone
-        vec1, az1, el1, off1, aligned1, zone1 = cargo_scoop_vector_from_twips(2465, 1364)
+        vec1, az1, el1, off1, aligned1, zone1, _err1 = cargo_scoop_vector_from_twips(2465, 1364)
         self.assertGreater(vec1[0], 0.0)
         self.assertGreater(vec1[2], 0.0)
         self.assertTrue(zone1)
@@ -2196,7 +2196,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         self.assertAlmostEqual(el1, 7.02, delta=0.1)
 
         # Outside central blue capture box (sx > 1.0)
-        _v2, az2, el2, _off2, aligned2, zone2 = cargo_scoop_vector_from_twips(4000, 1680)
+        _v2, az2, el2, _off2, aligned2, zone2, _err2 = cargo_scoop_vector_from_twips(4000, 1680)
         self.assertFalse(zone2)
         self.assertFalse(aligned2)
         self.assertGreater(az2, 16.0)
@@ -2221,11 +2221,11 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         self.assertEqual(
             format_compass_direction(snap_off),
-            '화물 스쿠프, Food Cartridges, 거리 1.21km, 오른쪽 12도, 아래 8도, 포획 구역 밖, TOO FAST',
+            '화물 스쿠프, Food Cartridges, 거리 1.21km, 오른쪽 6도, 아래 4도, 포획 구역 밖, TOO FAST',
         )
         self.assertEqual(
             format_compass_direction(snap_off, concise=True),
-            '오른쪽 12도, 아래 8도, TOO FAST',
+            '오른쪽 6도, 아래 4도, TOO FAST',
         )
         snap_ooc = CompassSnapshot(
             active=True, in_front=False, prev_dir=3, validated=True,

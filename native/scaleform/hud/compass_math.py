@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from native.scaleform._i18n import _format_degrees, _pick, _t
 from native.scaleform.hud.telemetry_format import format_distance_value
@@ -24,6 +25,40 @@ CARGO_SCOOP_DEFAULT_CENTRAL_WIDTH = 128.0
 CARGO_SCOOP_DEFAULT_CENTRAL_HEIGHT = 72.0
 CARGO_SCOOP_CAPTURE_CONE_DEG = 16.0
 CARGO_SCOOP_ALIGN_ENTER_DEG = 4.0
+
+# The panel is a perspective view from the scoop, and the edge of its central box is 8 degrees off
+# centre (measured on 4.5.0.2 against the ship's position and the radar direction, 1.3 km to 11 m).
+# The 16 degrees above is only a guide scale: it doubles small errors so the beacon can be heard.
+CARGO_SCOOP_BOX_EDGE_TAN = math.tan(math.radians(8.0))
+# Measured passes: 2.1 m and less than 1 m from the scoop centre were collected, and one heading
+# 3.2 m wide at 44 m was missed. The real limit may be a little larger.
+CARGO_SCOOP_REACH_M = 2.2
+# Beyond this range the allowed error widens, because a player cannot hold metres from far away.
+CARGO_SCOOP_REACH_RANGE_M = 100.0
+CARGO_SCOOP_REACH_WIDENING = 0.035
+_SCOOP_DISTANCE_RE = re.compile(r'^\s*([\d,]+(?:\.\d+)?)\s*(km|m)\s*$', re.IGNORECASE)
+
+
+def cargo_scoop_true_deg(guide_deg: float) -> float:
+    """Real angle from the scoop for an angle on the doubled guide scale."""
+    return math.degrees(math.atan(float(guide_deg) / CARGO_SCOOP_CAPTURE_CONE_DEG * CARGO_SCOOP_BOX_EDGE_TAN))
+
+
+def cargo_scoop_path_error(
+    sx: float, sy: float, distance_text: str | None,
+) -> tuple[float, float] | tuple[None, None]:
+    """How far from the scoop the canister will pass if the ship keeps flying where it points.
+
+    ``sx`` and ``sy`` are the icon offsets in half-boxes. Returns ``(metres, metres / allowed)``,
+    so a second value of 1 or less counts as lined up. Without a distance both are ``None``.
+    """
+    match = _SCOOP_DISTANCE_RE.match(distance_text) if isinstance(distance_text, str) else None
+    if match is None:
+        return None, None
+    distance_m = float(match.group(1).replace(',', '')) * (1000.0 if match.group(2).lower() == 'km' else 1.0)
+    miss_m = math.hypot(sx, sy) * CARGO_SCOOP_BOX_EDGE_TAN * distance_m
+    allowed_m = CARGO_SCOOP_REACH_M + max(0.0, distance_m - CARGO_SCOOP_REACH_RANGE_M) * CARGO_SCOOP_REACH_WIDENING
+    return round(miss_m, 2), round(miss_m / allowed_m, 3)
 
 
 def cargo_scoop_exit_vector_from_twips(
@@ -73,10 +108,13 @@ def cargo_scoop_vector_from_twips(
     central_height: float = CARGO_SCOOP_DEFAULT_CENTRAL_HEIGHT,
     cone_deg: float = CARGO_SCOOP_CAPTURE_CONE_DEG,
     align_deg: float = CARGO_SCOOP_ALIGN_ENTER_DEG,
-) -> tuple[tuple[float, float, float], float, float, float, bool, bool]:
+    distance_text: str | None = None,
+) -> tuple[tuple[float, float, float], float, float, float, bool, bool, float | None]:
     """Convert CargoScoop canisterIcon twips (x, y) into a 3D unit vector and capture-zone state.
 
-    Returns ``((vx, vy, vz), azimuth_deg, elevation_deg, off_axis_deg, aligned, in_capture_zone)``.
+    Returns ``((vx, vy, vz), azimuth_deg, elevation_deg, off_axis_deg, aligned, in_capture_zone, path_error)``.
+    With a distance, ``aligned`` and ``in_capture_zone`` say whether the path reaches the scoop. Without
+    one they fall back to the icon's place on the panel.
     """
     center_x = max(1.0, float(width)) * 10.0
     center_y = max(1.0, float(height)) * 10.0
@@ -94,8 +132,14 @@ def cargo_scoop_vector_from_twips(
     azimuth_deg = round(math.degrees(math.atan2(vx, vy)), 2)
     elevation_deg = round(math.degrees(math.asin(max(-1.0, min(1.0, vz)))), 2)
     off_axis_deg = round(math.degrees(math.acos(max(-1.0, min(1.0, vy)))), 2)
-    aligned = bool(in_capture_zone and off_axis_deg <= align_deg)
-    return (round(vx, 4), round(vy, 4), round(vz, 4)), azimuth_deg, elevation_deg, off_axis_deg, aligned, in_capture_zone
+    miss_m, path_error = cargo_scoop_path_error(sx, sy, distance_text)
+    if miss_m is None or path_error is None:
+        aligned = bool(in_capture_zone and off_axis_deg <= align_deg)
+    else:
+        aligned = path_error <= 1.0
+        in_capture_zone = miss_m <= CARGO_SCOOP_REACH_M
+    vec = (round(vx, 4), round(vy, 4), round(vz, 4))
+    return vec, azimuth_deg, elevation_deg, off_axis_deg, aligned, in_capture_zone, path_error
 
 
 def compass_vector_from_twips(
@@ -254,19 +298,19 @@ def format_compass_direction(
             if not concise and snapshot.scoop_in_range is True:
                 body_parts.append(_pick('포획 구역', 'in capture zone'))
         else:
-            az = float(snapshot.azimuth_deg)
-            el = float(snapshot.elevation_deg)
-            az_abs = round(abs(az))
-            el_abs = round(abs(el))
-            if az >= 3.0:
+            az = cargo_scoop_true_deg(snapshot.azimuth_deg)
+            el = cargo_scoop_true_deg(snapshot.elevation_deg)
+            az_abs = max(1, round(abs(az)))
+            el_abs = max(1, round(abs(el)))
+            if az >= 0.5:
                 h_part = _t('오른쪽 {}', 'right {}', _format_degrees(az_abs))
-            elif az <= -3.0:
+            elif az <= -0.5:
                 h_part = _t('왼쪽 {}', 'left {}', _format_degrees(az_abs))
             else:
                 h_part = _pick('좌우 정면', 'centered horizontally')
-            if el >= 3.0:
+            if el >= 0.5:
                 v_part = _t('위 {}', 'up {}', _format_degrees(el_abs))
-            elif el <= -3.0:
+            elif el <= -0.5:
                 v_part = _t('아래 {}', 'down {}', _format_degrees(el_abs))
             else:
                 v_part = _pick('수평', 'level')
