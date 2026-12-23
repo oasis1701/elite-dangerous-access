@@ -1,6 +1,7 @@
 """Thread-safe Enhanced 3D Beacon routing, collider soundscape, and turn countdown mixin."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 import threading
 import time
@@ -105,6 +106,12 @@ class EnhancedBeaconSyncMixin:
             q = getattr(self, '_enhanced_speech_queue', None)
             if q is not None:
                 self._drain_queue(q)
+
+    def _forget_scoop_canister(self) -> None:
+        """Stop ignoring obstacles that fit the last canister. The beacon reads this on another thread."""
+        with getattr(self, '_enhanced_lock', None) or nullcontext():
+            self._latest_raw_compass_mono = 0.0
+            self._scoop_filter_beacon = self._scoop_filter_alerts = None
 
     def _reset_enhanced_beacon_state(
         self,
@@ -465,10 +472,11 @@ class EnhancedBeaconSyncMixin:
             spd_txt = getattr(self, '_latest_hud_speed_text', None)
             fresh_heat = self._fresh_heat_pct()
             if not supercruise_now:
-                self._scoop_filter_beacon = getattr(self, '_scoop_filter_beacon', None) or ScoopTargetFilter()
+                scoop_filter = getattr(self, '_scoop_filter_beacon', None) or ScoopTargetFilter()
+                self._scoop_filter_beacon = scoop_filter
                 scoop_ref = compass_snap if compass_snap is not None else fresh_scoop_reference(
                     raw_cmp, getattr(self, '_latest_raw_compass_mono', 0.0), now_m)
-                col_snap = self._scoop_filter_beacon.apply(col_snap, scoop_ref, now_m)
+                col_snap = scoop_filter.apply(col_snap, scoop_ref, now_m)
             solution = router.evaluate(
                 raw_cmp,
                 radar_snap=rad_snap,

@@ -352,7 +352,11 @@ class TurnCountdownMonitor:
                 self._last_step_spoke_mono = now
                 self._last_settled_off = float(milestone)
                 spoken_deg = milestone
-                if getattr(snapshot, 'scoop_path_error', None) is not None:
+                if (
+                    getattr(snapshot, 'source', None) == 'cargo_scoop'
+                    and not detour_active
+                    and not getattr(snapshot, 'scoop_out_of_cone', False)
+                ):  # the scoop panel's doubled scale, not a detour or a radar direction
                     from native.scaleform.hud.compass_math import cargo_scoop_true_deg
 
                     spoken_deg = round(cargo_scoop_true_deg(milestone))

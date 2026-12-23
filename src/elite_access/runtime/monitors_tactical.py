@@ -22,10 +22,15 @@ class TacticalMonitorsMixin:
 
     def _poll_collision_monitor(self, *, suppress_speech: bool = False) -> None:
         col_q = getattr(self, '_collision_samples', None)
-        if self.engine is None or col_q is None or col_q.empty():
+        if self.engine is None:
             return
-
         _val = self._read_valid_state
+        scoop_state = _val('controls.cargo_scoop')
+        if scoop_state is False:
+            # Closed for certain, not just unreadable for a moment.
+            self._forget_scoop_canister()
+        if col_q is None or col_q.empty():
+            return
 
         docked_now = _val('vehicle.docked') is True
         supercruise_now = _val('flight.supercruise') is True
@@ -55,12 +60,7 @@ class TacticalMonitorsMixin:
 
         obs_adv = getattr(self, 'obstacle_advisor', None)
         traj_rec = getattr(self, 'trajectory_recorder', None)
-        scoop_state = _val('controls.cargo_scoop')
         scoop_open = scoop_state is True and not supercruise_now
-        if scoop_state is False:
-            # Closed for certain, not just unreadable for a moment: forget the canister at once.
-            self._latest_raw_compass_mono = 0.0
-            self._scoop_filter_beacon = self._scoop_filter_alerts = None
         latest_snap = None
         samples: list = []
         while not self.stop.is_set() and not col_q.empty():

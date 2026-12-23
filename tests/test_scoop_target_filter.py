@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import queue
-from threading import Event, RLock, get_ident
+from threading import Event, RLock, Thread, get_ident
 import time
 from types import SimpleNamespace
 import unittest
@@ -62,6 +62,7 @@ class ScoopTargetMatchTests(unittest.TestCase):
             ('something in between', _collision(2, 1, 20.0, (0.0, 0.0, 20.0)), _canister('161m')),
             ('same range, other direction', _collision(1, 0, 155.0, (150.0, 0.0, 40.0)), _canister('161m')),
             ('proximity while the canister is far', PROX, _canister('193m')),
+            ('impact without a distance', _collision(1, 0), _canister('48m')),
             ('impact without a direction', _collision(1, 0, 155.0, None), _canister('161m')),
             ('ordinary destination', PROX, _canister('48m', source='compass')),
             ('nothing to scoop', PROX, _canister('48m', active=False)),
@@ -102,6 +103,8 @@ class JustCollectedTests(unittest.TestCase):
         scoop.apply(PROX, _canister('6m'), 10.0)
         rock = _collision(2, 1, 40.0, (0.0, 0.0, 40.0))
         self.assertIs(scoop.apply(rock, self.GONE, 10.5), rock)
+        impact = _collision(1, 0)
+        self.assertIs(scoop.apply(impact, self.GONE, 10.6), impact)
 
     def test_no_grace_without_a_close_canister(self):
         scoop = ScoopTargetFilter()
@@ -195,6 +198,22 @@ class ScoopApproachTests(unittest.TestCase):
             with self.subTest(scoop=scoop):
                 self._spoken(PROX, _canister('48m'), scoop=scoop)
                 self.assertEqual(self.worker._latest_raw_compass_mono == 0.0, forgotten)
+
+    def test_closing_the_scoop_during_a_beacon_update_is_safe(self):
+        # The main thread clears the filter while the beacon thread is about to use it.
+        worker = object.__new__(ProductWorker)
+        worker.engine, worker._collision_samples = AccessibilityEngine(), queue.SimpleQueue()
+        worker._enhanced_lock, worker._latest_raw_compass_mono = RLock(), 5.0
+        worker._scoop_filter_beacon = worker._scoop_filter_alerts = ScoopTargetFilter()
+        worker._read_valid_state = {'controls.cargo_scoop': False}.get
+        main = Thread(target=worker._poll_collision_monitor, daemon=True)
+        with worker._enhanced_lock:
+            main.start()
+            main.join(0.2)
+            self.assertIsNotNone(worker._scoop_filter_beacon, 'cleared without waiting for the beacon thread')
+        main.join(5.0)
+        self.assertIsNone(worker._scoop_filter_beacon)  # and it works with no collision reading waiting
+        self.assertEqual(worker._latest_raw_compass_mono, 0.0)
 
     def test_new_compass_readings_are_timed(self):
         worker = object.__new__(ProductWorker)

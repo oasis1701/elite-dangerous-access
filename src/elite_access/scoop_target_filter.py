@@ -31,6 +31,11 @@ def fresh_scoop_reference(compass_snap: Any, captured_mono: float, now: float) -
     return compass_snap if captured > 0.0 and now - captured <= REFERENCE_MAX_AGE_S else None
 
 
+def _is_proximity_only(collision_snap: Any) -> bool:
+    """A "something is near" reading. An impact warning is never one, even without a distance."""
+    return not getattr(collision_snap, 'impact_state', 0) and getattr(collision_snap, 'impact_distance_m', None) is None
+
+
 def _canister_direction(compass_snap: Any) -> Any:
     """Real direction (right, forward, up). Readings from the scoop panel use a doubled scale."""
     if getattr(compass_snap, 'scoop_path_error', None) is None:
@@ -74,7 +79,7 @@ def is_scoop_target(collision_snap: Any, compass_snap: Any) -> bool:
         return False
     impact_m = getattr(collision_snap, 'impact_distance_m', None)
     if isinstance(impact_m, bool) or not isinstance(impact_m, (int, float)) or not math.isfinite(impact_m):
-        return target_m <= PROXIMITY_ONLY_MAX_M
+        return _is_proximity_only(collision_snap) and target_m <= PROXIMITY_ONLY_MAX_M
     if abs(impact_m - target_m) > max(DISTANCE_TOLERANCE_M, target_m * DISTANCE_TOLERANCE_RATIO):
         return False
     if target_m <= ANGLE_IGNORED_BELOW_M:
@@ -100,7 +105,7 @@ class ScoopTargetFilter:
         elif not (
             target_m is None
             and now - self._close_match_at <= COLLECTED_GRACE_S
-            and getattr(collision_snap, 'impact_distance_m', None) is None
+            and _is_proximity_only(collision_snap)
         ):
             return collision_snap
         return dataclasses.replace(

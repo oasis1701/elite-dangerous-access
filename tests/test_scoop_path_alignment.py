@@ -79,11 +79,13 @@ class ScoopPathAlignmentTests(unittest.TestCase):
         self.assertEqual(text, 'left 3 degrees, down 3 degrees')
 
     def test_turn_countdown_speaks_real_degrees(self):
-        for lang, expected in (('en', 'Left 8 degrees'), ('ko', '왼쪽으로 8도')):
-            with use_language(lang):
+        for lang, expected, distance in (
+            ('en', 'Left 8 degrees', '300m'), ('ko', '왼쪽으로 8도', '300m'), ('en', 'Left 8 degrees', None),
+        ):
+            with self.subTest(lang=lang, distance=distance), use_language(lang):
                 monitor, spoken = TurnCountdownMonitor(step_cooldown_s=0.35), []
                 for i, x in enumerate((640, 900, 1000, 1080, 1160)):  # 20 down to 13.5 on the doubled scale
-                    spoken.append(monitor.update(snapshot('300m', x, 1680), now_mono=10.0 + i * 0.5))
+                    spoken.append(monitor.update(snapshot(distance, x, 1680), now_mono=10.0 + i * 0.5))
                 self.assertIn(expected, [s[0] for s in spoken if s])
 
     def test_a_detour_drops_the_path_error(self):
