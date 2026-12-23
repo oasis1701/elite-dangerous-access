@@ -11,7 +11,7 @@ from elite_access.accessibility import AccessibilityEngine
 from elite_access.enhanced_beacon import EnhancedBeaconRouter
 from elite_access.obstacle_avoidance import FlightTrajectoryRecorder, ObstacleAvoidanceAdvisor
 from elite_access.runtime import ProductWorker
-from elite_access.scoop_target_filter import is_scoop_target, without_scoop_target
+from elite_access.scoop_target_filter import ScoopTargetFilter, is_scoop_target
 from elite_access.ship_computer_monitor import ShipComputerMonitor
 from native.collision_bridge import CollisionSpatialSnapshot
 from native.scaleform.models import CompassSnapshot
@@ -34,6 +34,10 @@ def _collision(impact=0, proximity=0, distance=None, ruf=None) -> CollisionSpati
 
 PROX = _collision(proximity=1)
 AHEAD_155 = _collision(impact=1, distance=155.4, ruf=(1.0, -8.0, 155.0))
+
+
+def without_scoop_target(col, cmp_snap):
+    return ScoopTargetFilter().apply(col, cmp_snap, 1.0)
 
 
 class ScoopTargetMatchTests(unittest.TestCase):
@@ -63,6 +67,28 @@ class ScoopTargetMatchTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIs(without_scoop_target(col, cmp_snap), col)
         self.assertIsNone(without_scoop_target(None, _canister()))
+
+
+class JustCollectedTests(unittest.TestCase):
+    GONE = _canister(None, active=False)
+
+    def test_leftover_proximity_is_ignored_for_a_moment(self):
+        scoop = ScoopTargetFilter()
+        self.assertEqual(scoop.apply(PROX, _canister('6m'), 10.0).proximity_state, 0)
+        self.assertEqual(scoop.apply(PROX, self.GONE, 11.0).proximity_state, 0)
+        self.assertEqual(scoop.apply(PROX, None, 12.0).proximity_state, 0)
+        self.assertIs(scoop.apply(PROX, self.GONE, 13.5), PROX)
+
+    def test_a_located_object_counts_even_then(self):
+        scoop = ScoopTargetFilter()
+        scoop.apply(PROX, _canister('6m'), 10.0)
+        rock = _collision(2, 1, 40.0, (0.0, 0.0, 40.0))
+        self.assertIs(scoop.apply(rock, self.GONE, 10.5), rock)
+
+    def test_no_grace_without_a_close_canister(self):
+        scoop = ScoopTargetFilter()
+        scoop.apply(AHEAD_155, _canister('161m'), 10.0)
+        self.assertIs(scoop.apply(PROX, self.GONE, 10.5), PROX)
 
 
 class ScoopApproachTests(unittest.TestCase):

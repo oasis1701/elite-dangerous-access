@@ -17,6 +17,8 @@ PROXIMITY_ONLY_MAX_M = 60.0
 DISTANCE_TOLERANCE_M = 25.0
 DISTANCE_TOLERANCE_RATIO = 0.25
 MAX_ANGLE_DEG = 25.0
+# The sensor can keep reporting the canister for about a second after it is collected.
+COLLECTED_GRACE_S = 3.0
 # This close, the direction swings too fast between readings to compare.
 ANGLE_IGNORED_BELOW_M = 30.0
 
@@ -61,11 +63,27 @@ def is_scoop_target(collision_snap: Any, compass_snap: Any) -> bool:
     return angle is not None and angle <= MAX_ANGLE_DEG
 
 
-def without_scoop_target(collision_snap: Any, compass_snap: Any) -> Any:
-    """Return the reading unchanged, or cleared when it is only the canister being scooped."""
-    if not dataclasses.is_dataclass(collision_snap) or not is_scoop_target(collision_snap, compass_snap):
-        return collision_snap
-    return dataclasses.replace(
-        collision_snap, impact_state=0, proximity_state=0, impact_distance_m=None, impact_local_ruf=None,
-        escape_local_ruf=None, escape_direction_code=None,
-    )
+class ScoopTargetFilter:
+    """Clear collision readings that are only the canister being scooped."""
+
+    def __init__(self) -> None:
+        self._close_match_at = float('-inf')
+
+    def apply(self, collision_snap: Any, compass_snap: Any, now: float) -> Any:
+        """Return the reading unchanged, or cleared when it is the canister or was a moment ago."""
+        if not dataclasses.is_dataclass(collision_snap):
+            return collision_snap
+        target_m = scoop_target_distance_m(compass_snap)
+        if is_scoop_target(collision_snap, compass_snap):
+            if target_m is not None and target_m <= PROXIMITY_ONLY_MAX_M:
+                self._close_match_at = now
+        elif not (
+            target_m is None
+            and now - self._close_match_at <= COLLECTED_GRACE_S
+            and getattr(collision_snap, 'impact_distance_m', None) is None
+        ):
+            return collision_snap
+        return dataclasses.replace(
+            collision_snap, impact_state=0, proximity_state=0, impact_distance_m=None, impact_local_ruf=None,
+            escape_local_ruf=None, escape_direction_code=None,
+        )

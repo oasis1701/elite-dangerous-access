@@ -9,7 +9,7 @@ from ..accessibility import AccessibilityEngine
 from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, resolve_firing_cone_deg
 from ..combat_tactical_monitor import _parse_pct
 from ..proximity_beacon import ProximityAudioBeacon
-from ..scoop_target_filter import without_scoop_target
+from ..scoop_target_filter import ScoopTargetFilter
 from ..state_catalog import state_entry_value
 from ..ui import UIProvider
 
@@ -70,7 +70,9 @@ class TacticalMonitorsMixin:
                 if trec is not None:
                     self.record('native', 'flight_trajectory', trec)
             if scoop_open:
-                snap = without_scoop_target(snap, getattr(self, '_latest_raw_compass_snap', None))
+                self._scoop_filter_alerts = getattr(self, '_scoop_filter_alerts', None) or ScoopTargetFilter()
+                snap = self._scoop_filter_alerts.apply(
+                    snap, getattr(self, '_latest_raw_compass_snap', None), time.monotonic())
             latest_snap = snap
             samples.append(snap)
 
