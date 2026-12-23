@@ -1,0 +1,71 @@
+"""Stop the canister the player is scooping from counting as an obstacle.
+
+The game's collision sensor reports the targeted canister like any other object, so a good
+approach used to raise "Obstacle ahead" and turn the beacon away from the canister. A reading
+is dropped only when it fits the canister. Anything else still counts as an obstacle.
+"""
+from __future__ import annotations
+
+import dataclasses
+import math
+from typing import Any
+
+from .flight_monitor import parse_normal_space_distance_km
+
+# Proximity readings carry no position. On recorded passes they began 25 to 50 m from the canister.
+PROXIMITY_ONLY_MAX_M = 60.0
+DISTANCE_TOLERANCE_M = 25.0
+DISTANCE_TOLERANCE_RATIO = 0.25
+MAX_ANGLE_DEG = 25.0
+# This close, the direction swings too fast between readings to compare.
+ANGLE_IGNORED_BELOW_M = 30.0
+
+
+def scoop_target_distance_m(compass_snap: Any) -> float | None:
+    """Distance to the canister on the cargo scoop panel, or None when none is being scooped."""
+    if compass_snap is None or getattr(compass_snap, 'source', None) != 'cargo_scoop':
+        return None
+    if not getattr(compass_snap, 'active', False):
+        return None
+    km = parse_normal_space_distance_km(getattr(compass_snap, 'target_distance', None))
+    return None if km is None else km * 1000.0
+
+
+def _angle_deg(impact_ruf: Any, compass_vector: Any) -> float | None:
+    """Angle between an impact point (right, up, forward) and a compass vector (right, forward, up)."""
+    try:
+        right, up, forward = (float(v) for v in impact_ruf)
+        a = (right, forward, up)
+        b = tuple(float(v) for v in compass_vector)
+        size = math.sqrt(sum(v * v for v in a)) * math.sqrt(sum(v * v for v in b))
+        if len(b) != 3 or not math.isfinite(size) or size <= 1e-6:
+            return None
+        return math.degrees(math.acos(max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b)) / size))))
+    except (TypeError, ValueError):
+        return None
+
+
+def is_scoop_target(collision_snap: Any, compass_snap: Any) -> bool:
+    """Whether a collision reading fits the canister being scooped."""
+    target_m = scoop_target_distance_m(compass_snap)
+    if collision_snap is None or target_m is None:
+        return False
+    impact_m = getattr(collision_snap, 'impact_distance_m', None)
+    if isinstance(impact_m, bool) or not isinstance(impact_m, (int, float)) or not math.isfinite(impact_m):
+        return target_m <= PROXIMITY_ONLY_MAX_M
+    if abs(impact_m - target_m) > max(DISTANCE_TOLERANCE_M, target_m * DISTANCE_TOLERANCE_RATIO):
+        return False
+    if target_m <= ANGLE_IGNORED_BELOW_M:
+        return True
+    angle = _angle_deg(getattr(collision_snap, 'impact_local_ruf', None), getattr(compass_snap, 'vector', None))
+    return angle is not None and angle <= MAX_ANGLE_DEG
+
+
+def without_scoop_target(collision_snap: Any, compass_snap: Any) -> Any:
+    """Return the reading unchanged, or cleared when it is only the canister being scooped."""
+    if not dataclasses.is_dataclass(collision_snap) or not is_scoop_target(collision_snap, compass_snap):
+        return collision_snap
+    return dataclasses.replace(
+        collision_snap, impact_state=0, proximity_state=0, impact_distance_m=None, impact_local_ruf=None,
+        escape_local_ruf=None, escape_direction_code=None,
+    )

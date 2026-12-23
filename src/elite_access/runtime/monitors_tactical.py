@@ -9,6 +9,7 @@ from ..accessibility import AccessibilityEngine
 from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, resolve_firing_cone_deg
 from ..combat_tactical_monitor import _parse_pct
 from ..proximity_beacon import ProximityAudioBeacon
+from ..scoop_target_filter import without_scoop_target
 from ..state_catalog import state_entry_value
 from ..ui import UIProvider
 
@@ -54,6 +55,7 @@ class TacticalMonitorsMixin:
 
         obs_adv = getattr(self, 'obstacle_advisor', None)
         traj_rec = getattr(self, 'trajectory_recorder', None)
+        scoop_open = _val('controls.cargo_scoop') is True and not supercruise_now
         latest_snap = None
         samples: list = []
         while not self.stop.is_set() and not col_q.empty():
@@ -63,12 +65,14 @@ class TacticalMonitorsMixin:
                 break
             if snap is None:
                 continue
-            latest_snap = snap
-            samples.append(snap)
             if traj_rec is not None:
                 trec = traj_rec.update(snap)
                 if trec is not None:
                     self.record('native', 'flight_trajectory', trec)
+            if scoop_open:
+                snap = without_scoop_target(snap, getattr(self, '_latest_raw_compass_snap', None))
+            latest_snap = snap
+            samples.append(snap)
 
         evasion_audio_live = False
         if latest_snap is not None:
