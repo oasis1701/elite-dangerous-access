@@ -955,6 +955,10 @@ class FlightStateMonitor:
                 if dist_km is not None:
                     dist_m = dist_km * 1000.0
                     if self._scoop_prev_dist_m is not None:
+                        # After a miss the ship moves away again, so the next try needs its distances back.
+                        self._scoop_announced_milestones = {
+                            m for m in self._scoop_announced_milestones if dist_m <= m * 1.1 + 5.0
+                        }
                         crossed = [
                             m for m in CARGO_SCOOP_DISTANCE_MILESTONES_M
                             if m not in self._scoop_announced_milestones
