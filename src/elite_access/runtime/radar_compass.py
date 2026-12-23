@@ -460,7 +460,7 @@ class RadarCompassMixin:
         enqueue_speech: bool = True,
     ) -> None:
         self._latest_raw_compass_snap = effective
-        self._latest_raw_compass_mono = time.monotonic()
+        self._latest_scoop_reference = (effective, time.monotonic())
         flags = getattr(self, '_cached_flight_flags', None)
         if not isinstance(flags, dict):
             flags = {}

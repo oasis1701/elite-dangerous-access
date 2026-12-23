@@ -19,16 +19,22 @@ DISTANCE_TOLERANCE_RATIO = 0.25
 MAX_ANGLE_DEG = 25.0
 # The sensor can keep reporting the canister for about a second after it is collected.
 COLLECTED_GRACE_S = 3.0
-# This close, the direction swings too fast between readings to compare.
+# With the canister ahead and this close, its direction swings too fast between readings to compare.
 ANGLE_IGNORED_BELOW_M = 30.0
+# Impact distances read a little short of the canister's, so anything well beyond it is something else.
+CLOSE_BEYOND_M = 10.0
 # Readings arrive many times a second. An older one says nothing about where the canister is now.
 REFERENCE_MAX_AGE_S = 1.5
 
 
-def fresh_scoop_reference(compass_snap: Any, captured_mono: float, now: float) -> Any:
-    """The stored compass reading, or None once it is too old to stand for the canister."""
-    captured = float(captured_mono or 0.0)
-    return compass_snap if captured > 0.0 and now - captured <= REFERENCE_MAX_AGE_S else None
+def fresh_scoop_reference(stored: tuple[Any, float] | None, now: float) -> Any:
+    """The reading in a stored ``(reading, time)`` pair, or None once it is too old to use."""
+    return stored[0] if stored is not None and now - stored[1] <= REFERENCE_MAX_AGE_S else None
+
+
+def is_scoop_reading(compass_snap: Any) -> bool:
+    """Whether a compass reading is about a canister on the cargo scoop panel."""
+    return getattr(compass_snap, 'source', None) == 'cargo_scoop'
 
 
 def _is_proximity_only(collision_snap: Any) -> bool:
@@ -50,9 +56,7 @@ def _canister_direction(compass_snap: Any) -> Any:
 
 def scoop_target_distance_m(compass_snap: Any) -> float | None:
     """Distance to the canister on the cargo scoop panel, or None when none is being scooped."""
-    if compass_snap is None or getattr(compass_snap, 'source', None) != 'cargo_scoop':
-        return None
-    if not getattr(compass_snap, 'active', False):
+    if not is_scoop_reading(compass_snap) or not getattr(compass_snap, 'active', False):
         return None
     km = parse_normal_space_distance_km(getattr(compass_snap, 'target_distance', None))
     return None if km is None else km * 1000.0
@@ -82,9 +86,15 @@ def is_scoop_target(collision_snap: Any, compass_snap: Any) -> bool:
         return _is_proximity_only(collision_snap) and target_m <= PROXIMITY_ONLY_MAX_M
     if abs(impact_m - target_m) > max(DISTANCE_TOLERANCE_M, target_m * DISTANCE_TOLERANCE_RATIO):
         return False
-    if target_m <= ANGLE_IGNORED_BELOW_M:
+    impact_ruf = getattr(collision_snap, 'impact_local_ruf', None)
+    if (
+        target_m <= ANGLE_IGNORED_BELOW_M
+        and getattr(compass_snap, 'in_front', False)
+        and impact_ruf is not None
+        and impact_m <= target_m + CLOSE_BEYOND_M
+    ):
         return True
-    angle = _angle_deg(getattr(collision_snap, 'impact_local_ruf', None), _canister_direction(compass_snap))
+    angle = _angle_deg(impact_ruf, _canister_direction(compass_snap))
     return angle is not None and angle <= MAX_ANGLE_DEG
 
 
@@ -99,8 +109,14 @@ class ScoopTargetFilter:
         if not dataclasses.is_dataclass(collision_snap):
             return collision_snap
         target_m = scoop_target_distance_m(compass_snap)
+        close = target_m is not None and target_m <= PROXIMITY_ONLY_MAX_M
+        if _is_proximity_only(collision_snap) and not getattr(collision_snap, 'proximity_state', 0):
+            # Nothing is reported. Only remember that a canister was close.
+            if close:
+                self._close_match_at = now
+            return collision_snap
         if is_scoop_target(collision_snap, compass_snap):
-            if target_m is not None and target_m <= PROXIMITY_ONLY_MAX_M:
+            if close:
                 self._close_match_at = now
         elif not (
             target_m is None

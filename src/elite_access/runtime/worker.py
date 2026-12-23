@@ -178,7 +178,7 @@ class ProductWorker(
         self._enhanced_lock = threading.RLock()
         self._latest_enhanced_solution = None
         self._latest_raw_compass_snap = None
-        self._latest_raw_compass_mono = 0.0
+        self._latest_scoop_reference = None
         self._scoop_filter_beacon = self._scoop_filter_alerts = None
         self._latest_collision_snap = None
         self._latest_collision_snap_mono = 0.0

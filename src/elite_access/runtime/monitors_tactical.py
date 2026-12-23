@@ -26,9 +26,10 @@ class TacticalMonitorsMixin:
             return
         _val = self._read_valid_state
         scoop_state = _val('controls.cargo_scoop')
-        if scoop_state is False:
+        forget_canister = getattr(self, '_forget_scoop_canister', None)
+        if scoop_state is False and callable(forget_canister):
             # Closed for certain, not just unreadable for a moment.
-            self._forget_scoop_canister()
+            forget_canister()
         if col_q is None or col_q.empty():
             return
 
@@ -78,8 +79,7 @@ class TacticalMonitorsMixin:
                 self._scoop_filter_alerts = getattr(self, '_scoop_filter_alerts', None) or ScoopTargetFilter()
                 now_scoop = time.monotonic()
                 snap = self._scoop_filter_alerts.apply(snap, fresh_scoop_reference(
-                    getattr(self, '_latest_raw_compass_snap', None),
-                    getattr(self, '_latest_raw_compass_mono', 0.0), now_scoop), now_scoop)
+                    getattr(self, '_latest_scoop_reference', None), now_scoop), now_scoop)
             latest_snap = snap
             samples.append(snap)
 

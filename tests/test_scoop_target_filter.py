@@ -19,9 +19,11 @@ from native.collision_bridge import CollisionSpatialSnapshot
 from native.scaleform.models import CompassSnapshot
 
 
-def _canister(distance: str | None = '48m', vector=(0.0, 0.995, -0.1), source='cargo_scoop', active=True) -> CompassSnapshot:
+def _canister(
+    distance: str | None = '48m', vector=(0.0, 0.995, -0.1), source='cargo_scoop', active=True, behind=False,
+) -> CompassSnapshot:
     return CompassSnapshot(
-        active=active, in_front=True, prev_dir=1, vector=vector, validated=True, source=source,
+        active=active, in_front=not behind, scoop_out_of_cone=behind, prev_dir=1, vector=vector, validated=True, source=source,
         target_name='Encrypted Data Storage', target_distance=distance,
     )
 
@@ -62,6 +64,12 @@ class ScoopTargetMatchTests(unittest.TestCase):
             ('something in between', _collision(2, 1, 20.0, (0.0, 0.0, 20.0)), _canister('161m')),
             ('same range, other direction', _collision(1, 0, 155.0, (150.0, 0.0, 40.0)), _canister('161m')),
             ('proximity while the canister is far', PROX, _canister('193m')),
+            ('rock ahead, missed canister behind', _collision(2, 0, 45.0, (0.0, 0.0, 45.0)),
+             _canister('25m', (0.0, -1.0, 0.0), behind=True)),
+            ('rock close ahead, missed canister behind', _collision(2, 0, 25.0, (0.0, 0.0, 25.0)),
+             _canister('25m', (0.0, -1.0, 0.0), behind=True)),
+            ('rock well beyond a close canister', _collision(2, 0, 45.0, (30.0, 0.0, 33.0)), _canister('25m')),
+            ('impact without a direction, close in', _collision(2, 0, 20.0, None), _canister('25m')),
             ('impact without a distance', _collision(1, 0), _canister('48m')),
             ('impact without a direction', _collision(1, 0, 155.0, None), _canister('161m')),
             ('ordinary destination', PROX, _canister('48m', source='compass')),
@@ -106,6 +114,11 @@ class JustCollectedTests(unittest.TestCase):
         impact = _collision(1, 0)
         self.assertIs(scoop.apply(impact, self.GONE, 10.6), impact)
 
+    def test_a_clear_reading_is_passed_on_and_still_marks_a_close_canister(self):
+        scoop, clear = ScoopTargetFilter(), _collision()
+        self.assertIs(scoop.apply(clear, _canister('6m'), 10.0), clear)
+        self.assertEqual(scoop.apply(PROX, self.GONE, 11.0).proximity_state, 0)
+
     def test_no_grace_without_a_close_canister(self):
         scoop = ScoopTargetFilter()
         scoop.apply(AHEAD_155, _canister('161m'), 10.0)
@@ -146,7 +159,7 @@ class ScoopApproachTests(unittest.TestCase):
                 worker._proximity_audio_enabled = False
                 worker._latest_radar_snap = worker._latest_hud_speed_text = worker._latest_enhanced_solution = None
                 worker._latest_raw_compass_snap = stored
-                worker._latest_raw_compass_mono = time.monotonic() - age
+                worker._latest_scoop_reference = (stored, time.monotonic() - age)
                 worker._latest_collision_snap, worker._latest_collision_snap_mono = PROX, time.monotonic()
                 worker._last_sc_impact_mono = worker._last_fsd_jump_arrival_mono = -1e9
                 worker._escape_align_active = worker._star_blocks_forward_path = False
@@ -170,7 +183,7 @@ class ScoopApproachTests(unittest.TestCase):
         worker.trajectory_recorder = FlightTrajectoryRecorder()
         worker._collision_samples = queue.SimpleQueue()
         worker._latest_raw_compass_snap = cmp_snap
-        worker._latest_raw_compass_mono = time.monotonic() - age
+        worker._latest_scoop_reference = (cmp_snap, time.monotonic() - age)
         worker.state, spoken, records = {}, [], []
         worker.deliver = lambda msgs: spoken.extend(m.key.split(':')[0] for m in msgs)
         worker.record = lambda source, kind, payload: records.append((kind, payload))
@@ -197,13 +210,13 @@ class ScoopApproachTests(unittest.TestCase):
         for scoop, forgotten in ((False, True), (None, False)):  # None: the state cannot be read for a moment
             with self.subTest(scoop=scoop):
                 self._spoken(PROX, _canister('48m'), scoop=scoop)
-                self.assertEqual(self.worker._latest_raw_compass_mono == 0.0, forgotten)
+                self.assertEqual(self.worker._latest_scoop_reference is None, forgotten)
 
     def test_closing_the_scoop_during_a_beacon_update_is_safe(self):
         # The main thread clears the filter while the beacon thread is about to use it.
         worker = object.__new__(ProductWorker)
         worker.engine, worker._collision_samples = AccessibilityEngine(), queue.SimpleQueue()
-        worker._enhanced_lock, worker._latest_raw_compass_mono = RLock(), 5.0
+        worker._enhanced_lock, worker._latest_scoop_reference = RLock(), (_canister('48m'), 5.0)
         worker._scoop_filter_beacon = worker._scoop_filter_alerts = ScoopTargetFilter()
         worker._read_valid_state = {'controls.cargo_scoop': False}.get
         main = Thread(target=worker._poll_collision_monitor, daemon=True)
@@ -213,16 +226,28 @@ class ScoopApproachTests(unittest.TestCase):
             self.assertIsNotNone(worker._scoop_filter_beacon, 'cleared without waiting for the beacon thread')
         main.join(5.0)
         self.assertIsNone(worker._scoop_filter_beacon)  # and it works with no collision reading waiting
-        self.assertEqual(worker._latest_raw_compass_mono, 0.0)
+        self.assertIsNone(worker._latest_scoop_reference)
+
+    def test_nothing_is_locked_or_created_away_from_canisters(self):
+        worker = object.__new__(ProductWorker)
+        worker.engine, worker._collision_samples = AccessibilityEngine(), queue.SimpleQueue()
+        worker._enhanced_lock = None
+        worker._scoop_filter_beacon = worker._scoop_filter_alerts = None
+        station = (_canister('48m', source='compass'), time.monotonic())
+        worker._latest_scoop_reference = station
+        worker._read_valid_state = {'controls.cargo_scoop': False}.get
+        worker._poll_collision_monitor()
+        self.assertIs(worker._latest_scoop_reference, station)
 
     def test_new_compass_readings_are_timed(self):
         worker = object.__new__(ProductWorker)
-        worker._latest_raw_compass_mono = 0.0
+        canister = _canister('48m')
         try:
-            RadarCompassMixin._push_effective_compass_to_assists(worker, _canister('48m'))
+            RadarCompassMixin._push_effective_compass_to_assists(worker, canister)
         except AttributeError:
             pass  # the rest needs a full worker
-        self.assertAlmostEqual(worker._latest_raw_compass_mono, time.monotonic(), delta=5.0)
+        self.assertIs(worker._latest_scoop_reference[0], canister)
+        self.assertAlmostEqual(worker._latest_scoop_reference[1], time.monotonic(), delta=5.0)
 
 
 if __name__ == '__main__':
