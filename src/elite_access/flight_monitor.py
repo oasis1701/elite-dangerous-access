@@ -893,10 +893,9 @@ class FlightStateMonitor:
                         75, 'flight:scoop_too_fast',
                     ))
             if scoop_warn_text and not hud_is_fast:
-                if (
-                    scoop_warn_text != self._last_scoop_hud_warning
-                    or (now - self._last_scoop_hud_warning_at) >= 4.0
-                ):
+                # A warning repeats while it lasts. "Cargo acquired" is news only once.
+                repeat_due = 'ACQUIRED' not in scoop_warn_up and (now - self._last_scoop_hud_warning_at) >= 4.0
+                if scoop_warn_text != self._last_scoop_hud_warning or repeat_due:
                     self._last_scoop_hud_warning = scoop_warn_text
                     self._last_scoop_hud_warning_at = now
                     alerts.append((scoop_warn_text, 65, 'flight:scoop_warning'))
@@ -907,7 +906,10 @@ class FlightStateMonitor:
             dist_raw = getattr(compass_snap, 'target_distance', None) or getattr(snapshot, 'target_distance', None)
             has_scoop_target = bool(scoop_tname or dist_raw or getattr(compass_snap, 'active', False))
             if not has_scoop_target:
+                # The panel message outlives the collected canister, so remember that it was spoken.
+                spoken_message = self._last_scoop_hud_warning
                 self._reset_scoop_tracking()
+                self._last_scoop_hud_warning = spoken_message
             else:
                 scoop_key = self._normalize_name(scoop_tname) or '__canister__'
                 if scoop_key != self._scoop_target_key:
