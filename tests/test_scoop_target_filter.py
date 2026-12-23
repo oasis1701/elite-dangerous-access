@@ -44,6 +44,8 @@ class ScoopTargetMatchTests(unittest.TestCase):
     def test_readings_that_fit_the_canister(self):
         for name, col, cmp_snap in (
             ('proximity close in', PROX, _canister('48m')),
+            ('earliest proximity reported in issue 28', PROX, _canister('93m')),
+            ('impact 10 m short and 17 degrees off', _collision(1, 1, 27.0, (8.0, 0.0, 26.0)), _canister('37m', (0.0, 1.0, 0.0))),
             ('impact at the same range and direction', AHEAD_155, _canister('161m')),
             ('direction ignored when very close', _collision(2, 2, 6.0, (6.0, 0.0, 0.5)), _canister('12m')),
         ):

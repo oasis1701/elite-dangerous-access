@@ -12,8 +12,8 @@ from typing import Any
 
 from .flight_monitor import parse_normal_space_distance_km
 
-# Proximity readings carry no position. On recorded passes they began 25 to 50 m from the canister.
-PROXIMITY_ONLY_MAX_M = 60.0
+# Proximity readings carry no position. On recorded passes they began 25 to 93 m from the canister.
+PROXIMITY_ONLY_MAX_M = 100.0
 DISTANCE_TOLERANCE_M = 25.0
 DISTANCE_TOLERANCE_RATIO = 0.25
 MAX_ANGLE_DEG = 25.0
