@@ -404,6 +404,7 @@ class RadarBridgeCache:
     build_id: str | None = None
     surroundings: Any = None  # native.surroundings.SurroundingsCache
     guns: Any = None  # native.gun_ranges.GunCache
+    told_rocks: set[bytes] = field(default_factory=set)  # the depleted rocks the pilot was told about. They stay when the rest is forgotten
     red_since: dict[int, tuple[float, float]] = field(default_factory=dict)  # by contact, the first and last time its mark looked red
 
     def carried_over(self) -> RadarBridgeCache:
@@ -415,7 +416,7 @@ class RadarBridgeCache:
             module_base=self.module_base, radar_vtable_rva=self.radar_vtable_rva, radar_sys_addr=self.radar_sys_addr,
             last_scan_mono=self.last_scan_mono, search_from=self.search_from, scan_cooldown_s=self.scan_cooldown_s,
             invisible_rescan_cooldown_s=self.invisible_rescan_cooldown_s,
-            pid=self.pid, creation=self.creation, build_id=self.build_id)
+            pid=self.pid, creation=self.creation, build_id=self.build_id, told_rocks=self.told_rocks)
 
     def invalidate(self) -> None:
         self.surroundings = None

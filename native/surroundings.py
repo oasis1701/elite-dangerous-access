@@ -29,6 +29,11 @@ Read-only, and only on builds whose places are known. Everything was found on 4.
   +0x1A8. The table starts with one bit for each place in use, filled up to 16 bytes. An entry of 0x100 bytes starts with the number of
   the rock and has the fragments left at +0x4C and the fragments it had at +0x50. When none are left, the same code (RVA 0x2067BA1)
   shows the pilot "Asteroid is depleted". Seen on the ships of computer miners, one of which had emptied a rock.
+- The same component has a list of depleted rocks that the game asks its server for, once for each ring. How many cells is at +0x218, the
+  room at +0x220 and the address at +0x228. An entry of 0x30 bytes has the first 8 bytes of the rocks' numbers, and at +0x10 the same
+  three values for a table of the last 4 bytes. +0x3D8 is the number of the last rock that was hit. When a laser hits a rock on the list,
+  the game shows the message too (RVA 0x20846CC). Only our own ship had the list, and it was empty, so its layout is from the code alone.
+  Whether it could also hold rocks that other players emptied is open. A rock on it is therefore marked only once the pilot was told.
 
 - ``SensorSystem`` +0xB40 leads to the game's model of the star system. Its +0x258 is the system's number, +0x380 how many bodies it has,
   +0x388 leads to their places and +0x3A8 to a list of 16 bytes for each: the number of its first child, how many children, and the address
@@ -120,7 +125,7 @@ class SpaceObject:
     name: str | None = None  # the text itself, filled in by with_names
     pilot: str | None = None  # the name of a ship's pilot. A sighted pilot sees it only after scanning the ship
     own_name: bool = False  # the contents of the canister are its name, as with an escape pod
-    depleted: bool = False  # a rock that our own ship has emptied, which the game has told the pilot
+    depleted: bool = False  # a rock with nothing left, which the game has told the pilot
 
 
 @dataclass
@@ -137,7 +142,8 @@ class SurroundingsCache:
     slots: dict[int, int] = field(default_factory=dict)  # where the address of each rock was read
     sizes: dict[int, float] = field(default_factory=dict)
     field_at: float = -1e9
-    depleted: set[bytes] = field(default_factory=set)  # the numbers of the rocks that our own ship has emptied
+    depleted: set[bytes] = field(default_factory=set)  # the numbers of the depleted rocks that the pilot knows about
+    told: set[bytes] = field(default_factory=set)  # the same for all rings since the start
     empty_rocks: set[int] = field(default_factory=set)  # which of the rocks around these are
     depleted_at: float = -1e9
     system: tuple[int, int, int] | None = None  # the system's number, how many bodies, and where their list is
@@ -525,39 +531,66 @@ def _learn_sizes(session: Any, recipe: dict[str, Any], cache: SurroundingsCache,
         cache.sizes.update({r: found.get(r, 0.0) for r in rocks})
 
 
-def _mined_rocks(session: Any, recipe: dict[str, Any], sensor: int, scanner_type: int) -> dict[bytes, bool]:
-    """The numbers of the rocks that our own ship has mined, and whether nothing is left in them."""
-    ship = _pointer(session.object_fields(sensor, scanner_type, ((_ENTITY, 8),))[(_ENTITY, 8)])
-    kind = session.module_base + recipe['mining_type']
-    row = next((r for r in _entries(session, recipe['mining']) if r[0] == ship and _pointer(r[2]) == kind), None)
-    if row is None:
-        return {}
-    count, room = struct.unpack('<2Q', session.read(row[1] + 0x198, 16, *row[3:]))
+def _in_use(session: Any, slot: int, head: bytes, fill: int, each: int) -> list[tuple[int, int, int, int]]:
+    """Where the entries of one of the game's tables are, as the address, the slot, the table and its size.
+
+    ``head`` is how many entries there are, the room and the address. The table starts with one bit for each place in use."""
+    count, room, _at = struct.unpack('<3Q', head)
+    table = _pointer(head, 16)
     if not count:
-        return {}
-    table = _follow(session, row, 0x1A8)
+        return []
     if not table or not count <= room <= _MOST_MINED:
-        raise ValueError('the table of mined rocks is not laid out as expected')
-    slot, start = row[1] + 0x1A8, (room // 8 + 15) & ~15
-    size = start + room * _MINED
+        raise ValueError('a table of rocks is not laid out as expected')
+    start = (room // 8 + fill - 1) & -fill
+    size = start + room * each
     marks = session.read(table, start, slot, table, size)
     used = [i for i in range(room) if marks[i >> 3] >> (i & 7) & 1]
     if len(used) != count:
-        raise ValueError('the table of mined rocks is not laid out as expected')
+        raise ValueError('a table of rocks is not laid out as expected')
+    return [(table + start + i * each, slot, table, size) for i in used]
+
+
+def _own_mining(session: Any, recipe: dict[str, Any], sensor: int, scanner_type: int) -> Row | None:
+    """The part of our own ship that keeps count of what it has mined."""
+    ship = _pointer(session.object_fields(sensor, scanner_type, ((_ENTITY, 8),))[(_ENTITY, 8)])
+    kind = session.module_base + recipe['mining_type']
+    return next((r for r in _entries(session, recipe['mining']) if r[0] == ship and _pointer(r[2]) == kind), None)
+
+
+def _mined_rocks(session: Any, row: Row) -> dict[bytes, bool]:
+    """The rocks that our own ship has mined, and whether nothing is left in them."""
     out = {}
-    for raw in _read_batch_chunked(session, [(table + start + i * _MINED, 0x54, slot, table, size) for i in used]):
+    entries = _in_use(session, row[1] + 0x1A8, session.read(row[1] + 0x198, 24, *row[3:]), 16, _MINED)
+    for raw in _read_batch_chunked(session, [(e[0], 0x54, *e[1:]) for e in entries]):
         left, had = struct.unpack_from('<2f', raw, 0x4C)
         out[raw[:_NUMBER_SIZE]] = had >= 1.0 and left <= 0.0
     return out
 
 
-def _find_depleted(session: Any, recipe: dict[str, Any], sensor: int, scanner_type: int, cache: SurroundingsCache, near: list[int]) -> None:
-    """Which of these rocks our own ship has emptied. If a reading fails, what was known before still holds.
+def _listed_rocks(session: Any, row: Row, told: set[bytes]) -> set[bytes]:
+    """The rocks on the server's list of depleted ones that the pilot was told about. These are the ones in ``told``, and the last rock
+    that was hit."""
+    hit = session.read(row[1] + 0x3D8, _NUMBER_SIZE, *row[3:])
+    wanted = told | ({hit} if any(hit[:8]) else set())
+    if not wanted:
+        return set()
+    cells, out = {n[:8] for n in wanted}, set()
+    entries = _in_use(session, row[1] + 0x228, session.read(row[1] + 0x218, 24, *row[3:]), 8, 0x30)
+    for (at, *_owner), raw in zip(entries, _read_batch_chunked(session, [(e[0], 0x30, *e[1:]) for e in entries])):
+        if raw[:8] in cells:
+            rocks = _in_use(session, at + 0x20, raw[0x10:0x28], 8, 4)
+            out.update(raw[:8] + number for number in _read_batch_chunked(session, [(r[0], 4, *r[1:]) for r in rocks]))
+    return out & wanted
 
-    Rocks that somebody else has emptied are left out, because the game does not tell the pilot until they mine there."""
-    mined = _packet(session, lambda: _mined_rocks(session, recipe, sensor, scanner_type))
-    if mined is not None:
-        cache.depleted = {n for n in cache.depleted if mined.get(n, True)} | {n for n, empty in mined.items() if empty}
+
+def _find_depleted(session: Any, recipe: dict[str, Any], sensor: int, scanner_type: int, cache: SurroundingsCache, near: list[int]) -> None:
+    """Which of these rocks are depleted and known to be so by the pilot. If a reading fails, what was known before still holds."""
+    row = _packet(session, lambda: _own_mining(session, recipe, sensor, scanner_type))
+    if row is not None:  # two packets, so that trouble with the list does not spoil what the ship itself has counted
+        mined = _packet(session, lambda: _mined_rocks(session, row)) or {}
+        listed = _packet(session, lambda: _listed_rocks(session, row, cache.told)) or set()
+        cache.depleted = {n for n in cache.depleted if mined.get(n, True)} | {n for n, empty in mined.items() if empty} | listed
+        cache.told |= cache.depleted
     if not cache.depleted:
         cache.empty_rocks = set()
         return

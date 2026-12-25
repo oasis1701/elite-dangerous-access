@@ -5,6 +5,7 @@ import struct
 import unittest
 
 from native.menu_watch_probe import PacketAnchorChanged
+from native.radar_models import RadarBridgeCache
 from native.sensor_bridge import SensorContact, SensorSnapshot
 from native.sensor_recipes import KNOWN_SENSOR_RECIPES_BY_BUILD
 from native.surroundings import (
@@ -16,7 +17,8 @@ BASE = 0x140000000
 AXES = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 BLOCK, TABLE, MANAGERS = 0x500000, 0x400000, 0x300000
 HAULER, WAKE, CHUNK, ODD = 0x910000, 0x920000, 0x930000, 0x940000
-SENSOR, OWN_SHIP, OTHER_SHIP, MINING, MINED = 0x200000, 0x210000, 0x220000, 0x230000, 0x240000
+SENSOR, OWN_SHIP, OTHER_SHIP, MINING, MINED, LISTED = 0x200000, 0x210000, 0x220000, 0x230000, 0x240000, 0x250000
+CELL = 0xFFFF6F35ED2038F0  # the first part of a rock's number
 
 
 class Memory:
@@ -124,8 +126,24 @@ class Memory:
         for i, (number, left, had) in enumerate(rocks):
             place = i * 3 + 1  # the entries stand anywhere in the table
             self.parts[MINED][place >> 3] |= 1 << (place & 7)
-            self.put(MINED + start + place * 0x100, '<QI', 0xFFFF6F35ED2038F0, number)
+            self.put(MINED + start + place * 0x100, '<QI', CELL, number)
             self.put(MINED + start + place * 0x100 + 0x4C, '<2f', left, had)
+
+    def listed(self, *rocks, hit=0):
+        """The server's list of depleted rocks of our own ship, with another cell before ours, and the last rock that was hit."""
+        own = MINING + 0x80 + RECIPE['mining'][1]
+        self.put(own + 0x218, '<3Q', 2, 16, LISTED)
+        self.add(LISTED, 8 + 16 * 0x30)
+        self.put(LISTED, '<Q', 0b1001)
+        for place, cell, numbers in ((0, 0xFFFF000000000008, (1, 2, 3, 4)), (3, CELL, rocks)):
+            entry, inner = LISTED + 8 + place * 0x30, LISTED + 0x1000 * (place + 1)
+            self.put(entry, '<Q', cell)
+            self.put(entry + 0x10, '<3Q', len(numbers), 16, inner)
+            self.add(inner, 8 + 16 * 4)
+            self.put(inner, '<Q', sum(1 << 2 * i for i in range(len(numbers))))
+            for i, number in enumerate(numbers):
+                self.put(inner + 8 + 2 * i * 4, '<I', number)
+        self.put(own + 0x3D8, '<QI', CELL if hit else 0, hit)
 
     def rock(self, number, place, half=400.0):
         at, body = rock_at(number), rock_at(number) + 0x1000
@@ -134,7 +152,7 @@ class Memory:
         self.put(at, '<Q', BASE + RECIPE['rock_type'])
         self.put(at + 0x60, '<3f', *place)
         self.put(at + 0x98, '<Q', body)
-        self.put(at + 0x278, '<QI', 0xFFFF6F35ED2038F0, number)
+        self.put(at + 0x278, '<QI', CELL, number)
         self.put(body, '<Q', BASE + RECIPE['body_type'])
         self.put(body + 0x30, '<Q', at)
         self.put(body + 0x40, '<f', place[0] - half)
@@ -258,6 +276,37 @@ class DepletedRocks(InARing):
         self.assertEqual(self.empty(10.0 + DEPLETED_EVERY_S), [rock_at(1)])
         self.memory.put(MINING + 0x80 + RECIPE['mining'][1] + 0x198, '<2Q', 5, 3)  # more rocks than room
         self.assertEqual(self.empty(10.0 + 2 * DEPLETED_EVERY_S), [rock_at(1)])
+
+    def test_a_rock_on_the_list_is_named_only_after_the_pilot_has_hit_it(self):
+        self.memory.mined([])
+        self.memory.listed(2, 3)
+        self.assertEqual(self.empty(10.0), [])
+        self.memory.listed(2, 3, hit=1)  # a rock with something left
+        self.assertEqual(self.empty(10.0 + DEPLETED_EVERY_S), [])
+        self.memory.listed(2, 3, hit=3)
+        self.assertEqual(self.empty(10.0 + 2 * DEPLETED_EVERY_S), [rock_at(3)])
+        self.memory.listed(2, 3, hit=1)  # it stays marked when the pilot goes on to another rock
+        self.assertEqual(self.empty(10.0 + 3 * DEPLETED_EVERY_S), [rock_at(3)])
+
+    def test_after_coming_back_an_emptied_rock_is_marked_only_if_the_list_still_has_it(self):
+        self.memory.mined([(1, 0.0, 9.0), (2, 0.0, 9.0)])
+        self.assertEqual(self.empty(10.0), [rock_at(1), rock_at(2)])
+        self.cache = SurroundingsCache(told=self.cache.told)  # as after leaving the ring
+        self.memory.mined([])
+        self.memory.listed(2, 4)
+        self.assertEqual(self.empty(20.0), [rock_at(2)])
+
+    def test_a_list_with_a_strange_layout_does_not_spoil_what_the_ship_has_counted(self):
+        self.memory.mined([(1, 0.0, 9.0)])
+        self.memory.listed(2, 3, hit=3)
+        self.memory.put(LISTED, '<Q', 0b1011)  # three places in use, but two cells
+        self.assertEqual(self.empty(10.0), [rock_at(1)])
+
+    def test_what_the_pilot_was_told_outlives_a_new_search_for_the_radar(self):
+        radar = RadarBridgeCache()
+        SurroundingsCache(told=radar.told_rocks).told.add(b'rock')
+        radar.invalidate()
+        self.assertEqual((radar.told_rocks, radar.carried_over().told_rocks), ({b'rock'}, {b'rock'}))
 
     def test_the_address_of_an_empty_rock_can_be_used_for_another_rock(self):
         self.memory.mined([(1, 0.0, 9.0)])

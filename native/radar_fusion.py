@@ -356,7 +356,7 @@ def maybe_enrich_with_sensors(
 
         around = getattr(cache, 'surroundings', None)
         if not isinstance(around, SurroundingsCache):
-            around = SurroundingsCache()
+            around = SurroundingsCache(told=getattr(cache, 'told_rocks', set()))
             if cache is not None:
                 cache.surroundings = around
         objects = read_surroundings(
