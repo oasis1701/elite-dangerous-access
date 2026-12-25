@@ -425,23 +425,33 @@ class SpeedMatchSpeechTests(unittest.TestCase):
             res = mon.update(now=now, **{
                 'combat_active': False, 'target_locked': bool(target), 'target_name': 'Solar Fluke',
                 'target_handle': target, 'own_speed_mps': own, 'target_speed_mps': his, **fixed})
-            said += [(now, key.removeprefix('combat:speed_')) for _, _, key in res.alerts if key.startswith('combat:speed_')]
+            said += [(now, text) for text, _, key in res.alerts if key == 'combat:speed_match']
         return said
 
-    def test_said_at_once_for_a_target_and_again_after_a_lasting_change(self):
-        steps = [(t, 7, own, 100.0) for t, own in enumerate([60, 60, 60, 60, 95, 95, 95, 118, 118, 118, 130, 130, 130])]
-        self.assertEqual(self._run(steps), [(0, 'slower'), (6, 'matched'), (12, 'faster')])
+    def test_said_at_once_and_after_a_lasting_change_by_the_target(self):
+        steps = [(n, 7, 100, his) for n, his in enumerate([160] * 4 + [105] * 4 + [85] * 4 + [40] * 4)]
+        self.assertEqual(self._run(steps), [
+            (0, '60 slower than target'), (6, 'Matched speed with target'), (14, '60 faster than target')])
+
+    def test_each_change_of_our_own_speed_gets_an_answer(self):
+        # 2026-12-25: from 84 down to 50 and up to 87 against 120. Only "Slower than target" was said, once.
+        own = [84] * 4 + [70, 55, 50, 50, 50] + [60, 75, 87, 87, 87]
+        self.assertEqual(self._run([(n, 7, v, 120) for n, v in enumerate(own)]), [
+            (0, '36 slower than target'), (7, '70 slower than target'), (12, '33 slower than target')])
+
+    def test_the_target_alone_gives_no_new_number(self):
+        self.assertEqual(self._run([(n, 7, 60, 100 + 40 * (n % 3)) for n in range(20)]), [(0, '40 slower than target')])
 
     def test_another_target_is_said_at_once(self):
-        self.assertEqual(self._run([(0, 7, 60, 100.0), (1, 8, 60, 30.0)]), [(0, 'slower'), (1, 'faster')])
+        self.assertEqual(self._run([(0, 7, 60, 100), (1, 8, 60, 30)]), [(0, '40 slower than target'), (1, '30 faster than target')])
 
     def test_the_same_target_picked_again_is_said_again(self):
-        self.assertEqual(self._run([(0, 7, 60, 100.0), (1, 0, 60, None), (2, 0, 60, None), (3, 7, 60, 100.0)]),
-                         [(0, 'slower'), (3, 'slower')])
+        self.assertEqual(self._run([(0, 7, 60, 100), (1, 0, 60, None), (2, 0, 60, None), (3, 7, 60, 100)]),
+                         [(0, '40 slower than target'), (3, '40 slower than target')])
 
     def test_short_changes_and_gaps_in_the_reading_stay_silent(self):
-        self.assertEqual(self._run([(t, 7, 60 if t % 2 else 140, 100.0) for t in range(12)]), [(0, 'faster')])
-        self.assertEqual(self._run([(0, 7, 60, 100.0), (4, 7, 140, 100.0), (4.5, 7, None, None), (6, 7, 140, 100.0)]), [(0, 'slower')])
+        self.assertEqual(len(self._run([(n, 7, 60 if n % 2 else 140, 100) for n in range(12)])), 1)
+        self.assertEqual(len(self._run([(0, 7, 60, 100), (4, 7, 140, 100), (4.5, 7, None, None), (6, 7, 140, 100)])), 1)
 
     def test_it_waits_for_the_name_of_the_target(self):
         mon, said = CombatTacticalMonitor(), []
@@ -449,11 +459,11 @@ class SpeedMatchSpeechTests(unittest.TestCase):
             res = mon.update(now=now, combat_active=False, target_locked=True, target_name=name,
                              target_handle=7, own_speed_mps=60.0, target_speed_mps=100.0)
             said += [text for text, _, _ in sorted(res.alerts, key=lambda a: a[1], reverse=True)]  # as deliver() does
-        self.assertEqual(said, ['Target locked: Sidewinder', 'Slower than target'])
+        self.assertEqual(said, ['Target locked: Sidewinder', '40 slower than target'])
 
     def test_silent_without_a_ship_or_in_quiet_mode(self):
-        self.assertEqual(self._run([(t, 0, 60, 100.0) for t in range(4)], target_locked=True), [])
-        self.assertEqual(self._run([(t, 7, 60, 100.0) for t in range(4)], verbosity='quiet'), [])
+        self.assertEqual(self._run([(n, 0, 60, 100) for n in range(4)], target_locked=True), [])
+        self.assertEqual(self._run([(n, 7, 60, 100) for n in range(4)], verbosity='quiet'), [])
 
 
 class CombatTacticalAndDynamicKeyTests(unittest.TestCase):

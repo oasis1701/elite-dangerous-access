@@ -1,15 +1,20 @@
-"""Whether the ship flies slower, faster or as fast as its target. The game has no display for this, so the limits are our own choice.
+"""How much slower or faster the ship flies than its target. The game has no display for this, so the limits are our own choice.
 
-They were tried on two recorded fights, 25 minutes together, and gave 37 lines.
+A line comes for a new target, when the comparison changes, and as an answer whenever the pilot has changed the speed. The target changes
+its own speed all the time, so that alone gives no new number.
 """
 from __future__ import annotations
 
-from .i18n import pick
+from .i18n import pick, t
 
 MATCHED_MPS = 10.0  # the speeds count as matched from this difference down
 UNMATCHED_MPS = 20.0  # and as long as it stays below this one
-HOLD_S = 1.5  # how long a change must last before it is said
-GAP_S = 3.0  # the least time between two lines about the same target
+HOLD_S = 1.5  # how long a new comparison must last before it is said
+GAP_S = 3.0  # the least time between two lines, when the target's speed made the change
+OWN_CHANGE_MPS = 10.0  # a change of our own speed that deserves an answer
+STEADY_MPS = 3.0  # our speed has settled when it stays within this
+STEADY_S = 0.8  # for this long
+ANSWER_GAP_S = 1.5  # the least time between a line and such an answer
 
 
 class SpeedMatch:
@@ -20,13 +25,16 @@ class SpeedMatch:
         self._target = 0
         self._said: str | None = None
         self._said_at = 0.0
+        self._said_own = 0.0
         self._next: str | None = None
         self._since = 0.0
+        self._level: float | None = None  # our speed since it last changed, and from when on
+        self._level_at = 0.0
 
     def update(self, now: float, target: int, own_mps: float | None, target_mps: float | None) -> str | None:
-        """'slower', 'faster' or 'matched' when it has to be said: at once for a new target, later only after a lasting change."""
+        """The line to say now, or None."""
         if not target or own_mps is None or target_mps is None:
-            self._next = None  # what was seen before a gap does not count as lasting
+            self._next = self._level = None  # what was seen before a gap does not count as lasting
             return None
         if target != self._target:
             self.reset()
@@ -36,17 +44,20 @@ class SpeedMatch:
         state = 'matched' if abs(gap) <= limit else 'faster' if gap > 0.0 else 'slower'
         if state != self._next:
             self._next, self._since = state, now
-        if state == self._said:
+        if self._level is None or abs(own_mps - self._level) > STEADY_MPS:
+            self._level, self._level_at = own_mps, now
+        waited = now - self._said_at
+        changed = state != self._said and now - self._since >= HOLD_S and waited >= GAP_S
+        answer = abs(own_mps - self._said_own) >= OWN_CHANGE_MPS and now - self._level_at >= STEADY_S and waited >= ANSWER_GAP_S
+        if self._said is not None and not changed and not answer:
             return None
-        if self._said is not None and (now - self._since < HOLD_S or now - self._said_at < GAP_S):
-            return None
-        self._said, self._said_at = state, now
-        return state
+        self._said, self._said_at, self._said_own = state, now, own_mps
+        return _text(state, round(abs(gap)))
 
 
-def speed_match_text(state: str) -> str:
-    return {
-        'slower': pick('표적보다 느림', 'Slower than target'),
-        'faster': pick('표적보다 빠름', 'Faster than target'),
-        'matched': pick('표적과 속도 일치', 'Matched speed with target'),
-    }[state]
+def _text(state: str, difference: int) -> str:
+    if state == 'matched':
+        return pick('표적과 속도 일치', 'Matched speed with target')
+    if state == 'slower':
+        return t('표적보다 {n} 느림', '{n} slower than target', n=difference)
+    return t('표적보다 {n} 빠름', '{n} faster than target', n=difference)

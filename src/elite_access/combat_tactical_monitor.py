@@ -23,7 +23,7 @@ from typing import Any, Mapping, Sequence
 from .accessibility import CRITICAL, FOCUS, WARNING
 from .combat_arbiter import format_bound_action, parse_distance_meters
 from .i18n import pick, t
-from .speed_match import SpeedMatch, speed_match_text
+from .speed_match import SpeedMatch
 
 
 _PERCENT_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*%')
@@ -446,7 +446,7 @@ class CombatTacticalMonitor:
             match = self._speed_match.update(now, target_handle, own_speed_mps, target_speed_mps)
             if match is not None:
                 # Lines of one moment are spoken by priority, and this one belongs after the name of the target.
-                out.alerts.append((speed_match_text(match), FOCUS - 1, f'combat:speed_{match}'))
+                out.alerts.append((match, FOCUS - 1, 'combat:speed_match'))
 
         if not combat_active:
             self._rear_state = False
