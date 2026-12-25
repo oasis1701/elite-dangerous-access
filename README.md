@@ -10,6 +10,8 @@ It runs alongside the game strictly in read-only mode to make menus, ship instru
 
 ## What You Can Play Right Now
 
+For the missions and activities that a player using NVDA has completed from start to finish, see [Confirmed activities](docs/CONFIRMED-ACTIVITIES.md).
+
 Everything below works in the Live ship game (**Elite Dangerous: Horizons** and **Odyssey** while in your ship):
 
 1. **Full Menus, Cockpit Panels & Station Services:**
