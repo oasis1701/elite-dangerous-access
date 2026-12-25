@@ -6,7 +6,7 @@ Guidance towards a navigation target:
   target is above, below, level or behind. ``beacon_ticks`` holds the rules and sounds.
 - When the ship enters the aligned cone (in front & off_axis <= 6.5 deg), the ticks stop
   and a warm ascending two-tone chime (G4 -> D5) plays dead center once, with hysteresis
-  exit at > 9.5 deg.
+  exit at > 9.5 deg. In supercruise the limits are 4 and 5 deg, see ``SUPERCRUISE_ALIGN_ENTER_DEG``.
 - Combat uses the same ticks. In weapon range they carry on until the target is in the
   firing cone, where ``combat_audio`` takes over with its steady lock tone. That tone gives
   the side, and only soft above and below ticks play under it.
@@ -39,6 +39,11 @@ from ._spatial_synth import (
 DEFAULT_RADIUS = 2.0
 ALIGN_ENTER_DEG = 6.5
 ALIGN_EXIT_DEG = 9.5
+# Supercruise Assist takes over only within about 5 degrees (18 starts measured on 24 and 25 December 2026), so in
+# supercruise the beacon must not say "lined up" before that. 4 and 5 are our own choice, the game's value was not found.
+# Combat still uses the wide limits above while a targeted ship is out of weapon range, and may need its own later.
+SUPERCRUISE_ALIGN_ENTER_DEG = 4.0
+SUPERCRUISE_ALIGN_EXIT_DEG = 5.0
 # Cargo scoop: predicted miss / allowed miss at which a locked beacon starts sounding again.
 SCOOP_PATH_EXIT_ERROR = 1.25
 STALE_TIMEOUT_NS = 2_500_000_000
@@ -308,6 +313,7 @@ class SpatialCompassBeacon:
         self._combat_pursuit = False
         self._yield_to_crosshair = False
         self._aim_cone_deg: float | None = None
+        self._precise = False
         self._phase_t0 = time.monotonic()
         self._target_off_deg = 180.0
         # Backends without play_tick keep the solid tone.
@@ -567,6 +573,17 @@ class SpatialCompassBeacon:
             if (was_ticking != now_ticking) or (changed and now_ticking):
                 self._cond.notify_all()
 
+    @property
+    def precise(self) -> bool:
+        """Whether the narrow supercruise limits decide what counts as lined up."""
+        with self._lock:
+            return self._precise
+
+    def set_precise(self, precise: bool) -> None:
+        """Use the narrow supercruise limits from the next compass reading on, or the wide ones."""
+        with self._lock:
+            self._precise = bool(precise)
+
     def update_compass(self, snapshot, *, suppress_lock_chime: bool = False) -> None:
         """Feed a fresh CompassSnapshot from UIProvider (or None when unavailable)."""
         with self._cond:
@@ -611,8 +628,15 @@ class SpatialCompassBeacon:
                     self._target_el_deg *= max(1.0, self._align_enter_deg / max(1.0, self._aim_cone_deg))
             else:
                 off_deg = self._target_off_deg
-                lined_up = in_front and off_deg <= self._align_enter_deg
-                drifted = not in_front or off_deg > self._align_exit_deg
+                enter_deg, exit_deg = self._align_enter_deg, self._align_exit_deg
+                if self._precise:
+                    enter_deg, exit_deg = SUPERCRUISE_ALIGN_ENTER_DEG, SUPERCRUISE_ALIGN_EXIT_DEG
+                    # Scale the ticks with the window. Otherwise they would say "level" at a height that is still too far off.
+                    scale = self._align_enter_deg / enter_deg
+                    self._target_el_deg *= scale
+                    self._target_off_deg *= scale
+                lined_up = in_front and off_deg <= enter_deg
+                drifted = not in_front or off_deg > exit_deg
                 path_error = getattr(snapshot, 'scoop_path_error', None)
                 if path_error is not None:
                     # A small angle can still miss the scoop, so a canister is judged by the path.

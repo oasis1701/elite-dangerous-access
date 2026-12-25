@@ -105,6 +105,7 @@ class HotkeysMixin:
             detour_kind=(sol.detour_kind if sol is not None else None),
             safe_disengage_ready=bool(sol is not None and getattr(sol, 'safe_disengage_ready', False)),
             lock_key_hint=lock_hint,
+            precise=getattr(getattr(self, 'spatial_beacon', None), 'precise', False) is True,
         )
         if display_snap is None and isinstance(self.provider, UIProvider) and self._read_valid_state('context.vehicle') == 'ship':  # without a destination there is a reading that says so
             text = pick('나침반을 지금 읽을 수 없습니다', "The compass can't be read right now")
@@ -263,6 +264,7 @@ class HotkeysMixin:
                 detour_kind=(sol.detour_kind if sol is not None else None),
                 safe_disengage_ready=bool(sol is not None and getattr(sol, 'safe_disengage_ready', False)),
                 lock_key_hint=lock_hint,
+                precise=getattr(self.spatial_beacon, 'precise', False) is True,
             )
             if callable(getattr(self, '_note_turn_countdown_manual_read', None)):
                 self._note_turn_countdown_manual_read()

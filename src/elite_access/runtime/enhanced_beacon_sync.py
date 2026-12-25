@@ -900,6 +900,7 @@ class EnhancedBeaconSyncMixin:
                         # The ticks and the tone already say where a targeted ship is.
                         say_directions=detour_now or not self._beacon_points_at_ship(effective_cmp),
                         has_goal=bool(getattr(raw_cmp, 'active', False)),
+                        precise=getattr(sb, 'precise', False) is True,
                     )
                     eq = getattr(self, '_enhanced_speech_queue', None)
                     if cue is not None and eq is not None:

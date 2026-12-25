@@ -1,10 +1,12 @@
 """Unit tests for the compass beacon's tick guidance."""
 from __future__ import annotations
 
+from dataclasses import replace
 import io
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import wave
 
 from native.scaleform.models import CompassSnapshot
@@ -184,6 +186,26 @@ class TickBeaconTests(unittest.TestCase):
         self.assertEqual(self._steps(), set())
         self.assertEqual(self.backend.chimes, 1)
 
+    def test_supercruise_wants_a_closer_aim_and_the_ticks_follow(self):
+        # Reported 2026-12-25: the chime came at 5.4 degrees while Supercruise Assist still waited.
+        self.beacon.set_precise(True)
+        self.beacon.update_compass(_snap(1.6, 5.4))
+        self.assertEqual(self._steps(), {'level'})
+        self.assertEqual(self.backend.chimes, 0)
+        # 4 degrees up is level with the wide limits, but here it still has to tick for height.
+        self.beacon.update_compass(_snap(4.0, 4.6))
+        self.assertEqual(self._steps(0.2), {'above'})
+        self.beacon.update_compass(_snap(1.0, 3.9))
+        self.assertEqual(self._steps(0.2), set())
+        self.assertEqual(self.backend.chimes, 1)
+        self.beacon.update_compass(_snap(1.0, 4.9))
+        self.assertEqual(self._steps(0.2), set())
+        self.beacon.update_compass(_snap(1.0, 5.1))
+        self.assertEqual(self._steps(0.2), {'level'})
+        self.beacon.set_precise(False)
+        self.beacon.update_compass(_snap(1.0, 6.4))
+        self.assertEqual(self._steps(0.2), set())
+
     def test_obstacle_detour_on_course_beeps_without_a_chime(self):
         # 6 degrees up is outside the level zone, but on course it must not tick for height.
         self.beacon.update_compass(_snap(6.0, 6.2), suppress_lock_chime=True)
@@ -246,6 +268,35 @@ class TickBeaconTests(unittest.TestCase):
         self.beacon.set_duck_scale(0.5)
         self._steps(0.6)
         self.assertAlmostEqual(self.backend.ticks[-1][1], 0.5, delta=0.05)
+
+
+class PreciseLimitsTests(unittest.TestCase):
+    def test_only_supercruise_without_a_fight_or_an_interdiction_is_precise(self):
+        from elite_access.runtime.radar_compass import RadarCompassMixin
+
+        precise = []
+        runtime = RadarCompassMixin()
+        runtime.spatial_beacon = SimpleNamespace(set_precise=precise.append, update_compass=lambda _snap: None)
+        runtime.compass_align = runtime.combat_audio = runtime._latest_radar_snap = None
+        for flags, expected in (
+            ({'supercruise': True}, True), ({}, False), ({'supercruise': True, 'interdicted': True}, False),
+        ):
+            with self.subTest(flags=flags):
+                runtime._cached_flight_flags = flags
+                runtime._push_effective_compass_to_assists(_snap(1.0, 20.0))
+                self.assertIs(precise[-1], expected)
+
+    def test_the_spoken_direction_agrees_with_the_beacon(self):
+        from elite_access.enhanced_beacon.speech import format_turn_directive
+
+        for az, el, off, wide, narrow in (
+            (1.6, 5.2, 5.4, True, 'Pitch up 5 degrees'), (3.0, 3.0, 4.2, True, 'Turn right 3 degrees, up 3 degrees'),
+            (1.0, 3.0, 3.2, True, 'Aligned ahead'),
+        ):
+            snap = replace(_snap(el, off), azimuth_deg=az, aligned=wide)
+            with self.subTest(off=off), patch.dict('os.environ', {'ELITE_ACCESS_LANG': 'en'}):
+                self.assertEqual(format_turn_directive(snap), 'Aligned ahead')
+                self.assertEqual(format_turn_directive(snap, precise=True), narrow)
 
 
 class CombatHandoverTests(unittest.TestCase):

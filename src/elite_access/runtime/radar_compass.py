@@ -501,6 +501,9 @@ class RadarCompassMixin:
                 yield_to_crosshair=lock_state is not None,
                 aim_cone_deg=cone_enter if aiming and lock_state is None else None,
             )
+        if sb is not None and hasattr(sb, 'set_precise'):
+            # An escape vector moves all the time, so an interdiction keeps the wide limits, as combat does.
+            sb.set_precise(bool(flags.get('supercruise')) and not flags.get('interdicted') and not decision.is_combat)
 
         if combat_audio is not None:
             combat_audio.update_crosshair(lock_state)

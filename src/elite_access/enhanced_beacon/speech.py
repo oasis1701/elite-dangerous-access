@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..i18n import format_degrees, pick, t
+from ..spatial_beacon import SUPERCRUISE_ALIGN_ENTER_DEG
 from .models import _is_finite_number
 
 _RE_THREAT_TOKEN = re.compile(r'\$USS_ThreatLevel:#threatLevel=([^;]+);', re.IGNORECASE)
@@ -83,6 +84,11 @@ def _beacon_leads(detour_kind: str | None, has_goal: bool) -> str:
     return pick('비콘이 우회 안내', 'Beacon guiding you around it')
 
 
+def _within_precise(snapshot: Any) -> bool:
+    off = getattr(snapshot, 'off_axis_deg', None)
+    return _is_finite_number(off) and float(off) <= SUPERCRUISE_ALIGN_ENTER_DEG
+
+
 def format_turn_directive(
     snapshot: Any | None,
     *,
@@ -95,8 +101,12 @@ def format_turn_directive(
     lock_key_hint: str | None = None,
     announce: bool = False,
     has_goal: bool = True,
+    precise: bool = False,
 ) -> str:
-    """Format an action-oriented KO/EN turn directive aligned with 3D guide beacon polarity."""
+    """Format an action-oriented KO/EN turn directive aligned with 3D guide beacon polarity.
+
+    ``precise`` says that the beacon uses its narrow supercruise limits, so "Aligned ahead" waits for them too.
+    """
     clean_dest = clean_beacon_destination_name(destination_name)
     src = getattr(snapshot, 'source', 'compass') if snapshot is not None else 'compass'
     if src in ('tracked', 'no_scanner') and not getattr(snapshot, 'active', False):
@@ -129,7 +139,7 @@ def format_turn_directive(
         no_dest = pick('선택된 목적지 없음', 'No destination selected')
         return f'{prefix}{no_dest}' if prefix else no_dest
 
-    if getattr(snapshot, 'aligned', False) and not detour_active:
+    if getattr(snapshot, 'aligned', False) and not detour_active and (not precise or _within_precise(snapshot)):
         if safe_disengage_ready:
             return f'{prefix}{pick("정면 정렬, 안전 해제 가능", "Aligned ahead, safe disengage ready")}'
         if jump_ready:
@@ -145,18 +155,19 @@ def format_turn_directive(
     in_front = bool(getattr(snapshot, 'in_front', True))
 
     el_abs = int(round(abs(el)))
-    if el >= 5.0:
+    least = 2.0 if precise and not detour_active else 5.0  # outside 4 degrees one of the two is always above 2
+    if el >= least:
         v_part = t('위로 {deg}', 'up {deg}', deg=format_degrees(el_abs))
-    elif el <= -5.0:
+    elif el <= -least:
         v_part = t('아래로 {deg}', 'down {deg}', deg=format_degrees(el_abs))
     else:
         v_part = None
 
     if in_front:
         az_abs = int(round(abs(az)))
-        if az >= 5.0:
+        if az >= least:
             h_part = t('오른쪽으로 {deg}', 'right {deg}', deg=format_degrees(az_abs))
-        elif az <= -5.0:
+        elif az <= -least:
             h_part = t('왼쪽으로 {deg}', 'left {deg}', deg=format_degrees(az_abs))
         else:
             h_part = None
@@ -287,6 +298,7 @@ class TurnCountdownMonitor:
         now_mono: float | None = None,
         say_directions: bool = True,
         has_goal: bool = True,
+        precise: bool = False,
     ) -> tuple[str, int, str] | None:
         """Process one guided compass tick; return optional ``(text, priority, key)``.
 
@@ -308,7 +320,7 @@ class TurnCountdownMonitor:
         el = float(raw_el) if _is_finite_number(raw_el) else 0.0
         off = float(raw_off) if _is_finite_number(raw_off) else 0.0
         in_front = bool(getattr(snapshot, 'in_front', True))
-        aligned = bool(getattr(snapshot, 'aligned', False)) and not detour_active
+        aligned = bool(getattr(snapshot, 'aligned', False)) and not detour_active and (not precise or _within_precise(snapshot))
 
         # High-value state transitions fire even in quiet verbosity.
         if path_just_cleared:
