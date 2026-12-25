@@ -445,7 +445,8 @@ class CombatTacticalMonitor:
         if aiming and self._lock_pending_voice_since is None:
             match = self._speed_match.update(now, target_handle, own_speed_mps, target_speed_mps)
             if match is not None:
-                out.alerts.append((speed_match_text(match), FOCUS + 3, f'combat:speed_{match}'))
+                # Lines of one moment are spoken by priority, and this one belongs after the name of the target.
+                out.alerts.append((speed_match_text(match), FOCUS - 1, f'combat:speed_{match}'))
 
         if not combat_active:
             self._rear_state = False

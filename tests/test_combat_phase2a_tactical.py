@@ -448,7 +448,7 @@ class SpeedMatchSpeechTests(unittest.TestCase):
         for now, name in ((0.0, None), (0.4, None), (0.6, 'Sidewinder')):
             res = mon.update(now=now, combat_active=False, target_locked=True, target_name=name,
                              target_handle=7, own_speed_mps=60.0, target_speed_mps=100.0)
-            said += [text for text, _, _ in res.alerts]
+            said += [text for text, _, _ in sorted(res.alerts, key=lambda a: a[1], reverse=True)]  # as deliver() does
         self.assertEqual(said, ['Target locked: Sidewinder', 'Slower than target'])
 
     def test_silent_without_a_ship_or_in_quiet_mode(self):
