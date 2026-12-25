@@ -6,8 +6,9 @@ import unittest
 
 from native.menu_watch_probe import PacketAnchorChanged
 from native.sensor_bridge import SensorContact, SensorSnapshot
+from native.sensor_recipes import KNOWN_SENSOR_RECIPES_BY_BUILD
 from native.surroundings import (
-    FIELD_EVERY_S, KNOWN_SURROUNDINGS_BY_BUILD, ROCK_BOX_SHARE, ROCK_LIMIT_M, SurroundingsCache, chunk_contents, NAME_AGAIN_S, is_police, read_surroundings, ship_model, with_names,
+    DEPLETED_EVERY_S, FIELD_EVERY_S, KNOWN_SURROUNDINGS_BY_BUILD, ROCK_BOX_SHARE, ROCK_LIMIT_M, SurroundingsCache, chunk_contents, NAME_AGAIN_S, is_police, read_surroundings, ship_model, with_names,
 )
 
 BUILD, RECIPE = next(iter(KNOWN_SURROUNDINGS_BY_BUILD.items()))
@@ -15,6 +16,7 @@ BASE = 0x140000000
 AXES = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 BLOCK, TABLE, MANAGERS = 0x500000, 0x400000, 0x300000
 HAULER, WAKE, CHUNK, ODD = 0x910000, 0x920000, 0x930000, 0x940000
+SENSOR, OWN_SHIP, OTHER_SHIP, MINING, MINED = 0x200000, 0x210000, 0x220000, 0x230000, 0x240000
 
 
 class Memory:
@@ -26,6 +28,9 @@ class Memory:
     def __init__(self):
         self.parts: dict[int, bytearray] = {BASE + 0x6000000: bytearray(0x100000)}
         self.packet_id, self.calls, self.before_read = None, 0, None
+        self.add(SENSOR, 0x40)
+        self.put(SENSOR, '<Q', BASE + KNOWN_SENSOR_RECIPES_BY_BUILD[BUILD]['sensor_vtable_rva'])
+        self.put(SENSOR + 0x38, '<Q', OWN_SHIP)
 
     def add(self, at, size):
         self.parts[at] = bytearray(size)
@@ -106,6 +111,22 @@ class Memory:
                     self.put(entry if k == 0 else rock_at(rocks[k - 1][0]) + 0x18, '<Q', rock_at(number))
                     self.put(rock_at(number) + 0x18, '<Q', entry)
 
+    def mined(self, rocks, ship=OWN_SHIP, room=16):
+        """The mining part of two ships, and the table of one of them: rocks as number, fragments left and fragments it had."""
+        self.components(RECIPE['mining'], MINING, [OTHER_SHIP, OWN_SHIP])
+        for i, owner in enumerate((OTHER_SHIP, OWN_SHIP)):
+            at = MINING + 0x80 + i * RECIPE['mining'][1]
+            self.put(at, '<Q', BASE + RECIPE['mining_type'])
+            if owner == ship:
+                self.put(at + 0x198, '<3Q', len(rocks), room, MINED)
+        start = (room // 8 + 15) & ~15
+        self.add(MINED, start + room * 0x100)
+        for i, (number, left, had) in enumerate(rocks):
+            place = i * 3 + 1  # the entries stand anywhere in the table
+            self.parts[MINED][place >> 3] |= 1 << (place & 7)
+            self.put(MINED + start + place * 0x100, '<QI', 0xFFFF6F35ED2038F0, number)
+            self.put(MINED + start + place * 0x100 + 0x4C, '<2f', left, had)
+
     def rock(self, number, place, half=400.0):
         at, body = rock_at(number), rock_at(number) + 0x1000
         self.add(at, 0x2B0)
@@ -113,6 +134,7 @@ class Memory:
         self.put(at, '<Q', BASE + RECIPE['rock_type'])
         self.put(at + 0x60, '<3f', *place)
         self.put(at + 0x98, '<Q', body)
+        self.put(at + 0x278, '<QI', 0xFFFF6F35ED2038F0, number)
         self.put(body, '<Q', BASE + RECIPE['body_type'])
         self.put(body + 0x30, '<Q', at)
         self.put(body + 0x40, '<f', place[0] - half)
@@ -128,10 +150,10 @@ def contact(handle, flags, distance, entity=0, dynamic=True):
 
 
 def scanner(*contacts, own=(0.0, 0.0, 0.0)):
-    return SensorSnapshot(1, own, (0.0, 0.0, 0.0), 0.0, contacts=contacts, own_axes=AXES)
+    return SensorSnapshot(SENSOR, own, (0.0, 0.0, 0.0), 0.0, contacts=contacts, own_axes=AXES)
 
 
-class Rocks(unittest.TestCase):
+class InARing(unittest.TestCase):
     def setUp(self):
         self.memory, self.cache = Memory(), SurroundingsCache()
         self.memory.ring([[[(1, (0.0, 0.0, 2000.0))], [], [(2, (3000.0, 0.0, 0.0)), (3, (0.0, 5000.0, 0.0)), (4, (0.0, 0.0, -6000.0))]],
@@ -140,6 +162,8 @@ class Rocks(unittest.TestCase):
     def look(self, now, own=(0.0, 0.0, 0.0)):
         return read_surroundings(self.memory, scanner(own=own), build_id=BUILD, cache=self.cache, now=now)
 
+
+class Rocks(InARing):
     def test_every_rock_is_found_and_the_near_ones_are_listed(self):
         found = self.look(10.0)
         self.assertEqual([o.key[1] for o in found], [rock_at(n) for n in (1, 2, 3, 4)])
@@ -201,6 +225,52 @@ class Rocks(unittest.TestCase):
     def test_an_unknown_version_is_never_read(self):
         self.assertIsNone(read_surroundings(self.memory, scanner(), build_id='0' * 64, cache=self.cache, now=1.0))
         self.assertEqual(self.memory.calls, 0)
+
+
+class DepletedRocks(InARing):
+    """A friend had two empty rocks near the ship on 2026-12-25 and could not tell them from the others."""
+
+    def empty(self, now):
+        return [o.key[1] for o in self.look(now) if o.depleted]
+
+    def test_only_a_rock_with_nothing_left_is_depleted(self):
+        self.memory.mined([(1, 4.0, 9.0), (3, 0.0, 8.0), (4, -0.01, 12.0)])
+        self.assertEqual(self.empty(10.0), [rock_at(3), rock_at(4)])
+
+    def test_an_entry_the_game_is_still_filling_in_is_not_depleted(self):
+        self.memory.mined([(1, 0.0, 0.0), (2, float('nan'), 8.0)])
+        self.assertEqual(self.empty(10.0), [])
+
+    def test_what_another_ship_has_emptied_stays_hidden(self):
+        self.memory.mined([(1, 0.0, 8.0)], ship=OTHER_SHIP)
+        self.assertEqual(self.empty(10.0), [])
+
+    def test_it_is_noticed_while_the_pilot_mines(self):
+        self.memory.mined([(1, 1.0, 9.0)])
+        self.assertEqual(self.empty(10.0), [])
+        self.memory.mined([(1, 0.0, 9.0)])
+        self.assertEqual(self.empty(10.0 + DEPLETED_EVERY_S), [rock_at(1)])
+
+    def test_it_is_remembered_when_the_table_is_gone_or_cannot_be_read(self):
+        self.memory.mined([(1, 0.0, 9.0)])
+        self.look(10.0)
+        self.memory.put(MINING + 0x80 + RECIPE['mining'][1] + 0x198, '<Q', 0)
+        self.assertEqual(self.empty(10.0 + DEPLETED_EVERY_S), [rock_at(1)])
+        self.memory.put(MINING + 0x80 + RECIPE['mining'][1] + 0x198, '<2Q', 5, 3)  # more rocks than room
+        self.assertEqual(self.empty(10.0 + 2 * DEPLETED_EVERY_S), [rock_at(1)])
+
+    def test_the_address_of_an_empty_rock_can_be_used_for_another_rock(self):
+        self.memory.mined([(1, 0.0, 9.0)])
+        self.assertEqual(self.empty(10.0), [rock_at(1)])
+        self.memory.put(rock_at(1) + 0x280, '<I', 77)
+        self.assertEqual(self.empty(10.0 + DEPLETED_EVERY_S), [])
+
+    def test_leaving_the_ring_forgets_what_was_depleted(self):
+        self.memory.mined([(1, 0.0, 9.0)])
+        self.look(10.0)
+        self.memory.put(MANAGERS + 0x80 + 0x38, '<Q', 0)
+        self.look(10.0 + FIELD_EVERY_S)
+        self.assertEqual((self.cache.depleted, self.cache.empty_rocks), (set(), set()))
 
 
 class Kinds(unittest.TestCase):

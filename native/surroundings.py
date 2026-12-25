@@ -23,7 +23,12 @@ Read-only, and only on builds whose places are known. Everything was found on 4.
 - ``LevelRingCellManager`` +0x70 leads to a table. Its +0x288 is the first of a chain of blocks and +0x290 their number. A block
   starts with the address of the next one and its size, 0x2410. From +0x10 it holds 64 entries of 0x90 bytes. An entry has the
   address of its first rock at +0x0, or its own address when it has none. A rock has the next one of its entry at +0x18, and the
-  last one points back to the entry. A rock has its place at +0x60 and its physics body at +0x98, whose box is at +0x40.
+  last one points back to the entry. A rock has its place at +0x60 and its physics body at +0x98, whose box is at +0x40. Its number is
+  at +0x278, 12 bytes long. All 2,027 rocks of the ring had different ones.
+- ``ShipMiningComponent`` has a table of the rocks that its ship has mined: how many at +0x198, the room at +0x1A0 and the address at
+  +0x1A8. The table starts with one bit for each place in use, filled up to 16 bytes. An entry of 0x100 bytes starts with the number of
+  the rock and has the fragments left at +0x4C and the fragments it had at +0x50. When none are left, the same code (RVA 0x2067BA1)
+  shows the pilot "Asteroid is depleted". Seen on the ships of computer miners, one of which had emptied a rock.
 
 - ``SensorSystem`` +0xB40 leads to the game's model of the star system. Its +0x258 is the system's number, +0x380 how many bodies it has,
   +0x388 leads to their places and +0x3A8 to a list of 16 bytes for each: the number of its first child, how many children, and the address
@@ -67,6 +72,8 @@ KNOWN_SURROUNDINGS_BY_BUILD: dict[str, dict[str, Any]] = {
         'system': 0xB40,
         'rock_type': 0x55F3788,
         'body_type': 0x5180B48,
+        'mining': (0x604F550, 0x490),
+        'mining_type': 0x530DD80,
     },
 }
 
@@ -90,6 +97,9 @@ _MOST_BLOCKS, _BLOCK, _ENTRY, _FIRST = 512, 0x2410, 0x90, 0x10
 _MOST_ENTRIES = 1024  # of one list of components
 _MOST_PARTS = 32  # blocks of one list
 _MOST_IN_ENTRY = 8  # rocks that share an entry
+DEPLETED_EVERY_S = 2.0  # how often our own table of mined rocks is read
+_ENTITY, _NUMBER, _NUMBER_SIZE = 0x38, 0x278, 12
+_MINED, _MOST_MINED = 0x100, 4096  # the size of an entry, and the most room a table may have
 _READ_ERRORS = (NativeReadError, OSError, RuntimeError, ValueError, KeyError, struct.error)
 
 
@@ -110,6 +120,7 @@ class SpaceObject:
     name: str | None = None  # the text itself, filled in by with_names
     pilot: str | None = None  # the name of a ship's pilot. A sighted pilot sees it only after scanning the ship
     own_name: bool = False  # the contents of the canister are its name, as with an escape pod
+    depleted: bool = False  # a rock that our own ship has emptied, which the game has told the pilot
 
 
 @dataclass
@@ -126,6 +137,9 @@ class SurroundingsCache:
     slots: dict[int, int] = field(default_factory=dict)  # where the address of each rock was read
     sizes: dict[int, float] = field(default_factory=dict)
     field_at: float = -1e9
+    depleted: set[bytes] = field(default_factory=set)  # the numbers of the rocks that our own ship has emptied
+    empty_rocks: set[int] = field(default_factory=set)  # which of the rocks around these are
+    depleted_at: float = -1e9
     system: tuple[int, int, int] | None = None  # the system's number, how many bodies, and where their list is
     bodies: tuple[tuple[int, int, str, str], ...] = ()  # row, number, kind and name of each star, planet and moon
 
@@ -435,6 +449,7 @@ def _find_rocks(session: Any, recipe: dict[str, Any], cache: SurroundingsCache) 
         return False
     if not found:
         cache.forget_rocks()
+        cache.depleted, cache.empty_rocks = set(), set()
         return True
     rocks: dict[int, Vec3] = {}
     kind = session.module_base + recipe['rock_type']
@@ -508,6 +523,49 @@ def _learn_sizes(session: Any, recipe: dict[str, Any], cache: SurroundingsCache,
     found = _packet(session, work)
     if found is not None:
         cache.sizes.update({r: found.get(r, 0.0) for r in rocks})
+
+
+def _mined_rocks(session: Any, recipe: dict[str, Any], sensor: int, scanner_type: int) -> dict[bytes, bool]:
+    """The numbers of the rocks that our own ship has mined, and whether nothing is left in them."""
+    ship = _pointer(session.object_fields(sensor, scanner_type, ((_ENTITY, 8),))[(_ENTITY, 8)])
+    kind = session.module_base + recipe['mining_type']
+    row = next((r for r in _entries(session, recipe['mining']) if r[0] == ship and _pointer(r[2]) == kind), None)
+    if row is None:
+        return {}
+    count, room = struct.unpack('<2Q', session.read(row[1] + 0x198, 16, *row[3:]))
+    if not count:
+        return {}
+    table = _follow(session, row, 0x1A8)
+    if not table or not count <= room <= _MOST_MINED:
+        raise ValueError('the table of mined rocks is not laid out as expected')
+    slot, start = row[1] + 0x1A8, (room // 8 + 15) & ~15
+    size = start + room * _MINED
+    marks = session.read(table, start, slot, table, size)
+    used = [i for i in range(room) if marks[i >> 3] >> (i & 7) & 1]
+    if len(used) != count:
+        raise ValueError('the table of mined rocks is not laid out as expected')
+    out = {}
+    for raw in _read_batch_chunked(session, [(table + start + i * _MINED, 0x54, slot, table, size) for i in used]):
+        left, had = struct.unpack_from('<2f', raw, 0x4C)
+        out[raw[:_NUMBER_SIZE]] = had >= 1.0 and left <= 0.0
+    return out
+
+
+def _find_depleted(session: Any, recipe: dict[str, Any], sensor: int, scanner_type: int, cache: SurroundingsCache, near: list[int]) -> None:
+    """Which of these rocks our own ship has emptied. If a reading fails, what was known before still holds.
+
+    Rocks that somebody else has emptied are left out, because the game does not tell the pilot until they mine there."""
+    mined = _packet(session, lambda: _mined_rocks(session, recipe, sensor, scanner_type))
+    if mined is not None:
+        cache.depleted = {n for n in cache.depleted if mined.get(n, True)} | {n for n, empty in mined.items() if empty}
+    if not cache.depleted:
+        cache.empty_rocks = set()
+        return
+    # The numbers are read again every time, because the game may use the address of a rock for another one.
+    numbers = _packet(session, lambda: _read_batch_chunked(session, [
+        (r + _NUMBER, _NUMBER_SIZE, cache.slots[r], r, _NUMBER + _NUMBER_SIZE) for r in near]))
+    if numbers is not None:
+        cache.empty_rocks = {r for r, number in zip(near, numbers) if number in cache.depleted}
 
 
 def _learn_bodies(session: Any, slot: int, count: int, rows_at: int) -> tuple[tuple[int, int, str, str], ...]:
@@ -607,16 +665,20 @@ def read_surroundings(session: Any, sensors: Any, *, build_id: str | None, cache
             model=details.get(kind, cache.types).get(c.entity), police=c.entity in cache.police, affiliation=(affiliations or {}).get(c.handle_obj), is_target=c.is_locked,
             name_key=name_key, own_name=own_name, pilot=cache.pilots.get(c.entity) if kind == SHIP else None))
     axes = getattr(sensors, 'own_axes', None)
+    scanner = KNOWN_SENSOR_RECIPES_BY_BUILD[build_id or '']['sensor_vtable_rva']
     if axes is not None and body_marks:
-        scanner = KNOWN_SENSOR_RECIPES_BY_BUILD[build_id or '']['sensor_vtable_rva']
         out += _find_bodies(session, scanner, recipe['system'], cache, sensors, body_marks)
     if axes is not None:
         if now - cache.field_at >= FIELD_EVERY_S:
             cache.field_at = now
             _find_rocks(session, recipe, cache)
-        for rock, place in _refresh_rocks(session, recipe, cache, sensors.own_pos) or ():
+        rocks = _refresh_rocks(session, recipe, cache, sensors.own_pos) or []
+        if rocks and now - cache.depleted_at >= DEPLETED_EVERY_S:
+            cache.depleted_at = now
+            _find_depleted(session, recipe, sensors.sensor_addr, scanner, cache, [r for r, _place in rocks])
+        for rock, place in rocks:
             seen = _seen_from_ship(place, sensors.own_pos, axes)
             if seen is not None:
                 size = cache.sizes.get(rock) or None
-                out.append(SpaceObject((ROCK, rock), ROCK, max(0.0, seen[0] - (size or 0.0)), seen[1], size_m=size))
+                out.append(SpaceObject((ROCK, rock), ROCK, max(0.0, seen[0] - (size or 0.0)), seen[1], size_m=size, depleted=rock in cache.empty_rocks))
     return tuple(sorted(out, key=lambda o: o.distance_m))

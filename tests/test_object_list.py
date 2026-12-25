@@ -45,6 +45,11 @@ class Wording(English):
         self.assertEqual(describe(PIRATE), 'Hostile Viper Mk III, 2.5 km, behind')
         self.assertEqual(describe(ROCK, tracked=True), 'Large rock, 800 m, ahead, tracked')
 
+    def test_an_empty_rock_says_so_first(self):
+        self.assertEqual(describe(replace(ROCK, depleted=True)), 'Depleted large rock, 800 m, ahead')
+        self.assertEqual(describe(replace(FAR_ROCK, size_m=None, depleted=True)), 'Depleted rock, 4.0 km, ahead')
+        self.assertEqual(tracked_name(replace(ROCK, depleted=True)), 'depleted large rock')
+
     def test_a_ship_the_scanner_has_not_identified_keeps_its_type_to_itself(self):
         self.assertEqual(describe(thing('ship', 9, 6000.0, model='Eagle', affiliation='unresolved')), 'Unidentified ship, 6.0 km, ahead')
 

@@ -84,11 +84,10 @@ def label(o: Any) -> str:
             name = t('경찰 {name}', 'Police {name}', name=name if o.model else pick('함선', 'ship'))
         return t('적대 {name}', 'Hostile {name}', name=name if o.model else pick('함선', 'ship')) if is_hostile(o) else name
     if o.kind == 'rock':
-        if o.size_m is None:
-            return pick('소행성', 'Rock')
         small, medium = ROCK_SIZES_M
-        return (pick('작은 소행성', 'Small rock') if o.size_m < small
+        name = (pick('소행성', 'Rock') if o.size_m is None else pick('작은 소행성', 'Small rock') if o.size_m < small
                 else pick('중간 소행성', 'Medium rock') if o.size_m < medium else pick('큰 소행성', 'Large rock'))
+        return t('고갈된 {name}', 'Depleted {name}', name=pick(name, name.lower())) if o.depleted else name
     if o.kind == 'chunk':
         name = pick('채굴 조각', 'Mining Fragment')
         return f'{name}, {o.model}' if o.model else name
