@@ -40,6 +40,7 @@ from .dashboard_sync import DashboardSyncMixin
 from .dashboard_tactical_sync import DashboardTacticalSyncMixin
 from .assist_line import AssistLineMixin
 from .beacon_line import BeaconLineMixin
+from .beacon_switch import BeaconSwitchMixin
 from .glide_start import GlideStartMixin
 from .enhanced_beacon_sync import EnhancedBeaconSyncMixin
 from .game_attach import GameAttachMixin
@@ -71,6 +72,7 @@ class ProductWorker(
     TacticalMonitorsMixin,
     GlideStartMixin,
     BeaconLineMixin,
+    BeaconSwitchMixin,
     AssistLineMixin,
     ObjectTrackingMixin,
 ):

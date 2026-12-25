@@ -144,6 +144,7 @@ class ObjectTrackingMixin:
         self._tracked_object = Tracked(chosen.key, name, self._game_target(objects), self._read_valid_state('flight.supercruise') is True)
         self._tracked_seen, self._tracked_missing_since = (chosen, time.monotonic()), None
         self._scanner_unread_since, self._scanner_unread_said = None, False
+        self._beacon_choice = None  # the last thing picked gets the beacon
         self._point_beacon_afresh()
         subject = t('추적 중인 {name}', 'tracked {name}', name=name)
         beacon = getattr(self, 'spatial_beacon', None)

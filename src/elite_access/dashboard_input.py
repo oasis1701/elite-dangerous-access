@@ -44,6 +44,7 @@ FLIGHT_HOTKEY_MAP: dict[str, str] = {
     'b': 'radar_status',
     'f': 'star_status',
     'e': 'hostile_status',
+    'q': 'beacon_switch',
 }
 
 # Left Alt + arrows step through the open Details text or the Fire Groups summary. They are claimed only while there is

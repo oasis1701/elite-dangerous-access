@@ -281,6 +281,8 @@ class RadarCompassMixin:
         for_destination: bool = False,
     ):
         """Choose what the beacon points at. ``for_destination`` is for cues about the destination, such as the drop."""
+        if getattr(self, '_beacon_choice', None) is not None:
+            return snapshot  # the pilot gave the destination the beacon with Left Alt + Q (beacon_switch.py)
         if snapshot is not None and getattr(snapshot, 'source', None) == 'cargo_scoop' and getattr(snapshot, 'scoop_out_of_cone', False):
             live_rad = self._build_radar_target_compass_snapshot(snapshot, from_callback=from_callback)
             if live_rad is not None:
@@ -452,7 +454,8 @@ class RadarCompassMixin:
             target_is_hostile=target_is_hostile,
             radar_has_hostile=has_hostile,
             radar_has_armed=has_armed,
-            radar_target_is_ship=target_is_ship and eff_src != 'tracked',  # the beacon leads elsewhere, so it is no chase
+            # The beacon leads elsewhere with these two, so it is no chase and no gun tone.
+            radar_target_is_ship=target_is_ship and eff_src != 'tracked' and getattr(self, '_beacon_choice', None) is None,
             in_range=gun_locked or bool(flags.get('combat_in_range', False)),
             charging_to_leave=bool(flags.get('fsd_charging', False)),
         )

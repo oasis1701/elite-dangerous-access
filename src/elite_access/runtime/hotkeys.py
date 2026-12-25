@@ -737,6 +737,9 @@ class HotkeysMixin:
         if topic == 'compass_beacon':
             self._handle_compass_beacon_toggle()
             return
+        if topic == 'beacon_switch':
+            self._handle_beacon_switch_hotkey()
+            return
         if topic == 'compass_angle':
             self._handle_compass_angle_hotkey()
             return
