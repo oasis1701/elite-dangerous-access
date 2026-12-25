@@ -319,6 +319,7 @@ def enrich_radar_snapshot_with_sensors(
         gimbal_locked=bool(getattr(sensor_snap, 'gimbal_locked', False)),
         gimbal_miss_m=getattr(sensor_snap, 'gimbal_miss_m', None),
         gimbal_seen=bool(getattr(sensor_snap, 'gimbal_seen', False)),
+        gun_ranges=getattr(sensor_snap, 'gun_ranges', None),
     )
 
 

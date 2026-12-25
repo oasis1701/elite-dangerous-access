@@ -122,6 +122,7 @@ class SensorSnapshot:
     gimbal_miss_m: float | None = None
     gimbal_seen: bool = False
     own_axes: tuple[tuple[float, float, float], ...] | None = None  # right, up, forward
+    gun_ranges: tuple[tuple[float, float], ...] | None = None  # see native/gun_ranges.py
 
     @property
     def locked_contact(self) -> SensorContact | None:
@@ -569,6 +570,20 @@ def read_sensor_snapshot(
         except Exception:
             pass
 
+    # 7) How far the guns of the active fire group reach. It only matters with a target.
+    gun_ranges = None
+    if locked_c is not None and cache is not None and cache_matches_build:
+        try:
+            from native.gun_ranges import GunCache, read_gun_ranges
+
+            guns = getattr(cache, 'guns', None)
+            if not isinstance(guns, GunCache):
+                guns = cache.guns = GunCache()
+            gun_ranges = read_gun_ranges(
+                session, build_id=build_id, sensor=ss_base, sensor_type=sensor_vt, cache=guns, now=now)
+        except Exception:  # an extra, and the contacts have to go on without it
+            pass
+
     return SensorSnapshot(
         sensor_addr=ss_base,
         own_pos=own_pos,
@@ -587,4 +602,5 @@ def read_sensor_snapshot(
         gimbal_miss_m=gimbal_miss_m,
         gimbal_seen=gimbal_seen,
         own_axes=(our_right, our_up, our_fwd),
+        gun_ranges=gun_ranges,
     )

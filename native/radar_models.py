@@ -295,6 +295,7 @@ class RadarSnapshot:
     gimbal_locked: bool = False
     gimbal_miss_m: float | None = None
     gimbal_seen: bool = False
+    gun_ranges: tuple[tuple[float, float], ...] | None = None  # of the active fire group: maximum range and full damage distance
     view_count: int = 0
     pair_count: int = 0
     raw_visible_byte: int | None = None
@@ -400,6 +401,7 @@ class RadarBridgeCache:
     creation: str | None = None
     build_id: str | None = None
     surroundings: Any = None  # native.surroundings.SurroundingsCache
+    guns: Any = None  # native.gun_ranges.GunCache
     red_since: dict[int, tuple[float, float]] = field(default_factory=dict)  # by contact, the first and last time its mark looked red
 
     def carried_over(self) -> RadarBridgeCache:
@@ -415,6 +417,7 @@ class RadarBridgeCache:
 
     def invalidate(self) -> None:
         self.surroundings = None
+        self.guns = None
         self.red_since = {}
         self.failing_since = None
         self.search_from = 0

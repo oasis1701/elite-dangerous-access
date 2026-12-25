@@ -12,9 +12,10 @@ from ..combat_arbiter import (
     GIMBAL_CONE_ENTER_DEG,
     GIMBAL_CONE_EXIT_DEG,
     evaluate_beacon_mode,
+    hit_strength,
     select_hostile_emitters,
 )
-from ..combat_audio import compute_crosshair_state, compute_lock_pan
+from ..combat_audio import compute_crosshair_state, compute_lock_pan, lock_volume
 from ..combat_tactical_monitor import TAIL_ASPECT_DEG
 from ..destination import current_destination
 from ..enhanced_beacon.speech import clean_beacon_destination_name
@@ -409,6 +410,14 @@ class RadarCompassMixin:
             return None
         return bool(getattr(rad, 'gimbal_tracking', False))
 
+    def _hit_strength(self) -> float | None:
+        """Share of full damage our guns do to the target from here, or None when that is unreadable."""
+        rad = getattr(self, '_latest_radar_snap', None)
+        age = time.monotonic() - float(getattr(self, '_latest_radar_snap_mono', 0.0) or 0.0)
+        if rad is None or age > 1.0:
+            return None
+        return hit_strength(getattr(rad, 'gun_ranges', None), getattr(rad, 'targeted_distance_m', None))
+
     def _push_effective_compass_to_assists(
         self,
         effective,
@@ -434,8 +443,14 @@ class RadarCompassMixin:
 
         cone_enter = float(flags.get('firing_cone_enter_deg', GIMBAL_CONE_ENTER_DEG))
         gun_follows = self._gun_follows_target() if cone_enter > FIXED_CONE_ENTER_DEG else None
-        # A gun at rest can happen to point at a ship far out of range. Only the game's own lock counts there.
-        gun_locked = gun_follows is True and bool(getattr(self._latest_radar_snap, 'gimbal_locked', False))
+        # The range of the guns decides, as the game has it. Without that, the game's lock counts, but not against its
+        # "Out of Range" display, because a gun at rest that points straight at a ship looks locked on.
+        strength = self._hit_strength()
+        if strength is not None:
+            in_range = strength > 0.0
+        else:
+            gun_locked = gun_follows is True and bool(getattr(self._latest_radar_snap, 'gimbal_locked', False))
+            in_range = bool(flags.get('combat_in_range', False)) or (gun_locked and not flags.get('weapons_out_of_range', False))
         prev_decision = getattr(self, '_last_beacon_mode_decision', None)
         decision = evaluate_beacon_mode(
             supercruise=bool(flags.get('supercruise', False)),
@@ -456,7 +471,7 @@ class RadarCompassMixin:
             radar_has_armed=has_armed,
             # The beacon leads elsewhere with these two, so it is no chase and no gun tone.
             radar_target_is_ship=target_is_ship and eff_src != 'tracked' and getattr(self, '_beacon_choice', None) is None,
-            in_range=gun_locked or bool(flags.get('combat_in_range', False)),
+            in_range=in_range,
             charging_to_leave=bool(flags.get('fsd_charging', False)),
         )
         self._last_beacon_mode_decision = decision
@@ -480,7 +495,7 @@ class RadarCompassMixin:
                 was_locked=bool(getattr(self, '_last_crosshair_locked', False)),
                 native_locked=gun_follows is True or bool(flags.get('native_locked', False)),
             )
-            # The game's own lock beats the angle and the range, which are only guesses at what a gun can hit.
+            # The game's own lock beats the angle, which is only a guess at what a gun can hit.
             if ch_state.locked and gun_follows is not False:
                 aspect = getattr(getattr(self, '_latest_radar_snap', None), 'targeted_aspect_deg', None)
                 was_on_tail = bool(getattr(self, '_lock_tone_on_tail', False))
@@ -488,6 +503,7 @@ class RadarCompassMixin:
                 lock_state = replace(
                     ch_state,
                     pan=compute_lock_pan(float(getattr(effective, 'azimuth_deg', 0.0))),
+                    gain=ch_state.gain * lock_volume(strength),
                     on_tail=self._lock_tone_on_tail,
                 )
         self._last_crosshair_locked = lock_state is not None

@@ -338,7 +338,7 @@ class AutoMountAndRangeTests(unittest.TestCase):
         self.assertEqual([(k, d['fired']) for k, d in records], [('combat_shots', 7), ('combat_shots', 2)])
         self.assertEqual(records[0][1], {
             'fired': 7, 'left': 1780, 'distance': '820m', 'off_axis_deg': 4.3,
-            'gun_follows': True, 'gun_miss_m': 3.1, 'on_target_tone': True})
+            'gun_follows': True, 'gun_miss_m': 3.1, 'hit_strength': None, 'on_target_tone': True})
 
     def test_select_hostile_emitters_excludes_locked_target(self):
         rad = SimpleNamespace(

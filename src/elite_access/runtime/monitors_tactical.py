@@ -7,7 +7,7 @@ import re
 import time
 
 from ..accessibility import AccessibilityEngine
-from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, resolve_firing_cone_deg
+from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, hit_strength, resolve_firing_cone_deg
 from ..combat_tactical_monitor import _parse_pct
 from ..flight_monitor import parse_normal_space_speed_ms
 from ..proximity_beacon import ProximityAudioBeacon
@@ -568,6 +568,7 @@ class TacticalMonitorsMixin:
             flags = getattr(self, '_cached_flight_flags', None)
             if isinstance(flags, dict):
                 flags['combat_in_range'] = False
+                flags['weapons_out_of_range'] = False
                 flags['native_locked'] = False
             return
 
@@ -599,7 +600,7 @@ class TacticalMonitorsMixin:
             if not isinstance(td_m, bool) and isinstance(td_m, (int, float)) and math.isfinite(td_m) and td_m >= 0.0:
                 from ..star_avoidance import format_radar_distance
                 t_dist_txt = format_radar_distance(float(td_m)) or None
-        in_range, _rng_reason, _dist_m = evaluate_combat_range(
+        in_range, range_reason, _dist_m = evaluate_combat_range(
             combat_snap,
             target_distance_text=t_dist_txt,
             was_in_range=was_in_range,
@@ -611,6 +612,7 @@ class TacticalMonitorsMixin:
         )
 
         flags['combat_in_range'] = in_range
+        flags['weapons_out_of_range'] = range_reason == 'weapon_hud_out_of_range'
         flags['firing_cone_enter_deg'] = cone.enter_deg
         flags['firing_cone_exit_deg'] = cone.exit_deg
         flags['native_locked'] = cone.native_locked
@@ -802,11 +804,13 @@ class TacticalMonitorsMixin:
         off = getattr(compass, 'off_axis_deg', None)
         rad = getattr(self, '_latest_radar_snap', None)
         miss = getattr(rad, 'gimbal_miss_m', None)
+        strength = hit_strength(getattr(rad, 'gun_ranges', None), getattr(rad, 'targeted_distance_m', None))
         return {
             'distance': distance_text,
             'off_axis_deg': round(float(off), 1) if isinstance(off, (int, float)) else None,
             'gun_follows': bool(getattr(rad, 'gimbal_tracking', False)),
             'gun_miss_m': round(float(miss), 1) if isinstance(miss, (int, float)) else None,
+            'hit_strength': None if strength is None else round(strength, 2),
             'on_target_tone': bool(getattr(self, '_last_crosshair_locked', False)),
         }
 

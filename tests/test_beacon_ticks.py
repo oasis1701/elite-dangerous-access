@@ -348,9 +348,27 @@ class CombatHandoverTests(unittest.TestCase):
         self.assertIsNone(look(1.0)[1])  # a resting gun that happens to point at a distant ship
         gun.gimbal_locked = True
         self.assertTrue(look(25.0)[1].locked)  # the game locked on at 2.9 km, so the tone says so
+        runtime._cached_flight_flags['weapons_out_of_range'] = True
+        self.assertIsNone(look(1.0)[1])  # heard on 2026-12-25 at 5.6 km, while the display said "Out of Range"
+        runtime._cached_flight_flags['weapons_out_of_range'] = False
+        # The guns' own numbers beat both. The tone is as loud as the hits are strong.
+        full = look(1.0)[1].gain
+        gun.gun_ranges = ((3000.0, 500.0),)
+        for metres, share in ((5600.0, None), (3000.0, None), (2999.0, 0.25), (1750.0, 0.625), (500.0, 1.0), (90.0, 1.0)):
+            gun.targeted_distance_m = metres
+            state, tone = look(1.0)
+            self.assertEqual(state['yield_to_crosshair'], share is not None, metres)
+            if share is None:
+                self.assertIsNone(tone, metres)
+            else:
+                self.assertAlmostEqual(tone.gain, full * share, places=3, msg=metres)
+        gun.gun_ranges = ((3000.0, 500.0), (4000.0, 2000.0))  # a laser and a multi-cannon: the better one counts
+        gun.targeted_distance_m = 1900.0
+        self.assertAlmostEqual(look(1.0)[1].gain, full)
+        gun.gun_ranges = None
         gun.gimbal_locked = False
         runtime._cached_flight_flags['combat_in_range'] = True
-        self.assertAlmostEqual(tones[-1].pan, 1.0)  # 25 degrees to the right
+        self.assertAlmostEqual(look(25.0)[1].pan, 1.0)  # 25 degrees to the right
         for aspect, on_tail in ((150.0, False), (30.0, True), (55.0, True), (70.0, False), (55.0, False), (None, False)):
             gun.targeted_aspect_deg = aspect
             self.assertEqual(look(5.0)[1].on_tail, on_tail, aspect)

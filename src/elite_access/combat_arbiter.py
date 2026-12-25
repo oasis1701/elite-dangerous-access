@@ -200,6 +200,23 @@ def parse_distance_meters(raw_text: Any) -> float | None:
     return None
 
 
+def hit_strength(ranges: Sequence[tuple[float, float]] | None, distance_m: float | None) -> float | None:
+    """Share of full damage that the best gun of the fire group does at this distance, or None when it is not known.
+
+    ``ranges`` holds the maximum range and the full damage distance of each gun, read from the game. The game itself takes the damage
+    down in a straight line between the two.
+    """
+    if not ranges or distance_m is None:
+        return None
+
+    def share(far: float, full: float) -> float:
+        if distance_m >= far:
+            return 0.0
+        return 1.0 if distance_m <= full else (far - distance_m) / (far - full)
+
+    return max(share(far, full) for far, full in ranges)
+
+
 def evaluate_combat_range(
     combat_snap: Any = None,
     *,
