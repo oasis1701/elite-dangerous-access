@@ -417,6 +417,45 @@ class BlueZoneSpeechTests(unittest.TestCase):
         self.assertEqual(self._run(steps), [(1, 'combat:turn_blue')])
 
 
+class SpeedMatchSpeechTests(unittest.TestCase):
+    def _run(self, steps, **fixed):
+        """Steps are time, target, our speed and the target's speed."""
+        mon, said = CombatTacticalMonitor(), []
+        for now, target, own, his in steps:
+            res = mon.update(now=now, **{
+                'combat_active': False, 'target_locked': bool(target), 'target_name': 'Solar Fluke',
+                'target_handle': target, 'own_speed_mps': own, 'target_speed_mps': his, **fixed})
+            said += [(now, key.removeprefix('combat:speed_')) for _, _, key in res.alerts if key.startswith('combat:speed_')]
+        return said
+
+    def test_said_at_once_for_a_target_and_again_after_a_lasting_change(self):
+        steps = [(t, 7, own, 100.0) for t, own in enumerate([60, 60, 60, 60, 95, 95, 95, 118, 118, 118, 130, 130, 130])]
+        self.assertEqual(self._run(steps), [(0, 'slower'), (6, 'matched'), (12, 'faster')])
+
+    def test_another_target_is_said_at_once(self):
+        self.assertEqual(self._run([(0, 7, 60, 100.0), (1, 8, 60, 30.0)]), [(0, 'slower'), (1, 'faster')])
+
+    def test_the_same_target_picked_again_is_said_again(self):
+        self.assertEqual(self._run([(0, 7, 60, 100.0), (1, 0, 60, None), (2, 0, 60, None), (3, 7, 60, 100.0)]),
+                         [(0, 'slower'), (3, 'slower')])
+
+    def test_short_changes_and_gaps_in_the_reading_stay_silent(self):
+        self.assertEqual(self._run([(t, 7, 60 if t % 2 else 140, 100.0) for t in range(12)]), [(0, 'faster')])
+        self.assertEqual(self._run([(0, 7, 60, 100.0), (4, 7, 140, 100.0), (4.5, 7, None, None), (6, 7, 140, 100.0)]), [(0, 'slower')])
+
+    def test_it_waits_for_the_name_of_the_target(self):
+        mon, said = CombatTacticalMonitor(), []
+        for now, name in ((0.0, None), (0.4, None), (0.6, 'Sidewinder')):
+            res = mon.update(now=now, combat_active=False, target_locked=True, target_name=name,
+                             target_handle=7, own_speed_mps=60.0, target_speed_mps=100.0)
+            said += [text for text, _, _ in res.alerts]
+        self.assertEqual(said, ['Target locked: Sidewinder', 'Slower than target'])
+
+    def test_silent_without_a_ship_or_in_quiet_mode(self):
+        self.assertEqual(self._run([(t, 0, 60, 100.0) for t in range(4)], target_locked=True), [])
+        self.assertEqual(self._run([(t, 7, 60, 100.0) for t in range(4)], verbosity='quiet'), [])
+
+
 class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
     def test_rear_crossing_vitals_hit_sfx_and_shield_break_with_v2_keys(self):
         mon = CombatTacticalMonitor()

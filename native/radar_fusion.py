@@ -298,6 +298,7 @@ def enrich_radar_snapshot_with_sensors(
     )
     lead_off_raw = getattr(sensor_snap, 'lead_offset_deg', None)
     gimbal_trk = bool(getattr(sensor_snap, 'gimbal_tracking', False))
+    locked = next((c for c in contacts if getattr(c, 'is_locked', False)), None)
     return RadarSnapshot(
         visible=snap.visible,
         spheres=snap.spheres,
@@ -312,7 +313,9 @@ def enrich_radar_snapshot_with_sensors(
         own_local_velocity_mps=own_local if _is_finite_vec3(own_local) else None,
         targeted_distance_m=targeted_dist_m,
         targeted_closing_speed_mps=targeted_closing_mps,
-        targeted_aspect_deg=next((getattr(c, 'aspect_deg', None) for c in contacts if getattr(c, 'is_locked', False)), None),
+        targeted_speed_mps=getattr(locked, 'speed_mps', None),
+        targeted_handle=getattr(locked, 'handle_obj', 0),
+        targeted_aspect_deg=getattr(locked, 'aspect_deg', None),
         lead_position=lead_pos,
         lead_offset_deg=float(lead_off_raw) if _is_finite_number(lead_off_raw) else None,
         gimbal_tracking=gimbal_trk,

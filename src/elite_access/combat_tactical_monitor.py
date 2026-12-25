@@ -23,6 +23,7 @@ from typing import Any, Mapping, Sequence
 from .accessibility import CRITICAL, FOCUS, WARNING
 from .combat_arbiter import format_bound_action, parse_distance_meters
 from .i18n import pick, t
+from .speed_match import SpeedMatch, speed_match_text
 
 
 _PERCENT_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*%')
@@ -174,6 +175,7 @@ class CombatTacticalMonitor:
         self._closing_armed: set[float] = set()
         self._reset_aspect()
         self._reset_turn_zone()
+        self._speed_match = SpeedMatch()
         self._last_range_cue_at: float = -1e9
         self._last_collision_cue_at: float = -1e9
 
@@ -262,6 +264,9 @@ class CombatTacticalMonitor:
         turn_zone: tuple[int, int] | None = None,
         speed_mps: float | None = None,
         turn_zone_mps: tuple[float, float] | None = None,
+        target_handle: int = 0,
+        target_speed_mps: float | None = None,
+        own_speed_mps: float | None = None,
         target_shield_pct: Any = None,
         target_hull_pct: Any = None,
         own_shields_up: bool | None = None,
@@ -424,6 +429,7 @@ class CombatTacticalMonitor:
         # Spoken for any targeted ship, scanned or not and with hardpoints in or out, as the fork's owner asked.
         if not self._was_target_locked:
             self._reset_turn_zone()
+            self._speed_match.reset()
         aiming = self._was_target_locked and not quiet
         turn_state = self._update_turn_zone(
             now, speed_bars if aiming else None, turn_zone, speed_mps, turn_zone_mps)
@@ -434,6 +440,12 @@ class CombatTacticalMonitor:
                 FOCUS + 4,
                 f'combat:turn_{turn_state}',
             ))
+
+        # Our speed against the target's, as the owner asked. It waits until the name of a new target was said.
+        if aiming and self._lock_pending_voice_since is None:
+            match = self._speed_match.update(now, target_handle, own_speed_mps, target_speed_mps)
+            if match is not None:
+                out.alerts.append((speed_match_text(match), FOCUS + 3, f'combat:speed_{match}'))
 
         if not combat_active:
             self._rear_state = False

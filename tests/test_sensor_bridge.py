@@ -401,6 +401,23 @@ class AspectTests(unittest.TestCase):
                 self.assertAlmostEqual(aspect if aspect is not None else -1.0, expected, delta=0.1)
 
 
+class TargetSpeedTests(unittest.TestCase):
+    def test_the_target_is_handed_on_with_its_speed(self) -> None:
+        from native.radar_fusion import enrich_radar_snapshot_with_sensors
+        from native.radar_models import RadarSnapshot
+        from native.sensor_bridge import SensorContact, SensorSnapshot
+
+        def contact(handle, locked, speed):
+            return SensorContact(handle_obj=handle, flags=0x81, distance_m=600.0, is_locked=locked, is_dynamic=True, speed_mps=speed)
+
+        for locked, expected in ((True, (0x52, 101.0)), (False, (0, None))):
+            sensors = SensorSnapshot(sensor_addr=1, own_pos=(0.0, 0.0, 0.0), own_vel=(0.0, 0.0, 70.0), own_speed_mps=70.0,
+                                     contacts=(contact(0x51, False, 30.0), contact(0x52, locked, 101.0)))
+            got = enrich_radar_snapshot_with_sensors(RadarSnapshot(visible=True), sensors)
+            self.assertEqual((got.targeted_handle, got.targeted_speed_mps), expected)
+            self.assertEqual(got.own_speed_mps, 70.0)
+
+
 class GunFollowsTargetTests(unittest.TestCase):
     def _look(self, target_deg: float, gun_deg: float, *, follows: bool, lead_deg: float | None = None):
         def node(wid, deg, scale=0.0938, dist=600.0):

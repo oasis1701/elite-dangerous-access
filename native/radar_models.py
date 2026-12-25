@@ -288,6 +288,8 @@ class RadarSnapshot:
     own_local_velocity_mps: tuple[float, float, float] | None = None  # right, forward, up
     targeted_distance_m: float | None = None
     targeted_closing_speed_mps: float | None = None
+    targeted_speed_mps: float | None = None
+    targeted_handle: int = 0  # tells one target from the next
     targeted_aspect_deg: float | None = None
     lead_position: tuple[float, float, float] | None = None
     lead_offset_deg: float | None = None

@@ -747,6 +747,10 @@ class TacticalMonitorsMixin:
             turn_zone=getattr(hud_snap, 'turn_zone', None),
             speed_mps=speed_mps,
             turn_zone_mps=zone_mps,
+            # Only ships have a speed worth matching. Both speeds come from the same reading.
+            target_handle=getattr(rad_snap, 'targeted_handle', 0) if target_is_ship and not (docking_now or scooping) else 0,
+            target_speed_mps=getattr(rad_snap, 'targeted_speed_mps', None),
+            own_speed_mps=getattr(rad_snap, 'own_speed_mps', None),
             target_shield_pct=t_shield,
             target_hull_pct=t_hull,
             own_shields_up=own_shields_up,
