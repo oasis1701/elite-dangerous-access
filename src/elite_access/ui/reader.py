@@ -28,6 +28,8 @@ class _DefaultScaleformReader:
         self._ship_hub = None
         self._kept_radar = None  # where the radar was, for when only the collector restarts
         self._data_hub = None
+        self._fss_screen = None
+        self._fss_signals = None
         self._collector_sha: str | None = None
 
     def _ensure_session(self, context: ProductContext):
@@ -73,6 +75,8 @@ class _DefaultScaleformReader:
                 self._ship_hub.invalidate()
             if self._data_hub is not None:
                 self._data_hub.invalidate()
+            self._fss_screen = None
+            self._fss_signals = None
         return self._session, self._cache
 
     def read_focus(self, context: ProductContext, *, gui_focus: int | None, should_abort=None):
@@ -270,6 +274,20 @@ class _DefaultScaleformReader:
             if snapshot is not None:
                 return snapshot, time.monotonic_ns()
         return None
+
+    def read_fss(self, context: ProductContext, *, with_text: bool = True):
+        """Scanner state and, when asked for, what its screen writes."""
+        from native import fss_bridge
+
+        session, _cache = self._ensure_session(context)
+        if self._fss_signals is None:
+            self._fss_signals = fss_bridge.FssSignals()
+        snapshot = fss_bridge.read_fss_state(session, self._fss_signals)
+        if snapshot is None or not with_text:
+            return snapshot, None
+        if self._fss_screen is None:
+            self._fss_screen = fss_bridge.FssScreen()
+        return snapshot, self._fss_screen.read_text(session)
 
     def _ensure_ship_hub(self):
         if self._ship_hub is None:

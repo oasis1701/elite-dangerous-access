@@ -41,6 +41,7 @@ from .dashboard_tactical_sync import DashboardTacticalSyncMixin
 from .assist_line import AssistLineMixin
 from .beacon_line import BeaconLineMixin
 from .beacon_switch import BeaconSwitchMixin
+from .fss_sync import FssSyncMixin
 from .glide_start import GlideStartMixin
 from .drive_prompt import DrivePromptMixin
 from .enhanced_beacon_sync import EnhancedBeaconSyncMixin
@@ -76,6 +77,7 @@ class ProductWorker(
     BeaconSwitchMixin,
     AssistLineMixin,
     DrivePromptMixin,
+    FssSyncMixin,
     ObjectTrackingMixin,
 ):
     JOURNAL_POLL_INTERVAL_S = 0.15
@@ -211,6 +213,7 @@ class ProductWorker(
         self._flight_hud_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._ship_computer_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._orbital_samples: queue.SimpleQueue = queue.SimpleQueue()
+        self._fss_speech: queue.SimpleQueue = queue.SimpleQueue()
         self._docking_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._combat_survival_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._collision_samples: queue.SimpleQueue = queue.SimpleQueue()

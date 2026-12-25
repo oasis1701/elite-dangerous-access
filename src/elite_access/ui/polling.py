@@ -34,6 +34,9 @@ class _PollLoopState:
         'last_native_status_poll',
         'last_ship_state_poll',
         'last_data_flow_poll',
+        'last_fss_poll',
+        'last_fss_text_poll',
+        'last_fss_menu_poll',
     )
 
     def __init__(self) -> None:
@@ -50,6 +53,9 @@ class _PollLoopState:
         self.last_native_status_poll = 0.0
         self.last_ship_state_poll = 0.0
         self.last_data_flow_poll = 0.0
+        self.last_fss_poll = 0.0
+        self.last_fss_text_poll = 0.0
+        self.last_fss_menu_poll = 0.0
 
 
 class PollingMixin:
@@ -120,6 +126,8 @@ class PollingMixin:
                         self._wake.clear()
                     if paused:
                         self._wait_paused(0.2)
+                        continue
+                    if self._poll_fss(reader, loop_state, monitor_cfg['gui_focus'], fg_ns):
                         continue
                     if self._poll_cockpit_monitors(reader, loop_state, monitor_cfg, fg_ns):
                         continue
