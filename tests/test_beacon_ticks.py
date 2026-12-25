@@ -354,7 +354,7 @@ class CombatHandoverTests(unittest.TestCase):
         # The guns' own numbers beat both. The tone is as loud as the hits are strong.
         full = look(1.0)[1].gain
         gun.gun_ranges = ((3000.0, 500.0),)
-        for metres, share in ((5600.0, None), (3000.0, None), (2999.0, 0.25), (1750.0, 0.625), (500.0, 1.0), (90.0, 1.0)):
+        for metres, share in ((5600.0, None), (3000.0, None), (2999.0, 0.1), (1750.0, 0.316), (500.0, 1.0), (90.0, 1.0)):
             gun.targeted_distance_m = metres
             state, tone = look(1.0)
             self.assertEqual(state['yield_to_crosshair'], share is not None, metres)

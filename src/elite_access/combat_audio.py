@@ -58,7 +58,7 @@ LOCK_PAN_FULL_DEG = 22.0
 LOCK_PAN_CURVE = 0.7
 LOCK_TAIL_NOTE_RATIO = 1.15
 # The lock tone gets louder as the hits get stronger. This is its volume where they do almost nothing. Our own choice.
-LOCK_QUIETEST = 0.25
+LOCK_QUIETEST = 0.1
 CROSSHAIR_CENTER_BOOST_DEG = 4.0
 HOSTILE_LOOP_MAX_GAIN = 0.28
 ONESHOT_DEFAULT_GAIN = 0.48
@@ -160,8 +160,11 @@ def compute_lock_pan(azimuth_deg: float) -> float:
 
 
 def lock_volume(strength: float | None) -> float:
-    """How loud the lock tone is for hits that do this share of full damage. Unknown counts as full."""
-    return 1.0 if strength is None else LOCK_QUIETEST + (1.0 - LOCK_QUIETEST) * max(0.0, min(1.0, strength))
+    """How loud the lock tone is for hits that do this share of full damage. Unknown counts as full.
+
+    The ear hears ratios, so equal steps in strength multiply the volume by the same amount.
+    """
+    return 1.0 if strength is None else LOCK_QUIETEST ** (1.0 - max(0.0, min(1.0, strength)))
 
 
 def compute_crosshair_pulse_hz(off_axis_deg: float, cone_enter_deg: float) -> float:
