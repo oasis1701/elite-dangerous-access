@@ -58,7 +58,7 @@ LOCK_PAN_FULL_DEG = 22.0
 LOCK_PAN_CURVE = 0.7
 LOCK_TAIL_NOTE_RATIO = 1.15
 # The lock tone gets louder as the hits get stronger. This is its volume where they do almost nothing. Our own choice.
-LOCK_QUIETEST = 0.1
+LOCK_QUIETEST = 0.03
 CROSSHAIR_CENTER_BOOST_DEG = 4.0
 HOSTILE_LOOP_MAX_GAIN = 0.28
 ONESHOT_DEFAULT_GAIN = 0.48
