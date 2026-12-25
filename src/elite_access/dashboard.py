@@ -1407,7 +1407,7 @@ class ShipDashboard:
                     )
                 elif inv:
                     cargo_detail = ', '.join(
-                        f"{i.get('Name_Localised') or i.get('Name', '?')} {format_tons(i['Count'])}"
+                        f"{self.engine.cargo_names.name(i)} {format_tons(i['Count'])}"
                         + (pick(' (도난)', ' (stolen)') if i.get('Stolen') else '')
                         for i in inv[:10]
                     )
