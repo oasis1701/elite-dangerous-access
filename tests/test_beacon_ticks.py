@@ -365,8 +365,11 @@ class CombatHandoverTests(unittest.TestCase):
         gun.gun_ranges = ((3000.0, 500.0), (4000.0, 2000.0))  # a laser and a multi-cannon: the better one counts
         gun.targeted_distance_m = 1900.0
         self.assertAlmostEqual(look(1.0)[1].gain, full)
+        # In range by the numbers, but nobody knows where the gun points. The angle alone is no lock that far out.
+        gun.gimbal_seen = gun.gimbal_tracking = gun.gimbal_locked = False
+        self.assertIsNone(look(1.0)[1])
+        gun.gimbal_seen = gun.gimbal_tracking = True
         gun.gun_ranges = None
-        gun.gimbal_locked = False
         runtime._cached_flight_flags['combat_in_range'] = True
         self.assertAlmostEqual(look(25.0)[1].pan, 1.0)  # 25 degrees to the right
         for aspect, on_tail in ((150.0, False), (30.0, True), (55.0, True), (70.0, False), (55.0, False), (None, False)):

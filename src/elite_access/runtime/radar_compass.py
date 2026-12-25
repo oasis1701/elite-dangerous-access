@@ -448,6 +448,9 @@ class RadarCompassMixin:
         strength = self._hit_strength()
         if strength is not None:
             in_range = strength > 0.0
+            if gun_follows is None and cone_enter > FIXED_CONE_ENTER_DEG:
+                # Nobody knows where the gun points, and the angle alone is a poor guess far out. The old limits are safer here.
+                in_range = in_range and bool(flags.get('combat_in_range', False))
         else:
             gun_locked = gun_follows is True and bool(getattr(self._latest_radar_snap, 'gimbal_locked', False))
             in_range = bool(flags.get('combat_in_range', False)) or (gun_locked and not flags.get('weapons_out_of_range', False))

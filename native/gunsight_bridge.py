@@ -122,6 +122,11 @@ class GunsightNode:
     off_axis_deg: float
 
 
+# How close to the target's distance a mark must be to count as a gun's sight. Our own choice, from two recorded fights. The lead marker
+# was mostly 3 to 5% off, and a sight mostly under 0.4%, which is how far the ship moves between the two readings.
+_SAME_DISTANCE = 0.005
+
+
 @dataclass(frozen=True)
 class GunsightSnapshot:
     """Classified live 3D gunsight summary (predictive lead + gimbal tracking)."""
@@ -185,8 +190,14 @@ def classify_gunsight_nodes(
         dist_ratio = abs(float(n.distance_m) - valid_tgt_dist) / max(valid_tgt_dist, 100.0)
         ang_to_tgt = _angle_between_deg(n.unit_xyz, valid_tgt_unit)
 
-        # Idle gimbal reticle hovers near boresight (< 2.2 deg off nose) while target is far off-axis
-        if target_off_axis is not None and target_off_axis > 6.0 and _is_finite_number(n.off_axis_deg) and n.off_axis_deg < 2.2:
+        # The sight of a gun at rest stays near the nose (< 2.2 deg). The game draws a gun's sight at the target's own distance and
+        # the lead marker nearer or farther, which tells them apart when the target is close to the nose as well.
+        if (
+            target_off_axis is not None
+            and (target_off_axis > 6.0 or dist_ratio <= _SAME_DISTANCE)
+            and _is_finite_number(n.off_axis_deg)
+            and n.off_axis_deg < 2.2
+        ):
             gimbal_reticles.append(n)
             continue
 
@@ -235,8 +246,9 @@ def classify_gunsight_nodes(
             if markers and valid_tgt_dist is not None:
                 miss_deg = min(_angle_between_deg(on_line[0].unit_xyz, n.unit_xyz) for n in markers)
                 gimbal_miss_m = math.radians(miss_deg) * valid_tgt_dist
+    # Besides the lead marker there are only sights of guns, so another mark near the nose is a gun at rest.
     gimbal_seen = gimbal_tracking or any(
-        _is_finite_number(g.off_axis_deg) and g.off_axis_deg < 2.2 for g in gimbal_reticles
+        _is_finite_number(g.off_axis_deg) and g.off_axis_deg < 2.2 for g in (*gimbal_reticles, *secondary_lead_reticles)
     )
 
     return GunsightSnapshot(

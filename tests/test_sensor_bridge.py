@@ -435,6 +435,17 @@ class GunFollowsTargetTests(unittest.TestCase):
         self.assertFalse(idle.gimbal_tracking)
         self.assertTrue(idle.gimbal_seen)
 
+    def test_a_gun_at_rest_is_known_when_the_target_is_near_the_nose(self) -> None:
+        # 2026-12-25 at 3.2 km: target 5.7 degrees off the nose, lead marker 8.2, gun 0.4. It counted as unreadable, and so the
+        # lock tone played for a gun that did not follow. 15 rounds missed.
+        for target, gun, lead in ((5.7, 0.4, 8.2), (4.8, 0.4, 7.2), (2.6, 1.0, 5.5), (5.0, 0.4, None)):
+            with self.subTest(target=target, lead=lead):
+                rest = self._look(target, gun, follows=False, lead_deg=lead)
+                self.assertTrue(rest.gimbal_seen)
+                self.assertFalse(rest.gimbal_tracking or rest.gimbal_locked)
+                if lead is None:
+                    self.assertIsNone(rest.lead_unit_xyz)  # a laser has no lead marker, and its sight is none
+
     def test_no_gun_reticle_is_unknown_not_idle(self) -> None:
         empty = classify_gunsight_nodes((), target_unit_xyz=(0.0, 0.0, 1.0), target_distance_m=600.0)
         self.assertFalse(empty.gimbal_seen)
