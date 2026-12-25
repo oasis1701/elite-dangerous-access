@@ -199,7 +199,9 @@ Inside any starter station, open **Starport Services** -> **Mission Board** and 
 
 ### Stage 2: Source & Return / Commodity Missions
 - Example: missions asking you to buy and deliver a commodity such as `Basic Medicines`.
-- Find a station that sells the goods, as described under "Buying and Selling Goods" in Section 4. There, open **Commodities Market**, buy the required tons, check your hold in `4` Internal Panel -> **Inventory** -> **Cargo**, fly back, and turn in the mission.
+- Find a station that sells the goods, as described under "Buying and Selling Goods" in Section 4. There, open **Commodities Market**, buy the required tons, check your hold in `4` Internal Panel -> **Inventory** -> **Cargo**, and fly back.
+- Do not sell the goods in the market there. Open the **Mission Board** and press `Down Arrow` past "No completed missions" to **Mission Depot**. Press `Space`, choose the mission, and press `Space` again.
+- You hear "Deliver Items, Items Delivering 0 / 2". Move to **Confirm**, raise the amount with `Right Arrow`, and press `Space`. The reward comes up right away. Press `Space` on it to complete the mission.
 
 ### Stage 3: Salvage & Cargo Scoop Missions (e.g., `Encrypted Data Storage`)
 This is the best way to practice normal-space maneuvering and 3D cargo-scoop audio:
