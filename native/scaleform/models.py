@@ -471,6 +471,7 @@ class ShipComputerSnapshot:
     headlocked_text: str | None = None
     tutorial_checklist: tuple[str, ...] = ()
     tutorial_control_info: str | None = None
+    drive_prompt: str | None = None  # the line in the middle, such as "Align with target destination"
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -497,6 +498,7 @@ class ShipComputerSnapshot:
             'headlocked_text': self.headlocked_text,
             'tutorial_checklist': list(self.tutorial_checklist),
             'tutorial_control_info': self.tutorial_control_info,
+            'drive_prompt': self.drive_prompt,
             'validated': self.validated,
             'elapsed_ms': self.elapsed_ms,
             'request_count': self.request_count,

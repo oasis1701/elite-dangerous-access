@@ -168,6 +168,23 @@ def supercruise_assist_state(worker: Any) -> str | None:
     return 'waiting' if supercruise and type(target) is int and target != -1 else 'off'
 
 
+def supercruise_assist_reason(worker: Any) -> str | None:
+    """The game's own prompt for why the assist waits, such as 'align with target destination', or None."""
+    if worker._read_valid_state('flight.fsd_charging') is True:
+        return None  # the same place on the screen then says how the charging goes
+    latest = getattr(getattr(worker, 'provider', None), 'latest_ship_computer_snapshot', None)
+    prompt = getattr(latest(max_age_s=2.5), 'drive_prompt', None) if callable(latest) else None
+    if not isinstance(prompt, str) or not prompt.strip() or 'supercruise assist active' in prompt.casefold():
+        return None
+    prompt = prompt.strip().rstrip('.')
+    return prompt[:1].lower() + prompt[1:]
+
+
+def supercruise_assist_waiting_text(worker: Any) -> str:
+    text, reason = pick('슈퍼크루즈 어시스트 대기 중', 'Supercruise Assist waiting'), supercruise_assist_reason(worker)
+    return f'{text}, {reason}' if reason else text
+
+
 def build_destination_readout(worker: Any, hud: Any, *, supercruise: bool, receding: bool) -> str:
     """Collect the worker's destination and format the ``Left Alt + D`` readout."""
     destination, known = current_destination(worker)
@@ -176,5 +193,5 @@ def build_destination_readout(worker: Any, hud: Any, *, supercruise: bool, reced
     if assist == 'active':
         text = f"{text}, {pick('슈퍼크루즈 어시스트 활성', 'Supercruise Assist active')}"
     elif assist == 'waiting':
-        text = f"{text}, {pick('슈퍼크루즈 어시스트 대기 중', 'Supercruise Assist waiting')}"
+        text = f'{text}, {supercruise_assist_waiting_text(worker)}'
     return text
