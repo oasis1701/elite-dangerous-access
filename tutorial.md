@@ -87,6 +87,13 @@ Always use **Left Alt** so Right Alt (language/IME key) is never affected:
 16. `Left Alt + E`: Hostile ship count and nearest hostile neutral 3D bearing, distance (`m`/`km` in normal space), closing/opening cue, and lock status (or armed ships separately when no hostiles are present).
 17. `Left Alt + Q`: Moves the beacon between your target and your destination. You hear "Beacon on destination, Mawson Dock" or "Beacon on target, Dimery Prospect". It changes neither of them. This helps after a launch, because the game keeps the station you have just left targeted until you enter supercruise. An object you track with `Home` counts as a target here. When you target or track something new, the beacon goes to that.
 
+### Prompts of the Ship
+The cockpit display has a line in the middle that says what the ship is waiting for. The mod reads it in the game's own words when it stays for a second.
+
+- "Throttle up to engage" means that the drive is charged and the ship is too slow.
+- "Waiting in queue" means that the station lets other ships go first.
+- "Slow down for auto dock" means that you are too fast for the docking computer.
+
 ### Object List (in the Cockpit)
 The object list has everything a sighted pilot can notice around the ship. That is what the scanner shows, such as ships, stations, wakes, canisters, mining fragments and limpets, and the rocks of a ring, which the scanner never shows. Most things have the name that the game gives them, such as "High Energy FSD Wake" or "Canister (Gold)", and stations are called by their own name. Once you have scanned a ship to the end, you also hear its pilot, as in "Viper Mk IV, Joe O'Byrne, 1.4 km, ahead". In supercruise the list has the ships on the scanner and the stars, planets and moons that the scanner marks, as in "Sharur A 4, planet, 634 light seconds, ahead". Distances are in light seconds, or in megameters when something is close. In a system without population, a planet or moon that you have not scanned is listed without its name. It works on game version 4.5.0.2, while no panel is open.
 

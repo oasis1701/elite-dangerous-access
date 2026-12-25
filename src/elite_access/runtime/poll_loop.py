@@ -518,7 +518,7 @@ class PollLoopMixin:
         self._poll_escape_aligned()
         self._poll_post_jump_complete()
         self._poll_compass_angle_whisper()
-        for line in (getattr(self, name, None) for name in ('_poll_tracking', '_poll_beacon_choice', '_poll_beacon_line', '_poll_assist_line')):
+        for line in (getattr(self, name, None) for name in ('_poll_tracking', '_poll_beacon_choice', '_poll_beacon_line', '_poll_assist_line', '_poll_drive_prompt')):
             if callable(line):
                 line()
         if self.stop.is_set():

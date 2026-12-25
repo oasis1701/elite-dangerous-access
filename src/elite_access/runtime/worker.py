@@ -42,6 +42,7 @@ from .assist_line import AssistLineMixin
 from .beacon_line import BeaconLineMixin
 from .beacon_switch import BeaconSwitchMixin
 from .glide_start import GlideStartMixin
+from .drive_prompt import DrivePromptMixin
 from .enhanced_beacon_sync import EnhancedBeaconSyncMixin
 from .game_attach import GameAttachMixin
 from .hotkeys import HotkeysMixin
@@ -74,6 +75,7 @@ class ProductWorker(
     BeaconLineMixin,
     BeaconSwitchMixin,
     AssistLineMixin,
+    DrivePromptMixin,
     ObjectTrackingMixin,
 ):
     JOURNAL_POLL_INTERVAL_S = 0.15
