@@ -435,8 +435,8 @@ class CombatTacticalMonitor:
             now, speed_bars if aiming else None, turn_zone, speed_mps, turn_zone_mps)
         if turn_state is not None:
             out.alerts.append((
-                {'slow': pick('너무 느림', 'Too slow'), 'blue': pick('블루존', 'Blue zone'),
-                 'fast': pick('너무 빠름', 'Too fast')}[turn_state],
+                {'slow': pick('블루존 미만', 'Below blue zone'), 'blue': pick('블루존', 'Blue zone'),
+                 'fast': pick('블루존 초과', 'Above blue zone')}[turn_state],
                 FOCUS + 4,
                 f'combat:turn_{turn_state}',
             ))
