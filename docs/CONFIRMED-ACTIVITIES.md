@@ -25,4 +25,4 @@ These also appear on the Mission Boards in the starter systems.
 3. "Liberate Encrypted Correspondence".
 4. "Interact with the Hub Access Terminal Datalink".
 
-The [player tutorial](../tutorial.md) has steps for courier, source and return, and salvage missions.
+The [player tutorial](../tutorial.md) has a lesson for each kind of mission above and for the planet port.

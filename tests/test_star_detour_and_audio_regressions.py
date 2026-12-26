@@ -418,7 +418,7 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         self.assertTrue(rt._latest_enhanced_solution.detour_active)
 
     def test_tutorial_docs_explain_audio_polarity_ko_and_en(self):
-        en_txt = (REPO_ROOT / 'tutorial.md').read_text(encoding='utf-8').lower()
+        en_txt = (REPO_ROOT / 'docs' / 'REFERENCE.md').read_text(encoding='utf-8').lower()
         ko_txt = (REPO_ROOT / 'tutorial-kr.md').read_text(encoding='utf-8')
         self.assertIn('audio polarity', en_txt)
         self.assertIn('away', en_txt)
