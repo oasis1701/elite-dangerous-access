@@ -56,7 +56,7 @@ Your first ship, the Sidewinder, has a small tank of 2 tons and no fuel scoop, s
 
 1. Refuel every time you dock, even after a short flight.
 2. Before you launch, press `Left Alt + R` and listen for the fuel and the number of jumps.
-3. Stay with trips of one jump until docking feels easy. The [last lesson](#longer-routes) shows how to plan longer ones.
+3. Stay with trips of one jump until docking feels easy. [Longer routes](#longer-routes) shows how to plan the others.
 
 Jumps are only a part of what you burn. The ship also uses fuel for as long as it flies, so getting lost for half an hour costs fuel too. One trip of four jumps without refueling, with some extra time in between, ended with an almost empty tank.
 
@@ -64,7 +64,7 @@ Jumps are only a part of what you burn. The ship also uses fuel for as long as i
 
 You carry data from Coelho Station in Matet to a station in Dromi. The flight is a single jump of 7 light years, uses about a quarter of a tank and pays between 20,000 and 30,000 credits. Data takes no cargo space, and you don't have to fight anyone.
 
-If you are not in Matet, the lesson works in the same way from any station. Pick a courier mission to a system that is one jump away.
+If you are not in Matet, the lesson works in the same way from any station. Pick a courier mission to a system that is one jump away. To check, press `1` and find the system on the Navigation tab before you accept the mission. If you hear its distance, such as "Dromi, star system, 6.44Ly", one jump is enough. "EXCESS MASS" means that it is too far for one jump.
 
 ### Take the mission
 
@@ -179,8 +179,8 @@ Never sell mission goods in the Commodities Market. You would have to buy them a
 For "Source and return 2 units of Coffee" you buy the goods yourself and bring them back to the station that wants them.
 
 1. Before you accept, find out where the goods are sold. Open the **Commodities Market** in the station, go to the **Sell** tab, and move to the item. `Left Alt + Down Arrow` reads its details one line at a time. Lines that start with "Produced By" name a system, a station and a price.
-2. Accept the mission only if that system is one or two jumps away.
-3. Refuel, plot the route, fly there, and refuel again.
+2. The market gives the distance in light years, not in jumps. To hear the jumps, search for the system in the galaxy map and plot a route, close the map, and press `Left Alt + R`. With a full tank, up to four jumps are fine in the Sidewinder if you refuel when you arrive.
+3. Accept the mission, refuel, fly there, and refuel again before you fly back.
 4. Open the **Commodities Market** there. On the **Buy** tab, press `Space` on the item, raise the amount with `Right Arrow`, press `Down Arrow` to **Buy**, and press `Space`. You hear "Bought 2 tons of coffee".
 5. Fly back. Open the Mission Board, where you hear "Mission Depot, 1" when there is something to hand in. Hand the goods over as in lesson 3.
 
@@ -234,8 +234,8 @@ These trips start near Matet. The fuel is what the jumps alone used in a Sidewin
 Plan a longer route like this.
 
 1. Start with a full tank and press `Left Alt + R` to hear the number of jumps.
-2. Break the trip at a station. From Matet to Sharur, for example, dock at Mawson Dock in Dromi and refuel. Then only three jumps are left.
-3. Listen to the fuel that the mod says after each jump. Below 50 percent, dock and refuel before you jump again.
+2. Four jumps on a full tank are fine if you fly straight to the station at the end and refuel there. From Matet to Sharur, you arrive with a little less than half a tank.
+3. Listen to the fuel that the mod says after each jump. If you lose a lot of time on the way, or if the route has more than four jumps, dock at a station on the way and refuel. On the way to Sharur, that is Mawson Dock in Dromi.
 4. Not every system has a station. If you don't know whether the next ones do, don't count on it.
 
 After a jump in the middle of a route, the beacon goes to the next star. Get away from the star first, then press `Ctrl+J` again.
