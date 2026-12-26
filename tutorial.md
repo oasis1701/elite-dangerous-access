@@ -240,6 +240,27 @@ Plan a longer route like this.
 
 After a jump in the middle of a route, the beacon goes to the next star. Get away from the star first, then press `Ctrl+J` again.
 
+## Use a flight stick
+
+You can fly with a flight stick and keep all the keyboard keys. Setting it up in the game's own menu is hard with a screen reader, so let an AI assistant that can work on your PC, such as Claude Code, do it with you. Do the first lessons with the keyboard if you like, because you can add the stick at any time.
+
+Plug in the stick, close the game, and give your assistant this text:
+
+```
+Help me set up my flight stick for Elite Dangerous. Follow docs/FLIGHT-STICK.md in the folder of the accessibility mod. I use NVDA, so ask me for one movement at a time and tell me when to start and stop. Make a backup of my key settings first.
+```
+
+The assistant asks you to pull the stick back, tilt it, twist it and move the throttle, and to press the buttons you want for firing. Put firing on the stick, because holding `Space` on the keyboard silences NVDA.
+
+Always plug in the stick before you start the game. Then test it in open space, with a station selected and roughly ahead of you:
+
+1. Pull the stick back for a moment and press `Left Alt + G`. The nose went up, so the station should now be below you.
+2. Point at the station again, twist the stick to the right for a moment, and press `Left Alt + G`. The station should now be on your left.
+3. Push the throttle forward and press `Left Alt + S`. The speed should go up.
+4. Tilt the stick to the right. The ship should roll to the right.
+
+If a direction is wrong, tell your assistant which one. Close the game first, because the file can only be changed then.
+
 ## If something goes wrong
 
 ### You have lost track of where you are
