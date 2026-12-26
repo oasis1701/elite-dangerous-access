@@ -5,7 +5,9 @@ the module size ceiling. Pure read-only, zero OCR, fail-closed on invalid/non-fi
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import math
+import time
 from typing import Any
 
 
@@ -83,6 +85,59 @@ def classify_blip_affiliation(
     return 'neutral_orange'
 
 
+# Where the game's code draws the lines (RVA 0x38CBA40, read on 4.5.0.2).
+HOSTILE_STANDING, FRIENDLY_STANDING, UNIDENTIFIED_STANDING = -90.0, 4.0, 3.4e38
+# Our own choices. While its colour changes, a mark passes through red for up to 1.2 seconds. A mark may also blink.
+RED_HOLDS_S, RED_GAP_S = 3.0, 1.5
+_NO_CONTACT = 0  # stands for the red marks that belong to no contact
+
+
+def is_standing(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not math.isnan(value)
+
+
+def affiliation_from_standing(standing: float) -> str:
+    """How a ship stands towards us, from the game's own number."""
+    if standing <= HOSTILE_STANDING:
+        return 'hostile_red'
+    if standing >= UNIDENTIFIED_STANDING:
+        return 'unresolved'
+    return 'ally_green' if standing >= FRIENDLY_STANDING else 'neutral_orange'
+
+
+def held_red(red_since: dict[int, tuple[float, float]], handles: set[int], now: float) -> set[int]:
+    """Which of the contacts with a red mark have had one for long enough. ``red_since`` keeps the first and the last time of each."""
+    for handle in handles:
+        first, last = red_since.get(handle, (now, now))
+        red_since[handle] = (first if now - last <= RED_GAP_S else now, now)
+    for handle in [h for h, (_first, last) in red_since.items() if now - last > RED_GAP_S]:
+        del red_since[handle]
+    return {h for h in handles if now - red_since[h][0] >= RED_HOLDS_S}
+
+
+def judged_affiliations(blips: Any, contacts: Any, matched: dict[int, Any], red_since: dict[int, tuple[float, float]], now: float) -> list[str]:
+    """The affiliation of each mark, where only the question of hostile or not is taken from the game's number.
+
+    Marks fade from one colour to another, so a ship that nobody has identified looks red for a moment. On 24 December 2026 all 84 red
+    ships were such ones. Nobody has met a ship at -90 yet, so a mark that stays red still counts as hostile."""
+    found = [b.affiliation for b in blips]
+    if not any(is_standing(getattr(c, 'standing', None)) for c in contacts):
+        return found  # a game version whose number we don't know
+    held = held_red(red_since, {getattr(matched.get(i), 'handle_obj', _NO_CONTACT) for i, a in enumerate(found) if a == 'hostile_red'}, now)
+    seen = {c.handle_obj for c in matched.values()}
+    # A red mark may have been given to the wrong ship when the place of the hostile one could not be read.
+    missed = any(is_standing(c.standing) and c.standing <= HOSTILE_STANDING and c.handle_obj not in seen for c in contacts)
+    for i, colour in enumerate(found):
+        c = matched.get(i)
+        standing = getattr(c, 'standing', None)
+        if is_standing(standing) and standing <= HOSTILE_STANDING:
+            found[i] = 'hostile_red'
+        elif colour == 'hostile_red' and (c is None or is_standing(standing)):
+            if not missed and getattr(c, 'handle_obj', _NO_CONTACT) not in held:
+                found[i] = 'neutral_orange'
+    return found
+
+
 def blip_sort_distance(blip: Any) -> float:
     """Sort key preferring true sensor meter distance over rim-saturated ``distance_norm``."""
     dm = getattr(blip, 'distance_m', None)
@@ -97,6 +152,8 @@ def enrich_radar_snapshot_with_sensors(
     sensor_snap: Any,
     *,
     max_match_angle_deg: float = 12.0,
+    red_since: dict[int, tuple[float, float]] | None = None,
+    now: float = 0.0,
 ) -> Any:
     """Fuse ``RadarRenderSystem`` semantic blips with ``SensorSystem`` true 3D meters & velocities."""
     from native.radar_bridge import RadarBlip, RadarSnapshot
@@ -162,6 +219,7 @@ def enrich_radar_snapshot_with_sensors(
 
     # 3) Build enriched blips with exact instant body-frame direction + real meters + velocity
     new_blips: list[RadarBlip] = []
+    judged = judged_affiliations(blips, contacts, matched_b_to_c, {} if red_since is None else red_since, now)
     targeted_pos = snap.targeted_position
     targeted_dist_m: float | None = None
     targeted_closing_mps: float | None = None
@@ -169,7 +227,7 @@ def enrich_radar_snapshot_with_sensors(
     for bi, b in enumerate(blips):
         c = matched_b_to_c.get(bi)
         if c is None:
-            new_blips.append(b)
+            new_blips.append(b if judged[bi] == b.affiliation else replace(b, affiliation=judged[bi]))
             continue
         nx, ny, nz = b.x, b.y, b.z
         clock = b.clock
@@ -193,7 +251,7 @@ def enrich_radar_snapshot_with_sensors(
             hollow=b.hollow,
             hardpoints=b.hardpoints,
             targeted=is_tgt,
-            affiliation=b.affiliation,
+            affiliation=judged[bi],
             x=float(nx),
             y=float(ny),
             z=float(nz),
@@ -231,6 +289,7 @@ def enrich_radar_snapshot_with_sensors(
             targeted_pos = (float(lc_unit[0]), float(lc_unit[1]), float(lc_unit[2]))
 
     new_blips.sort(key=lambda b: (0 if b.targeted else 1, blip_sort_distance(b)))
+    own_local = getattr(sensor_snap, 'own_local_vel', None)
     lead_u = getattr(sensor_snap, 'lead_unit_xyz', None)
     lead_pos = (
         (float(lead_u[0]), float(lead_u[1]), float(lead_u[2]))
@@ -239,6 +298,7 @@ def enrich_radar_snapshot_with_sensors(
     )
     lead_off_raw = getattr(sensor_snap, 'lead_offset_deg', None)
     gimbal_trk = bool(getattr(sensor_snap, 'gimbal_tracking', False))
+    locked = next((c for c in contacts if getattr(c, 'is_locked', False)), None)
     return RadarSnapshot(
         visible=snap.visible,
         spheres=snap.spheres,
@@ -250,11 +310,19 @@ def enrich_radar_snapshot_with_sensors(
         radar_obj_addr=snap.radar_obj_addr,
         sensor_enriched=bool(matched_b_to_c or targeted_dist_m is not None),
         own_speed_mps=float(own_spd_raw) if (_is_finite_number(own_spd_raw) and float(own_spd_raw) >= 0.0) else None,
+        own_local_velocity_mps=own_local if _is_finite_vec3(own_local) else None,
         targeted_distance_m=targeted_dist_m,
         targeted_closing_speed_mps=targeted_closing_mps,
+        targeted_speed_mps=getattr(locked, 'speed_mps', None),
+        targeted_handle=getattr(locked, 'handle_obj', 0),
+        targeted_aspect_deg=getattr(locked, 'aspect_deg', None),
         lead_position=lead_pos,
         lead_offset_deg=float(lead_off_raw) if _is_finite_number(lead_off_raw) else None,
         gimbal_tracking=gimbal_trk,
+        gimbal_locked=bool(getattr(sensor_snap, 'gimbal_locked', False)),
+        gimbal_miss_m=getattr(sensor_snap, 'gimbal_miss_m', None),
+        gimbal_seen=bool(getattr(sensor_snap, 'gimbal_seen', False)),
+        gun_ranges=getattr(sensor_snap, 'gun_ranges', None),
     )
 
 
@@ -281,4 +349,32 @@ def maybe_enrich_with_sensors(
         return snap
     if sensor_snap is None:
         return snap
-    return enrich_radar_snapshot_with_sensors(snap, sensor_snap)
+    fused = enrich_radar_snapshot_with_sensors(
+        snap, sensor_snap, red_since=getattr(cache, 'red_since', None), now=time.monotonic())
+    try:
+        from native.surroundings import SurroundingsCache, read_surroundings
+
+        around = getattr(cache, 'surroundings', None)
+        if not isinstance(around, SurroundingsCache):
+            around = SurroundingsCache(told=getattr(cache, 'told_rocks', set()))
+            if cache is not None:
+                cache.surroundings = around
+        objects = read_surroundings(
+            session, sensor_snap, build_id=build_id, cache=around, now=time.monotonic(),
+            affiliations=contact_affiliations(fused, sensor_snap), body_marks=getattr(snap, 'body_marks', ()))
+    except Exception:  # the object list is an extra, and the radar has to go on without it
+        return fused
+    return fused if objects is None else replace(fused, surroundings=objects)
+
+
+def contact_affiliations(snap: Any, sensor_snap: Any) -> dict[int, str]:
+    """How each contact stands towards us. Mark and contact belong together when their distance and direction agree."""
+    out: dict[int, str] = {}
+    for c in (*sensor_snap.contacts, *getattr(sensor_snap, 'far_contacts', ())):
+        for b in snap.blips:
+            if b.distance_m == c.distance_m and b.local_xyz_m == c.local_xyz_m:
+                out[c.handle_obj] = b.affiliation
+                break
+        if is_standing(c.standing) and out.get(c.handle_obj) != 'hostile_red':  # the ship's own number, also when it has no mark
+            out[c.handle_obj] = affiliation_from_standing(c.standing)
+    return out

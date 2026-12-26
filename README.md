@@ -10,6 +10,8 @@ It runs alongside the game strictly in read-only mode to make menus, ship instru
 
 ## What You Can Play Right Now
 
+For the missions and activities that a player using NVDA has completed from start to finish, see [Confirmed activities](docs/CONFIRMED-ACTIVITIES.md).
+
 Everything below works in the Live ship game (**Elite Dangerous: Horizons** and **Odyssey** while in your ship):
 
 1. **Full Menus, Cockpit Panels & Station Services:**
@@ -19,14 +21,15 @@ Everything below works in the Live ship game (**Elite Dangerous: Horizons** and 
 2. **Flying, Hyperspace & Supercruise:**
    - Line up with your destination using a 3D directional audio beacon and spoken clock/angle guidance.
    - Hear automatic Supercruise deceleration prompts (the 7-second rule), `SAFE DISENGAGE READY` alerts, route and fuel checks, and automatic post-jump star safety (cuts throttle to 0% on arrival and activates the 3D directional beacon so you can steer safely clear).
-3. **Trading, Missions & Cargo Salvage:**
+3. **Trading, Missions, Exploration & Cargo Salvage:**
    - Fly data courier, commodity delivery, and cargo salvage missions from start to finish, earn credits, and buy and outfit new ships.
+   - Find the bodies and signals of a system with the Full Spectrum Scanner (FSS), using spoken directions, beacon ticks, and tuning tones (game build 4.5.0.2).
    - Track floating cargo canisters in 360° with 3D audio cues and distance callouts while scooping.
 4. **Docking & Planetary Surface Ports:**
    - Hear 7.5 km docking-range alerts and use an **Advanced Docking Computer** smoothly, or follow manual landing-pad alignment cues (`Left Alt + L`) once docking is granted—both inside stations and on exterior pads (outposts and surface ports).
    - Descend to planetary surface ports through **Orbital Cruise** and **Glide** with altitude, gravity, pitch/roll, and horizon audio cues.
 5. **Manual Space Combat & Emergencies:**
-   - Aim manually in space combat using a stereo audio crosshair, a steady firing-cone lock tone, and 3D cues for nearby ships and obstacles.
+   - Aim manually in space combat using the same 3D beacon ticks as navigation, a steady firing-cone lock tone, and 3D cues for nearby ships and obstacles.
    - Hear shield, hull, heat, damaged-module, and interdiction alerts—including your active key bindings for countermeasures—plus accidental `Tab` boost protection near stations or obstacles.
 6. **Quick Ship Dashboard, Accessible Elite Launcher & Bilingual Support:**
    - Press `/` anytime to browse ship status or trigger 23 ship controls, or use quick `Left Alt` shortcuts in flight.
@@ -41,8 +44,8 @@ Everything below works in the Live ship game (**Elite Dangerous: Horizons** and 
 Some parts of **Elite Dangerous** are still in progress or planned for future updates (see [Known Issues](docs/KNOWN-ISSUES.md) and [Roadmap](docs/ROADMAP.md) for details):
 
 1. **Odyssey On-Foot Gameplay:** Currently being built separately and not yet included in this release. If your account owns Odyssey, select **Elite Dangerous: Horizons** (Live) in the **Elite Launcher** tab of the accessibility launcher before pressing Play.
-2. **In-Game Training / Pilot Assessment:** Elite Dangerous's built-in tutorial does not report normal flight or mission events reliably. Start directly in **Solo Play** in the starter systems (`Matet`, `Sharur`, `Dromi`) using the [Player Tutorial](tutorial.md).
-3. **Deep Exploration (FSS / DSS), SRV Driving & Asteroid Mining:** Planned on the roadmap and not yet playable.
+2. **In-Game Training / Pilot Assessment:** Elite Dangerous's built-in tutorial does not report normal flight or mission events reliably. Start directly in **Solo Play** in the starter system `Matet` using the [Player Tutorial](tutorial.md).
+3. **Surface Mapping (DSS), SRV Driving & Asteroid Mining:** Planned on the roadmap and not yet playable.
 4. **Exterior Manual Mail-Slot Entry & Rough Open-Terrain Landings:** Manual docking guidance (`Left Alt + L`) covers landing-pad alignment once docking is granted (including exterior pads and inside stations), not flying through a station's exterior mail slot (keep a Docking Computer for entering enclosed stations); planetary landings are currently tuned for surface starports rather than rough open terrain.
 5. **In-Game GalNet News & Powerplay 2.0:** Planned for future updates (launcher GalNet news articles are already readable in the launcher's **GalNet & News** tab).
 6. **Platform & Screen Reader:** Built for **Windows 10/11 (64-bit)** with **NVDA** on **Elite Dangerous Live**. Legacy 3.8, Linux/Proton, and other screen readers are not officially supported yet.
@@ -75,10 +78,10 @@ Portable builds can check for and install updates directly from the `Latest` rel
 ## Essential Shortcuts
 
 - **`/`:** Open or close the ship dashboard (`F` Fuel, `S` Shields, `H` Hull/Heat, `P` Power Pips, `G` Ship Systems, `T` Target, `N` Nav/FSD, `L` Location/Docking, `C` Cargo, `M` Missions, `W` Warnings, `R` Comms, `A` Coordinates, `I`/`K` Help).
-- **`Left Alt` Flight Quick-Reads:** `S` speed and proximity, `D` distance and Supercruise ETA to your in-system target, `H` shields/hull/heat, `V` flight summary, `C` 3D compass/scoop beacon, `G` target direction and angle, `R` route, next jump, fuel and FSD readiness, `M` ship messages and damaged modules, `O` objectives, `P` planetary attitude and altitude, `A` horizon audio beacon, `L` docking pad alignment, `T` combat target and weapons/hardpoints, `B` nearby stars/bodies and 3D radar contacts, `F` nearest star and fuel-scoop status, `E` hostile contact bearing and distance.
+- **`Left Alt` Flight Quick-Reads:** `S` speed and proximity, `D` destination distance and Supercruise seconds at current speed, or your next jump, `H` shields/hull/heat, `V` flight summary, `C` 3D compass/scoop beacon, `Q` beacon between target and destination, `G` destination direction and angle, `R` route, next jump, fuel and FSD readiness, `M` ship messages and damaged modules, `O` objectives, `P` planetary attitude and altitude, `A` horizon audio beacon, `L` docking pad alignment, `T` target and weapons/hardpoints, `B` nearby stars/bodies and 3D radar contacts, `F` nearest star and fuel-scoop status, `E` hostile contact bearing and distance.
 - **Global Controls:** `Ctrl + Alt + F9` help, `Ctrl + Alt + F10` repeat last announcement, `Ctrl + Alt + F11` switch speech verbosity, `Ctrl + Alt + F12` stop mod (keeps the game running).
 
-For the full keyboard layout, starter-system walkthrough, and mission tips, read the [Player Tutorial](tutorial.md).
+To learn the game step by step, from the first launch to your first missions, read the [Player Tutorial](tutorial.md). Every key and feature is explained in the [reference](docs/REFERENCE.md).
 
 ---
 
@@ -93,7 +96,8 @@ When enabled in Live play, simply flying, scanning, and docking shares anonymize
 ## Guides & Links
 
 ### For Players
-1. **Player Tutorial:** [tutorial.md (EN)](tutorial.md) | [tutorial-kr.md (KR)](tutorial-kr.md) — Step-by-step live Solo Play guide, full keyboard layout, first flights, missions, and emergency tips.
+1. **Player Tutorial:** [tutorial.md (EN)](tutorial.md) | [tutorial-kr.md (KR)](tutorial-kr.md) — Lessons for the first flights and missions, one at a time, with fuel planning and help when something goes wrong.
+   - **Reference:** [docs/REFERENCE.md](docs/REFERENCE.md) — Every key and feature in full (English only).
 2. **Roadmap & Planned Features:** [docs/ROADMAP.md (EN)](docs/ROADMAP.md) | [docs/ROADMAP-kr.md (KR)](docs/ROADMAP-kr.md) — What is playable today, what is coming next, and planned activities.
 3. **Known Issues & Limitations:** [docs/KNOWN-ISSUES.md (EN)](docs/KNOWN-ISSUES.md) | [docs/KNOWN-ISSUES-kr.md (KR)](docs/KNOWN-ISSUES-kr.md) — Current limitations, patch-day behavior, and practical tips.
 4. **Changelog:** [CHANGELOG.md (EN)](CHANGELOG.md) | [CHANGELOG-kr.md (KR)](CHANGELOG-kr.md) — Version history and highlights.

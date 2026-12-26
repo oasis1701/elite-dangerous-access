@@ -18,6 +18,8 @@ from typing import Any
 
 from . import i18n
 
+RADAR_UNREAD = ('3D 레이더를 지금 읽을 수 없습니다', "The 3D radar can't be read right now")
+
 
 _ESCAPE_ACTION_KO: dict[str, str] = {
     'up': '위로 기수를 올리세요',
@@ -571,9 +573,12 @@ class StarAvoidanceAdvisor:
         target_name: str | None = None,
         target_distance: str | None = None,
         ko: bool | None = None,
+        unread: bool = False,
     ) -> str:
         """On-demand ``Left Alt + B`` 3D radar summary (star/body + nearby ships/contacts)."""
         use_ko = i18n.is_korean() if ko is None else bool(ko)
+        if radar_snap is None and unread:
+            return RADAR_UNREAD[0 if use_ko else 1]
         if radar_snap is None or not getattr(radar_snap, 'visible', False):
             return '현재 3D 레이더가 비활성 상태입니다' if use_ko else '3D radar is currently inactive'
 

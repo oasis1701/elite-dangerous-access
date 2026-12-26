@@ -15,12 +15,11 @@ import re
 import time
 from typing import Any, Callable
 
+from .approach_callouts import DROP_RANGE_KM, ApproachCallouts, format_milestone
+from .approach_speed import ApproachSpeedCoach
+from .cargo_scoop_monitor import CargoScoopMonitor
+from .disengage_prompt import DISENGAGE_REARM_S, spoken_disengage_prompt
 from .flight_coaching import (
-    MANEUVER_ROLL_PITCH_BEHIND_OFF_DEG,
-    MANEUVER_ROLL_PITCH_COOLDOWN_S,
-    MANEUVER_ROLL_PITCH_HOLD_S,
-    MANEUVER_ROLL_PITCH_MAX_EL_DEG,
-    MANEUVER_ROLL_PITCH_MIN_AZ_DEG,
     PRECISION_SPEED_COOLDOWN_S,
     PRECISION_SPEED_WARN_MS,
     PRECISION_THROTTLE_WARN_RATIO,
@@ -39,8 +38,6 @@ _CLOCK_6_RE = re.compile(r"(?:^|[^0-9])6(?:\s*시|\s*o['’]?clock\b)", re.IGNOR
 
 
 DOCKING_RANGE_KM = 7.5
-CARGO_SCOOP_MAX_SAFE_SPEED = 40.0
-CARGO_SCOOP_DISTANCE_MILESTONES_M: tuple[int, ...] = (500, 250, 100, 50, 25)
 FUEL_SCOOP_MILESTONES_PCT: tuple[int, ...] = (50, 75, 90, 100)
 SCOOP_HEAT_CAUTION_PCT = 66.0
 SCOOP_HEAT_DANGER_PCT = 78.0
@@ -167,7 +164,6 @@ format_eta_korean = format_eta
 def format_route_readiness(
     *,
     system_name: str | None,
-    destination: str | None,
     fuel_main: float | None,
     fuel_capacity: float | None,
     supercruise: bool,
@@ -181,7 +177,11 @@ def format_route_readiness(
     cargo_scoop: bool = False,
     hardpoints: bool = False,
 ) -> str:
-    """Format a concise KO/EN route, fuel, and FSD jump-readiness briefing (Left Alt + R)."""
+    """Format the plotted route between stars, the fuel and the jump readiness (Left Alt + R).
+
+    It never names the destination, because Left Alt + D does (the owner's choice, 2026-12-24). The game keeps
+    a route when the player picks a destination in the current system, so the two can differ.
+    """
     parts: list[str] = []
     if system_name:
         parts.append(t('현재 성계 {sys}', 'Current system {sys}', sys=system_name))
@@ -222,8 +222,8 @@ def format_route_readiness(
             if system_name:
                 if final_sys:
                     parts.append(t(
-                        '경로 이탈 (저장된 경로 최종 목적지 {final})',
-                        'Off route (plotted destination {final})',
+                        '{final}까지의 경로 이탈',
+                        'Off the route to {final}',
                         final=final_sys,
                     ))
                 else:
@@ -239,25 +239,26 @@ def format_route_readiness(
                 route_status_added = True
             elif final_sys:
                 parts.append(t(
-                    '저장된 경로 최종 목적지 {final}',
-                    'Plotted route destination {final}',
+                    '{final}까지 경로',
+                    'Route to {final}',
                     final=final_sys,
                 ))
                 route_status_added = True
 
     if isinstance(next_hop, dict) and isinstance(next_hop.get('StarSystem'), str):
         hop_sys = next_hop['StarSystem'].strip()
+        final_sys = route_list[-1].get('StarSystem') if isinstance(route_list[-1], dict) else None
+        parts.append(t(
+            '{final}까지 경로, {hops}회', 'Route to {final}, {jumps}',
+            final=final_sys.strip() if isinstance(final_sys, str) and final_sys.strip() else hop_sys,
+            hops=remaining_hops, jumps=plural_en(remaining_hops, 'jump'),
+        ))
+        parts.append(t('다음 도약 {hop}', 'next jump {hop}', hop=hop_sys))
         star_cls = str(next_hop.get('StarClass') or '').strip()
-        hop_desc = t('다음 도약 {hop}', 'Next jump {hop}', hop=hop_sys)
         if star_cls:
+            parts.append(t('{star}형', 'class {star}', star=star_cls))
             scoopable = star_cls.split('_', 1)[0].upper() in scoopable_classes
-            scoop = pick('연료 보충 가능', 'scoopable') if scoopable else pick('연료 보충 불가', 'not scoopable')
-            hop_desc += t(' ({star}형, {scoop})', ' (class {star}, {scoop})', star=star_cls, scoop=scoop)
-        if remaining_hops > 0:
-            hop_desc += t(', 남은 {hops}회', ', {jumps} remaining', hops=remaining_hops, jumps=plural_en(remaining_hops, 'jump'))
-        parts.append(hop_desc)
-    elif destination:
-        parts.append(t('목적지 {dest}', 'Destination {dest}', dest=destination))
+            parts.append(pick('연료 보충 가능', 'scoopable') if scoopable else pick('연료 보충 불가', 'not scoopable'))
     elif not route_status_added:
         parts.append(pick('설정된 경로 없음', 'No route plotted'))
 
@@ -416,6 +417,7 @@ class FlightStateMonitor:
     def __init__(self, *, cooldown_s: float = 8.0) -> None:
         self._cooldown_s = float(cooldown_s)
         self._safe_disengage_announced = False
+        self._safe_disengage_seen_at = -1e9
         self._last_align_warning: str | None = None
         self._last_align_warning_at = 0.0
         self._station_drop_armed = False
@@ -424,19 +426,13 @@ class FlightStateMonitor:
         self._saw_outside_dock_range = False
         self._dock_range_announced_target: str | None = None
         self._last_target_name: str | None = None
-        self._last_scoop_speed_warn_at = -1e9
-        self._last_scoop_hud_warning: str | None = None
-        self._last_scoop_hud_warning_at = -1e9
-        self._scoop_out_of_cone_announced = False
-        self._scoop_target_key: str | None = None
-        self._scoop_prev_dist_m: float | None = None
-        self._scoop_announced_milestones: set[int] = set()
+        self._cargo_scoop = CargoScoopMonitor()
         # Supercruise ETA 7-second rule tracking (per target approach)
         self._sc_target_key: str | None = None
+        self._approach_callouts = ApproachCallouts()
+        self._leaving_supercruise = False
         self._sc_prev_dist_km: float | None = None
-        self._sc_eta_prep_announced = False
-        self._sc_eta_seven_announced = False
-        self._sc_overspeed_warn_at: float | None = None
+        self._approach_speed = ApproachSpeedCoach(repeat_s=self._cooldown_s)
         self._sc_safe_zone_near_announced = False
         # Receding / overshoot tracking (per target approach). ``supercruise_receding`` is read by
         # on-demand HUD telemetry so it never reports a closing ETA while the target falls behind.
@@ -470,10 +466,9 @@ class FlightStateMonitor:
 
     def _reset_supercruise_approach(self) -> None:
         self._sc_target_key = None
+        self._approach_callouts.reset()
         self._sc_prev_dist_km = None
-        self._sc_eta_prep_announced = False
-        self._sc_eta_seven_announced = False
-        self._sc_overspeed_warn_at = None
+        self._approach_speed.reset()
         self._sc_safe_zone_near_announced = False
         self._sc_receding_streak = 0
         self._sc_receding_announced = False
@@ -512,13 +507,7 @@ class FlightStateMonitor:
         self._saw_outside_dock_range = False
         self._dock_range_announced_target = None
         self._last_target_name = None
-        self._last_scoop_speed_warn_at = -1e9
-        self._last_scoop_hud_warning = None
-        self._last_scoop_hud_warning_at = -1e9
-        self._scoop_out_of_cone_announced = False
-        self._scoop_target_key = None
-        self._scoop_prev_dist_m = None
-        self._scoop_announced_milestones.clear()
+        self._cargo_scoop.reset()
         self._reset_supercruise_approach()
         self._fuel_scooping_active = False
         self._fuel_scoop_prev_pct = None
@@ -535,12 +524,12 @@ class FlightStateMonitor:
         self._last_blocked_alert_at = -1e9
         self._maneuver_coaching.reset()
 
-    def _reset_scoop_tracking(self) -> None:
-        self._scoop_out_of_cone_announced = False
-        self._scoop_target_key = None
-        self._scoop_prev_dist_m = None
-        self._scoop_announced_milestones.clear()
-        self._last_scoop_hud_warning = None
+    def on_flight_mode_event(self, event: str) -> None:
+        """Stop approach coaching once a drop starts; the supercruise flag clears about a second later."""
+        if event in ('SupercruiseDestinationDrop', 'SupercruiseExit'):
+            self._leaving_supercruise = True
+        elif event in ('SupercruiseEntry', 'FSDJump', 'LoadGame'):
+            self._leaving_supercruise = False
 
     def on_station_drop(self, station_name: str | None = None) -> None:
         """Arm the 7.5 km docking-range alert right after exiting Supercruise at a station."""
@@ -570,6 +559,7 @@ class FlightStateMonitor:
         supercruise_assist: bool = False,
         proximity_active: bool = False,
         recent_impact: bool = False,
+        ship_targeted: bool = False,
         now_mono: float | None = None,
     ) -> list[tuple[str, int, str]]:
         """Return list of ``(text, priority, key)`` alerts for new live HUD edges."""
@@ -586,8 +576,13 @@ class FlightStateMonitor:
             self._last_target_name = target_name
             self._dock_range_announced_target = None
 
+        if not supercruise:
+            self._leaving_supercruise = False
+        elif self._leaving_supercruise:
+            return []
+
         if supercruise:
-            self._reset_scoop_tracking()
+            self._cargo_scoop.forget_target()
             self._blocked_since = None
             self._blocked_dir = 0
             if self._station_drop_armed and self._saw_normal_space_after_drop:
@@ -609,13 +604,17 @@ class FlightStateMonitor:
                 'SAFE DISENGAGE' in generic_up
                 or ('DISENGAGE' in generic_up and ('PRESS' in generic_up or 'READY' in generic_up))
             )
-            safe_disengage_now = safe_from_align or safe_from_generic
+            hud_prompt = spoken_disengage_prompt(getattr(snapshot, 'docking_info_text', None))
+            safe_disengage_now = safe_from_align or safe_from_generic or hud_prompt is not None
             if safe_disengage_now:
-                if not self._safe_disengage_announced:
+                self._safe_disengage_seen_at = now
+                # Supercruise Assist drops by itself, and the prompt stays up while it does.
+                assist_drops = supercruise_assist and not (safe_from_align or safe_from_generic)
+                if not self._safe_disengage_announced and not assist_drops:
                     self._safe_disengage_announced = True
-                    verbatim_safe = align_raw if safe_from_align else generic_raw
+                    verbatim_safe = align_raw if safe_from_align else (generic_raw if safe_from_generic else hud_prompt)
                     alerts.append((verbatim_safe, 80, 'flight:safe_disengage'))
-            else:
+            elif (now - self._safe_disengage_seen_at) >= DISENGAGE_REARM_S:
                 self._safe_disengage_announced = False
 
             warn_text = None
@@ -630,7 +629,9 @@ class FlightStateMonitor:
                 self._last_align_warning = None
 
             # Supercruise 7-second rule (physical ETA = distance / speed, closing-only).
-            dist_raw = getattr(snapshot, 'cruise_distance', None) or getattr(snapshot, 'target_distance', None)
+            dist_raw = getattr(snapshot, 'cruise_distance', None)
+            if not dist_raw and not ship_targeted:  # with a ship targeted, the HUD shows how far the ship is
+                dist_raw = getattr(snapshot, 'target_distance', None)
             speed_raw = getattr(snapshot, 'speed_text', None)
             dist_km = parse_distance_km(dist_raw)
             speed_kms = parse_speed_kms(speed_raw)
@@ -648,7 +649,6 @@ class FlightStateMonitor:
                 )
                 self._sc_prev_dist_km = dist_km
                 eta_s = dist_km / speed_kms
-                thr = getattr(snapshot, 'throttle_desired', None)
                 if closing:
                     self._sc_receding_streak = 0
                     self._sc_receding_announced = False
@@ -690,39 +690,23 @@ class FlightStateMonitor:
                             alerts.append((near_text, 70, 'flight:sc_safe_zone_near'))
                     elif dist_km > SAFE_DISENGAGE_MAX_DIST_KM and not supercruise_assist:
                         self._sc_safe_zone_near_announced = False
-                        if 8.5 < eta_s <= 11.5 and not self._sc_eta_prep_announced and not self._sc_eta_seven_announced:
-                            self._sc_eta_prep_announced = True
-                            alerts.append((
-                                pick(
-                                    '도달 약 10초, 7초에서 감속 준비',
-                                    'ETA about 10 seconds, prepare to throttle down at 7 seconds',
-                                ),
-                                65, 'flight:eta_prep',
-                            ))
-                        elif 5.2 < eta_s <= 8.0 and not self._sc_eta_seven_announced:
-                            self._sc_eta_seven_announced = True
-                            if isinstance(thr, (int, float)) and 0.0 < thr <= 0.78:
-                                msg_7 = pick('도달 7초, 현재 감속 유지', 'ETA 7 seconds, maintain current throttle')
-                            else:
-                                msg_7 = pick('도달 7초, 지금 스로틀을 75%로 줄이세요', 'ETA 7 seconds, set throttle to 75% now')
-                            alerts.append((msg_7, 80, 'flight:eta_seven'))
-                        elif eta_s <= 5.2 and speed_kms > SAFE_DISENGAGE_MAX_SPEED_KMS:
-                            self._sc_eta_seven_announced = True
-                            if warn_text is None and (
-                                self._sc_overspeed_warn_at is None
-                                or (now - self._sc_overspeed_warn_at) >= self._cooldown_s
-                            ):
-                                self._sc_overspeed_warn_at = now
-                                alerts.append((
-                                    pick('접근 과속 주의, 스로틀을 더 줄이세요', 'Approaching too fast, reduce throttle further'),
-                                    80, 'flight:eta_overspeed',
-                                ))
-                        elif eta_s > 16.0:
-                            # Re-arm if the pilot looped around or backed far off.
-                            self._sc_eta_prep_announced = False
-                            self._sc_eta_seven_announced = False
+                        advice = self._approach_speed.update(
+                            eta_s, now, can_overshoot=speed_kms > SAFE_DISENGAGE_MAX_SPEED_KMS,
+                            hud_warning=warn_text is not None,
+                        )
+                        if advice is not None:
+                            alerts.append(advice)
             elif dist_km is None:
                 self._sc_prev_dist_km = None
+
+            # Only the locked destination counts, so a selected ship never triggers a callout.
+            milestone = self._approach_callouts.update(
+                parse_distance_km(getattr(snapshot, 'cruise_distance', None)), sc_key)
+            if milestone is not None and not supercruise_assist and not near_planet:
+                # Any drop-range line in this same update already says the 1 Mm mark was passed.
+                drop_line = any(key in ('flight:safe_disengage', 'flight:sc_safe_zone_near') for _, _, key in alerts)
+                if milestone != DROP_RANGE_KM or not drop_line:
+                    alerts.append((format_milestone(milestone), 60, 'flight:sc_distance'))
 
             # Fuel scooping milestones (50/75/90/100%) and scooping heat safety coaching
             if scooping_fuel:
@@ -873,107 +857,10 @@ class FlightStateMonitor:
         else:
             self._blocked_since = None
             self._blocked_dir = 0
-        scoop_source = getattr(compass_snap, 'source', None) == 'cargo_scoop'
-        if cargo_scoop and scoop_source:
-            scoop_warn_text = (getattr(compass_snap, 'scoop_warning', None) or '').strip()
-            scoop_warn_up = scoop_warn_text.upper()
-            speed_ms = parse_normal_space_speed_ms(getattr(snapshot, 'speed_text', None))
-            hud_is_fast = ('FAST' in scoop_warn_up or 'SPEED' in scoop_warn_up)
-            too_fast = (speed_ms is not None and speed_ms > CARGO_SCOOP_MAX_SAFE_SPEED) or hud_is_fast
-            if too_fast and (now - self._last_scoop_speed_warn_at) >= 4.0:
-                self._last_scoop_speed_warn_at = now
-                if hud_is_fast:
-                    alerts.append((scoop_warn_text, 75, 'flight:scoop_too_fast'))
-                else:
-                    alerts.append((
-                        pick(
-                            '화물 스쿠프 속도 초과, 40 이하로 감속하세요',
-                            'Cargo scoop speed too high, slow below 40',
-                        ),
-                        75, 'flight:scoop_too_fast',
-                    ))
-            if scoop_warn_text and not hud_is_fast:
-                if (
-                    scoop_warn_text != self._last_scoop_hud_warning
-                    or (now - self._last_scoop_hud_warning_at) >= 4.0
-                ):
-                    self._last_scoop_hud_warning = scoop_warn_text
-                    self._last_scoop_hud_warning_at = now
-                    alerts.append((scoop_warn_text, 65, 'flight:scoop_warning'))
-            elif not scoop_warn_text:
-                self._last_scoop_hud_warning = None
-
-            scoop_tname = getattr(compass_snap, 'target_name', None) or getattr(snapshot, 'target_name', None)
-            dist_raw = getattr(compass_snap, 'target_distance', None) or getattr(snapshot, 'target_distance', None)
-            has_scoop_target = bool(scoop_tname or dist_raw or getattr(compass_snap, 'active', False))
-            if not has_scoop_target:
-                self._reset_scoop_tracking()
-            else:
-                scoop_key = self._normalize_name(scoop_tname) or '__canister__'
-                if scoop_key != self._scoop_target_key:
-                    self._scoop_target_key = scoop_key
-                    self._scoop_prev_dist_m = None
-                    self._scoop_announced_milestones.clear()
-                    self._scoop_out_of_cone_announced = False
-
-                scoop_ooc = bool(
-                    getattr(compass_snap, 'scoop_out_of_cone', False)
-                    or not getattr(compass_snap, 'active', False)
-                )
-                if scoop_ooc:
-                    if not self._scoop_out_of_cone_announced:
-                        self._scoop_out_of_cone_announced = True
-                        az = float(getattr(compass_snap, 'azimuth_deg', 180.0))
-                        el = float(getattr(compass_snap, 'elevation_deg', 0.0))
-                        dir_tokens: list[str] = []
-                        if 10.0 < az < 170.0:
-                            dir_tokens.append(pick('오른쪽', 'right'))
-                        elif -170.0 < az < -10.0:
-                            dir_tokens.append(pick('왼쪽', 'left'))
-                        if el >= 10.0:
-                            dir_tokens.append(pick('위', 'up'))
-                        elif el <= -10.0:
-                            dir_tokens.append(pick('아래', 'down'))
-                        if dir_tokens:
-                            ooc_msg = t(
-                                '스쿠프 시야 이탈, {dirs} 방향으로 선회하세요',
-                                'Target out of scoop cone, turn {dirs}',
-                                dirs=' '.join(dir_tokens),
-                            )
-                        else:
-                            ooc_msg = pick(
-                                '스쿠프 시야 밖, 천천히 선회하세요',
-                                'Target out of scoop cone, turn slowly',
-                            )
-                        alerts.append((ooc_msg, 55, 'flight:scoop_out_of_cone'))
-                else:
-                    self._scoop_out_of_cone_announced = False
-
-                dist_km = parse_normal_space_distance_km(dist_raw)
-                if dist_km is not None:
-                    dist_m = dist_km * 1000.0
-                    if self._scoop_prev_dist_m is not None:
-                        crossed = [
-                            m for m in CARGO_SCOOP_DISTANCE_MILESTONES_M
-                            if m not in self._scoop_announced_milestones
-                            and self._scoop_prev_dist_m > m >= dist_m
-                        ]
-                        if crossed:
-                            closest = min(crossed)
-                            for m in crossed:
-                                self._scoop_announced_milestones.add(m)
-                            alerts.append((
-                                t('{dist}미터', '{dist} meters', dist=closest),
-                                50, f'flight:scoop_dist_{closest}',
-                            ))
-                    elif dist_m > 0:
-                        # Seed already-passed milestones so opening scoop at 80m doesn't spam 500/250/100m.
-                        for m in CARGO_SCOOP_DISTANCE_MILESTONES_M:
-                            if dist_m <= m:
-                                self._scoop_announced_milestones.add(m)
-                    self._scoop_prev_dist_m = dist_m
+        if cargo_scoop and getattr(compass_snap, 'source', None) == 'cargo_scoop':
+            alerts += self._cargo_scoop.update(snapshot, compass_snap, now)
         elif not cargo_scoop:
-            self._reset_scoop_tracking()
+            self._cargo_scoop.forget_target()
 
         # Normal space: detect crossing into <= 7.5 km docking request distance
         if not self._station_drop_armed:
@@ -1020,7 +907,7 @@ class FlightStateMonitor:
         now_mono: float | None = None,
         bindings: Any = None,
     ) -> list[tuple[str, int, str]]:
-        """Evaluate normal-space Roll+Pitch maneuver and low-speed precision coaching cues."""
+        """Return the slow-down cue when flying fast near obstacles or a course waypoint."""
         now = time.monotonic() if now_mono is None else float(now_mono)
         return self._maneuver_coaching.evaluate(
             compass_snap,

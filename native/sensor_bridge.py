@@ -9,6 +9,8 @@ provenance ``0x5511360`` on verified Odyssey 4.4.2.1 build ``ed5a8f8c...``):
   - ``node + 0x14`` (``f32``): exact true meter distance for EVERY contact (including
     untargeted flanking ships, wakes, canisters, nav beacons, and unresolved blips
     beyond radar hologram rim saturation)
+  - ``node + 0x18`` (``f32``, 4.5.0.2): how a ship stands towards us. The game's code (RVA 0x38CBA40) calls it hostile at -90 and
+    below and friendly at 4 and above, and takes the largest float for "not identified yet"
   - ``node + 0x1C`` (``u32``): contact visibility/category flags (``0x800`` = hidden)
 - ``SensorSystem + 0x3F0``: own-ship ``TransformComponent`` (true ship body frame,
   world position, and 3D linear velocity at ``+0x2B8``)
@@ -65,6 +67,8 @@ _MAX_BUCKET_CHAIN = 24
 _MAX_SENSOR_CONTACTS = 64
 _MAX_SENSOR_NODES_VISITED = 192
 _HIDDEN_CONTACT_MASK = 0x800
+_SHIP_FLAGS = 0x81
+_MIN_ASPECT_SPEED_MPS = 15.0
 _MAX_DISTANCE_M = 500_000.0
 
 
@@ -81,6 +85,9 @@ class SensorContact:
     unit_xyz: tuple[float, float, float] | None = None
     speed_mps: float | None = None
     closing_speed_mps: float | None = None
+    aspect_deg: float | None = None  # which way it flies: 0 straight away from us, 180 straight at us
+    entity: int = 0  # what its components name as their owner
+    standing: float | None = None  # how a ship stands towards us, see the top of this file. None when the place is not known
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -103,12 +110,19 @@ class SensorSnapshot:
     own_pos: tuple[float, float, float]
     own_vel: tuple[float, float, float]
     own_speed_mps: float
+    own_local_vel: tuple[float, float, float] | None = None  # right, forward, up
     locked_handle: int = 0
     contacts: tuple[SensorContact, ...] = ()
+    far_contacts: tuple[SensorContact, ...] = ()  # beyond normal space, as in supercruise. Only the object list uses them
     lead_unit_xyz: tuple[float, float, float] | None = None
     lead_distance_m: float | None = None
     lead_offset_deg: float | None = None
     gimbal_tracking: bool = False
+    gimbal_locked: bool = False
+    gimbal_miss_m: float | None = None
+    gimbal_seen: bool = False
+    own_axes: tuple[tuple[float, float, float], ...] | None = None  # right, up, forward
+    gun_ranges: tuple[tuple[float, float], ...] | None = None  # see native/gun_ranges.py
 
     @property
     def locked_contact(self) -> SensorContact | None:
@@ -128,6 +142,8 @@ def _read_sensor_contacts_phase1(
     h_ent_off: int,
     ent_base_delta: int,
     reads_used: int,
+    standing_off: int | None = None,
+    standings: dict[int, float] | None = None,
 ) -> list[tuple[int, int, float, bool, int]]:
     """Walk SensorSystem contact hash table with level-by-level read_batch + 8B handle reads."""
     raw_contacts: list[tuple[int, int, float, bool, int]] = []
@@ -187,9 +203,11 @@ def _read_sensor_contacts_phase1(
                     continue
                 if not _is_plausible_user_ptr(handle_obj):
                     continue
-                if not (math.isfinite(dist_f14) and 0.0 <= dist_f14 <= _MAX_DISTANCE_M):
+                if not (math.isfinite(dist_f14) and dist_f14 >= 0.0):
                     continue
                 if len(pending_contacts) < _MAX_SENSOR_CONTACTS:
+                    if standing_off is not None and standings is not None:
+                        standings[handle_obj] = struct.unpack_from('<f', nraw, standing_off)[0]
                     is_locked = (locked_handle != 0 and handle_obj == locked_handle)
                     pending_contacts.append((handle_obj, flags, float(dist_f14), is_locked, cur_node))
             frontier = next_frontier
@@ -247,7 +265,7 @@ def _read_sensor_contacts_phase1(
                 continue
             if not _is_plausible_user_ptr(handle_obj):
                 continue
-            if not (math.isfinite(dist_f14) and 0.0 <= dist_f14 <= _MAX_DISTANCE_M):
+            if not (math.isfinite(dist_f14) and dist_f14 >= 0.0):
                 continue
 
             is_locked = (locked_handle != 0 and handle_obj == locked_handle)
@@ -261,8 +279,27 @@ def _read_sensor_contacts_phase1(
                     if _is_plausible_user_ptr(cand_base):
                         base_ptr = cand_base
 
+            if standing_off is not None and standings is not None:
+                standings[handle_obj] = struct.unpack_from('<f', nraw, standing_off)[0]
             raw_contacts.append((handle_obj, flags, float(dist_f14), is_locked, base_ptr))
     return raw_contacts
+
+
+def _aspect_deg(
+    unit_xyz: tuple[float, float, float] | None,
+    speed_mps: float | None,
+    closing_mps: float | None,
+    own_vel: tuple[float, float, float],
+    our_right: tuple[float, float, float],
+    our_up: tuple[float, float, float],
+    our_fwd: tuple[float, float, float],
+) -> float | None:
+    """Angle between a contact's course and the line from us to it, or None when it hardly moves."""
+    if unit_xyz is None or speed_mps is None or closing_mps is None or speed_mps < _MIN_ASPECT_SPEED_MPS:
+        return None
+    line = [unit_xyz[0] * our_right[i] + unit_xyz[1] * our_up[i] + unit_xyz[2] * our_fwd[i] for i in range(3)]
+    away_mps = sum(own_vel[i] * line[i] for i in range(3)) - closing_mps
+    return math.degrees(math.acos(max(-1.0, min(1.0, away_mps / speed_mps))))
 
 
 def read_sensor_snapshot(
@@ -330,6 +367,7 @@ def read_sensor_snapshot(
     own_speed = 0.0
     locked_handle = 0
     raw_contacts: list[tuple[int, int, float, bool, int]] = []
+    standings: dict[int, float] = {}
 
     packet_open = False
     reads_used = 0
@@ -417,6 +455,8 @@ def read_sensor_snapshot(
                     h_ent_off=h_ent_off,
                     ent_base_delta=ent_base_delta,
                     reads_used=reads_used,
+                    standing_off=recipe.get('contact_standing_offset'),
+                    standings=standings,
                 )
 
         validated = _end_packet(session)
@@ -452,9 +492,11 @@ def read_sensor_snapshot(
         our_fwd=our_fwd,
         cache=cache if cache_matches_build else None,
         now_mono=now,
+        schema_off=recipe.get('entity_schema_offset', 0x10),
     )
     contacts: list[SensorContact] = []
-    for idx, (handle_obj, flags, dist_f14, is_locked, _base_ptr) in enumerate(raw_contacts):
+    far_contacts: list[SensorContact] = []
+    for idx, (handle_obj, flags, dist_f14, is_locked, base_ptr) in enumerate(raw_contacts):
         info = enriched_map.get(idx)
         if info is not None:
             is_dynamic, true_dist_m, local_xyz_m, unit_xyz, speed_mps, closing_mps = info
@@ -465,7 +507,7 @@ def read_sensor_snapshot(
             unit_xyz = None
             speed_mps = None
             closing_mps = None
-        contacts.append(SensorContact(
+        (contacts if dist_f14 <= _MAX_DISTANCE_M else far_contacts).append(SensorContact(
             handle_obj=handle_obj,
             flags=flags,
             distance_m=true_dist_m,
@@ -475,6 +517,9 @@ def read_sensor_snapshot(
             unit_xyz=unit_xyz,
             speed_mps=speed_mps,
             closing_speed_mps=closing_mps,
+            aspect_deg=_aspect_deg(unit_xyz, speed_mps, closing_mps, own_vel, our_right, our_up, our_fwd),
+            entity=base_ptr + ent_base_delta if base_ptr else 0,
+            standing=standings.get(handle_obj) if flags & _SHIP_FLAGS == _SHIP_FLAGS else None,
         ))
 
     # 6) Phase 3: Optionally read CockpitGunsightComponent in its OWN separate fast packet AFTER
@@ -483,6 +528,9 @@ def read_sensor_snapshot(
     lead_distance_m: float | None = None
     lead_offset_deg: float | None = None
     gimbal_tracking = False
+    gimbal_locked = False
+    gimbal_miss_m: float | None = None
+    gimbal_seen = False
     locked_c = next((c for c in contacts if c.is_locked), None)
     if (
         locked_c is not None
@@ -516,7 +564,24 @@ def read_sensor_snapshot(
                 lead_distance_m = gs.lead_distance_m
                 lead_offset_deg = gs.lead_offset_deg
                 gimbal_tracking = bool(gs.gimbal_tracking)
+                gimbal_locked = bool(gs.gimbal_locked)
+                gimbal_miss_m = gs.gimbal_miss_m
+                gimbal_seen = bool(gs.gimbal_seen)
         except Exception:
+            pass
+
+    # 7) How far the guns of the active fire group reach. It only matters with a target.
+    gun_ranges = None
+    if locked_c is not None and cache is not None and cache_matches_build:
+        try:
+            from native.gun_ranges import GunCache, read_gun_ranges
+
+            guns = getattr(cache, 'guns', None)
+            if not isinstance(guns, GunCache):
+                guns = cache.guns = GunCache()
+            gun_ranges = read_gun_ranges(
+                session, build_id=build_id, sensor=ss_base, sensor_type=sensor_vt, cache=guns, now=now)
+        except Exception:  # an extra, and the contacts have to go on without it
             pass
 
     return SensorSnapshot(
@@ -524,10 +589,18 @@ def read_sensor_snapshot(
         own_pos=own_pos,
         own_vel=own_vel,
         own_speed_mps=own_speed,
+        own_local_vel=tuple(
+            sum(v * a for v, a in zip(own_vel, axis)) for axis in (our_right, our_fwd, our_up)),
         locked_handle=locked_handle,
         contacts=tuple(contacts),
+        far_contacts=tuple(far_contacts),
         lead_unit_xyz=lead_unit_xyz,
         lead_distance_m=lead_distance_m,
         lead_offset_deg=lead_offset_deg,
         gimbal_tracking=gimbal_tracking,
+        gimbal_locked=gimbal_locked,
+        gimbal_miss_m=gimbal_miss_m,
+        gimbal_seen=gimbal_seen,
+        own_axes=(our_right, our_up, our_fwd),
+        gun_ranges=gun_ranges,
     )

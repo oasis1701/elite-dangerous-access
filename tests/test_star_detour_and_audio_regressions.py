@@ -8,6 +8,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from elite_access.enhanced_beacon import (
     COLLIDER_MAX_GAIN,
@@ -241,7 +242,7 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
             off_axis_deg=0.0, aligned=True, validated=True,
         )
 
-        # 1) spatial_beacon OFF -> hazard_star soundscape filtered out, proximity_beacon star evasion stays ON
+        # 1) spatial_beacon OFF -> hazard_star soundscape filtered out, and no double tick takes its place
         rt_off, sc_off, _bc_off, _al_off = _make_worker(beacon_enabled=False, rad_snap=rad, overheating=True, heat_pct=85.0)
         star_ev_calls: list = []
         rt_off.proximity_beacon = SimpleNamespace(
@@ -257,9 +258,9 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         rt_off._poll_radar_monitor(suppress_speech=True)
         self.assertTrue(sc_off)
         self.assertEqual(sc_off[-1], ())
-        self.assertTrue(star_ev_calls and star_ev_calls[-1].get('active') is True)
+        self.assertFalse(any(c.get('active') for c in star_ev_calls))
 
-        # Non-star colliders still pass through when guide beacon is off
+        # Planets are silent too, but the route around them still sees them
         sol_mixed = rt_off._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=False, from_callback=True)
         assert sol_mixed is not None
         planet = _sphere(0.6, 0.0, 0.8, 0.25, is_hazard=False)
@@ -267,9 +268,9 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         rt_off._cached_enhanced_ctx['overheating'] = False
         rt_off._fresh_heat_pct = lambda: None
         rt_off._latest_radar_snap = RadarSnapshot(visible=True, spheres=(star, planet))
-        rt_off._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=False, from_callback=True)
-        self.assertTrue(all(c.kind != 'hazard_star' for c in sc_off[-1]))
-        self.assertTrue(any(c.kind == 'planet_body' for c in sc_off[-1]))
+        sol_planet = rt_off._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=False, from_callback=True)
+        self.assertEqual(sc_off[-1], ())
+        self.assertTrue(any(c.kind == 'planet_body' for c in sol_planet.colliders))
 
         # 2) spatial_beacon ON + detour_active -> hazard_star soundscape plays, proximity_beacon yields
         rt_on, sc_on, _bc_on, _al_on = _make_worker(beacon_enabled=True, rad_snap=rad, overheating=True, heat_pct=85.0)
@@ -286,7 +287,52 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         rt_on._sync_dashboard_context = lambda: None
         rt_on._poll_radar_monitor(suppress_speech=True)
         self.assertTrue(sc_on and any(c.kind == 'hazard_star' for c in sc_on[-1]))
-        self.assertTrue(star_ev_on and star_ev_on[-1].get('active') is False)
+        self.assertFalse(any(c.get('active') for c in star_ev_on))
+
+        # A planet in the way is silent and does not make the guide beacon quieter
+        rt_pl, sc_pl, _bc_pl, _al_pl = _make_worker(beacon_enabled=True, rad_snap=None)
+        rt_pl._last_fsd_jump_arrival_mono = -1e9
+        rt_pl._latest_radar_snap = RadarSnapshot(visible=True, spheres=(_sphere(0.1, 0.0, 0.8, 0.3, is_hazard=False),))
+        rt_pl._latest_radar_snap_mono = time.monotonic()
+        sol_pl = rt_pl._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=False, from_callback=True)
+        self.assertEqual([c.kind for c in sol_pl.colliders], ['planet_body'])
+        self.assertTrue(sol_pl.detour_active)
+        self.assertEqual(sol_pl.beacon_duck_scale, 1.0)
+        self.assertFalse(sc_pl and sc_pl[-1])
+
+    def _planet_ahead(self, *, beacon=True, interdicted=False, jump_align=False, soundscape=False):
+        """Fly at a planet in supercruise and return what the older planet warning says."""
+        rad = RadarSnapshot(visible=True, spheres=(_sphere(0.0, 0.0, 0.8, 0.3),))
+        rt, _sc, _bc, _al = _make_worker(
+            beacon_enabled=beacon, rad_snap=rad, escape_active=jump_align, escape_is_jump=jump_align)
+        if not soundscape:
+            rt.collider_soundscape = None
+        rt._last_fsd_jump_arrival_mono = -1e9
+        read = rt._read_valid_state
+        rt._read_valid_state = lambda sid: interdicted if sid == 'warning.interdicted' else read(sid)
+        rt._latest_raw_compass_snap = CompassSnapshot(
+            active=True, in_front=True, prev_dir=1, vector=(0.0, 1.0, 0.0), azimuth_deg=0.0,
+            elevation_deg=0.0, off_axis_deg=0.0, aligned=True, validated=True,
+        )
+        rt.proximity_beacon = None
+        rt._radar_samples = queue.Queue()
+        rt._radar_samples.put(rad)
+        said: list[str] = []
+        rt.deliver = lambda msgs: said.extend(m.text for m in msgs)
+        rt.record = lambda *_a, **_kw: None
+        rt._sync_dashboard_context = lambda: None
+        with use_language('en'):
+            rt._poll_radar_monitor()
+        return [s for s in said if 'blocking path' in s]
+
+    def test_planet_warning_rests_only_while_the_beacon_leads_around_the_planet(self):
+        for soundscape in (False, True):  # a sound output opened earlier must not matter
+            with self.subTest(soundscape=soundscape):
+                self.assertEqual(self._planet_ahead(soundscape=soundscape), [])
+                self.assertEqual(len(self._planet_ahead(beacon=False, soundscape=soundscape)), 1)
+                # Here the beacon points elsewhere and the planet is silent, so the warning must come.
+                self.assertEqual(len(self._planet_ahead(interdicted=True, soundscape=soundscape)), 1)
+                self.assertEqual(len(self._planet_ahead(jump_align=True, soundscape=soundscape)), 1)
 
     def test_hot_supercruise_jump_charge_yields_to_star_detour_in_sync_and_hotkey(self):
         star = _sphere(0.0, 0.0, 1.5, 0.48, is_hazard=True)
@@ -334,6 +380,28 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
             rt_sc._handle_compass_angle_hotkey()
             self.assertIn('Star detour', delivered[-1])
 
+    def test_an_arrival_says_the_way_once_and_what_it_leads_to(self):
+        """In Sharur on 2026-12-24 the same direction was said twice, and nothing was behind the star to be led around to."""
+        star = RadarSnapshot(visible=True, spheres=(_sphere(0.3, -0.3, 3.0, 0.4),))
+        goal = CompassSnapshot(active=True, in_front=True, prev_dir=1, vector=(0.0, 1.0, 0.0), azimuth_deg=0.0, elevation_deg=0.0,
+                               off_axis_deg=0.0, aligned=True, validated=True)
+        for compass, expected in ((None, 'Beacon guiding you away from the star, '), (goal, 'Beacon guiding you around the star, ')):
+            for beacon_was_on in (True, False):
+                with self.subTest(expected=expected, beacon_was_on=beacon_was_on), use_language('en'):
+                    rt, _snd, _calls, _align = _make_worker(beacon_enabled=True, rad_snap=star)
+                    rt._latest_raw_compass_snap = compass
+                    said = []
+                    rt.deliver = lambda msgs, said=said: said.extend(m.text for m in msgs)
+                    rt.record = lambda *_a, **_kw: None
+                    rt._post_jump_complete_queue, rt._post_jump_abort_queue = queue.Queue(), queue.Queue()
+                    rt._activate_seamless_beacon = lambda: True
+                    rt._evaluate_enhanced_beacon(enqueue_speech=beacon_was_on)
+                    rt._post_jump_complete_queue.put('seamless_ready')
+                    rt._poll_post_jump_complete()
+                    rt._drain_enhanced_speech()
+                    self.assertEqual(len(said), 1, said)
+                    self.assertTrue(said[0].startswith(expected), said)
+
     def test_activate_seamless_beacon_refreshes_radar_and_detour_immediately(self):
         star = _sphere(-1.5, -0.5, 3.8, 0.38, is_hazard=False)
         rad = RadarSnapshot(visible=True, spheres=(star,))
@@ -350,7 +418,7 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         self.assertTrue(rt._latest_enhanced_solution.detour_active)
 
     def test_tutorial_docs_explain_audio_polarity_ko_and_en(self):
-        en_txt = (REPO_ROOT / 'tutorial.md').read_text(encoding='utf-8').lower()
+        en_txt = (REPO_ROOT / 'docs' / 'REFERENCE.md').read_text(encoding='utf-8').lower()
         ko_txt = (REPO_ROOT / 'tutorial-kr.md').read_text(encoding='utf-8')
         self.assertIn('audio polarity', en_txt)
         self.assertIn('away', en_txt)
@@ -398,6 +466,7 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         self.assertIsNone(real_ca.step_once())
         self.assertEqual(sent, [])
 
+    @patch('elite_access.runtime.dashboard_tactical_sync.STEER_TO_JUMPS', True)  # the line belongs to the steering
     def test_dashboard_tactical_sync_keeps_compass_align_suspended_during_hot_jump_charge(self):
         from types import SimpleNamespace
 
@@ -424,7 +493,7 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         rt.compass_align = SimpleNamespace(
             update_context=lambda **kw: al.append(('ctx', kw)),
             update_compass=lambda s: al.append(('cmp', s)),
-            set_escape_vector_mode=lambda v: al.append(('esc', v)),
+            set_escape_vector_mode=lambda v, **_kw: al.append(('esc', v)),
             set_bindings=lambda _b: None,
             status=lambda: {'enabled': False},
         )
@@ -969,6 +1038,96 @@ class StarDetourAndAudioRegressionTests(unittest.TestCase):
         )
         self.assertTrue(sol_nonscoop.detour_active)
         self.assertGreaterEqual(_ang_from_star_deg(sol_nonscoop.guided_vector, star_ahead.spheres[0]), 90.0)
+
+    def test_a_scanner_that_drops_out_never_says_path_clear(self):
+        star = RadarSnapshot(visible=True, spheres=(_sphere(0.0, 0.0, 0.9, 0.35, is_hazard=True),))
+        empty = RadarSnapshot(visible=True)
+        dest = CompassSnapshot(
+            active=True, in_front=True, prev_dir=1, raw_x=0, raw_y=0, vector=(0.0, 1.0, 0.0), azimuth_deg=0.0,
+            elevation_deg=0.0, off_axis_deg=0.0, aligned=True, validated=True)
+        for reads_fail in (True, False):  # the reads fail, or they say that the scanner is not visible
+            with self.subTest(reads_fail=reads_fail), use_language('en'):
+                rt, _sounds, beacon, _align = _make_worker(beacon_enabled=True, rad_snap=star)
+                chimes, clock = [], [1000.0]
+                rt.collider_soundscape.play_path_clear_chime = lambda: chimes.append(clock[0])
+
+                def at(second, picture=None):
+                    clock[0] = 1000.0 + second
+                    if picture is not None:
+                        rt._latest_radar_snap, rt._latest_radar_snap_mono = picture, clock[0]
+                    return rt._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=True, from_callback=True)
+
+                def said():
+                    q, out = rt._enhanced_speech_queue, []
+                    while not q.empty():
+                        out.append(q.get()[0])
+                    return out
+
+                with patch('time.monotonic', lambda: clock[0]):
+                    self.assertTrue(at(0.0, star).detour_active)
+                    if not reads_fail:
+                        rt._latest_radar_snap, rt._latest_radar_snap_mono = None, 0.0
+                    for tenth in range(1, 25):
+                        self.assertTrue(at(tenth / 10).detour_active)  # the last picture still counts
+                    said()
+                    for tenth in range(26, 120):
+                        solution = at(tenth / 10)
+                        self.assertFalse(solution.detour_active or solution.path_just_cleared)
+                        self.assertFalse(solution.guided_snapshot.active)  # quiet, and not at the star
+                    self.assertEqual((said(), chimes), (['No scanner reading, beacon paused'], []))
+                    self.assertTrue(at(12.0, star).detour_active)
+                    self.assertFalse(any('clear' in s.lower() for s in said()))
+                    cleared = [at(12.1 + n / 10, empty).path_just_cleared for n in range(12)]
+                    self.assertEqual(sum(cleared), 1)  # now it is true
+                    self.assertEqual(len(chimes), 1)
+
+    def test_after_the_drop_the_beacon_needs_no_scanner(self):
+        star = RadarSnapshot(visible=True, spheres=(_sphere(0.0, 0.0, 0.9, 0.35, is_hazard=True),))
+        dest = CompassSnapshot(
+            active=True, in_front=True, prev_dir=1, raw_x=0, raw_y=0, vector=(0.0, 1.0, 0.0), azimuth_deg=0.0,
+            elevation_deg=0.0, off_axis_deg=0.0, aligned=True, validated=True)
+        rt, _sounds, _beacon, _align = _make_worker(beacon_enabled=True, rad_snap=star)
+        clock, cleared = [1000.0], []
+        with patch('time.monotonic', lambda: clock[0]):
+            rt._latest_radar_snap_mono = clock[0]
+
+            def look():
+                solution = rt._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=True, from_callback=True)
+                cleared.append(solution.path_just_cleared)
+                return solution
+
+            self.assertTrue(look().detour_active)
+            clock[0] += 5.0
+            self.assertFalse(look().guided_snapshot.active)
+            self.assertTrue(rt._beacon_on_detour())  # so "Beacon on ..." is not said while it is quiet
+            rt._cached_enhanced_ctx['supercruise'] = False
+            for _ in range(20):
+                clock[0] += 0.1
+                self.assertTrue(look().guided_snapshot.active)
+            self.assertFalse(rt._beacon_on_detour())
+        self.assertFalse(any(cleared))
+
+    def test_a_panel_in_between_starts_the_wait_again(self):
+        rt, _sounds, _beacon, _align = _make_worker(beacon_enabled=True, rad_snap=None)
+        for now, audible in ((0.0, True), (1.0, False), (31.0, True), (34.9, True)):
+            rt._note_blind_beacon(True, audible, now)
+            self.assertTrue(rt._enhanced_speech_queue.empty(), now)
+        rt._note_blind_beacon(True, True, 35.0)
+        self.assertFalse(rt._enhanced_speech_queue.empty())
+
+    def test_an_old_scanner_picture_does_not_steer_the_beacon(self):
+        """The ship snapshot is new every second, but the scanner picture copied into it can be much older."""
+        star = RadarSnapshot(visible=True, spheres=(_sphere(0.0, 0.0, 0.9, 0.35, is_hazard=True),))
+        dest = CompassSnapshot(
+            active=True, in_front=True, prev_dir=1, raw_x=0, raw_y=0, vector=(0.0, 1.0, 0.0), azimuth_deg=0.0,
+            elevation_deg=0.0, off_axis_deg=0.0, aligned=True, validated=True)
+        for age, leads_around in ((0.0, True), (10.0, False)):
+            with self.subTest(age=age):
+                rt, _sounds, _beacon, _align = _make_worker(beacon_enabled=True, rad_snap=star)
+                rt._latest_radar_snap_mono = time.monotonic() - age
+                rt._latest_ship_state_snapshot = lambda: SimpleNamespace(radar=star, collision=None, captured_mono=time.monotonic())
+                solution = rt._evaluate_enhanced_beacon(compass_snap=dest, enqueue_speech=False, from_callback=True)
+                self.assertEqual(solution.detour_active, leads_around)
 
 
 if __name__ == '__main__':

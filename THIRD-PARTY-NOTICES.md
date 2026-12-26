@@ -84,9 +84,9 @@ Portable releases install the exact locked production dependencies from `uv.lock
 
 ## 4. Bundled Soundscape Audio Assets
 
-The five `.wav` audio assets under `src/elite_access/assets/soundscape/` (`hazard_star_loop.wav`, `planet_body_loop.wav`, `normal_obstacle_loop.wav`, `collision_impact.wav`, and `path_clear_chime.wav`) were generated using ElevenLabs Sound Effects (`eleven_text_to_sound_v3`) at **elevenlabs.io**.
+Four of the `.wav` audio assets under `src/elite_access/assets/soundscape/` (`hazard_star_loop.wav`, `planet_body_loop.wav`, `normal_obstacle_loop.wav`, and `collision_impact.wav`) were generated using ElevenLabs Sound Effects (`eleven_text_to_sound_v3`) at **elevenlabs.io**. The fifth, `path_clear_chime.wav`, was synthesised for this project and is covered by the repository's own license.
 
-These audio files are excluded from the repository's `GPL-3.0-or-later` source-code license and remain subject to ElevenLabs' non-commercial attribution terms. Players and contributors may replace them with their own `.wav` files at any time. See [src/elite_access/assets/soundscape/ATTRIBUTION.md](src/elite_access/assets/soundscape/ATTRIBUTION.md).
+These four audio files are excluded from the repository's `GPL-3.0-or-later` source-code license and remain subject to ElevenLabs' non-commercial attribution terms. Players and contributors may replace them with their own `.wav` files at any time. See [src/elite_access/assets/soundscape/ATTRIBUTION.md](src/elite_access/assets/soundscape/ATTRIBUTION.md).
 
 ---
 

@@ -27,9 +27,11 @@
       "wrapper_slot1_rva": "0x6f73e0"
     },
     "sensor_recipes": {
+      "contact_standing_offset": "0x18",
       "contacts_hash_offset": "0xf0",
       "entity_handle_ent_offset": "0xc8",
-      "entity_interface_to_base_offset": "0x30",
+      "entity_interface_to_base_offset": "0x28",
+      "entity_schema_offset": "0x8",
       "entity_vtable_rva": "0x51d9730",
       "gunsight_alt_sub_vtable_rva": "0x54058e8",
       "gunsight_alt_vtable_rva": "0x54056c0",
@@ -38,13 +40,13 @@
       "gunsight_tree_count_offset": "0x388",
       "gunsight_tree_root_offset": "0x390",
       "gunsight_vtable_rva": "0x5405118",
-      "own_xform_offset": "0x3f0",
-      "radar_obj_to_sensor_offset": "0x800",
+      "own_xform_offset": "0x3d8",
+      "radar_obj_to_sensor_offset": "0x7a0",
       "sensor_vtable_rva": "0x55c8c00",
-      "targeting_handle1_offset": "0x2e0",
-      "targeting_handle2_offset": "0x2f0",
-      "targeting_mode_offset": "0x2f8",
-      "targeting_offset": "0x480",
+      "targeting_handle1_offset": "0x2f0",
+      "targeting_handle2_offset": "0x328",
+      "targeting_mode_offset": "0x318",
+      "targeting_offset": "0x468",
       "xform_dyn_vel_offset": "0x2b8",
       "xform_dynamic_vtable_rva": "0x55f5a30",
       "xform_static_pos_offset": "0x178",
@@ -65,7 +67,7 @@
     }
   },
   "build_id": "b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae",
-  "content_sha256": "a59223ddf4ae94bc22193e260d51e1995dfd3a0fbd8db5fcd199b5adaba6ee9d",
+  "content_sha256": "60f3636b1885b5af1d2f11c4ed61c6651111084cbd8e08776549b04e49e1c026",
   "game_version": "4.5.0.2",
   "pools": {
     "data_flow": [
@@ -321,6 +323,20 @@
         "pool_rva": "0x6070740",
         "slab_offset": "0x30",
         "vtable_rva": "0x53c8cc8"
+      },
+      {
+        "instance_offset": "0x80",
+        "name": "CruiseModeComponent",
+        "pool_rva": "0x606d630",
+        "slab_offset": "0x30",
+        "vtable_rva": "0x53f0d40"
+      },
+      {
+        "instance_offset": "0x80",
+        "name": "SpaceLocationComponent",
+        "pool_rva": "0x60a7000",
+        "slab_offset": "0x30",
+        "vtable_rva": "0x55f5900"
       },
       {
         "instance_offset": "0x80",

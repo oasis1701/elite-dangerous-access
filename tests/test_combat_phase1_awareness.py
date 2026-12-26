@@ -127,7 +127,7 @@ class CombatPhase1AwarenessTests(unittest.TestCase):
                 self.assertNotIn('선택된 목적지 없음', spoken)
                 self.assertNotIn('No destination selected', spoken)
 
-    def test_stale_frozen_location_pointer_overridden_by_unlocked_armed_ship_on_radar(self):
+    def test_a_waypoint_keeps_the_beacon_when_an_armed_ship_is_on_radar(self):
         w = _stub_worker(hardpoints=True)
         rear_armed = _make_blip(0.05, 0.34, -0.94, affiliation='armed_orange', hardpoints=True, targeted=False)
         rad = RadarSnapshot(visible=True, blips=(rear_armed,), targeted_position=None)
@@ -140,8 +140,7 @@ class CombatPhase1AwarenessTests(unittest.TestCase):
         )
         eff = w._resolve_live_compass_snapshot(frozen_lp, allow_radar_fallback=True)
         self.assertIsNotNone(eff)
-        self.assertEqual(eff.source, 'radar_contact')
-        self.assertFalse(eff.in_front)
+        self.assertIs(eff, frozen_lp)
 
         # Genuine active moving tutorial waypoint (aligned=False, arrow visible) must NOT be overridden.
         active_lp = CompassSnapshot(
@@ -210,6 +209,18 @@ class CombatPhase1AwarenessTests(unittest.TestCase):
                 w._poll_ship_computer_monitor()
                 self.assertEqual(w.delivered[-1][0], expected)
 
+        # Left Alt+O and Left Alt+M read the messages themselves, but a warning that waits then is still spoken.
+        w.ship_computer_monitor.update.return_value = [('Incoming missile warning', 95, 'sc:missile'), ('Drive charging', 50, 'sc:fsd_charging')]
+        with use_language('en'):
+            w.delivered.clear()
+            w._ship_computer_samples.put(SimpleNamespace())
+            w._poll_ship_computer_monitor(suppress_speech=True)
+            self.assertEqual([d[0] for d in w.delivered], ['Incoming missile warning'])
+            w.delivered.clear()
+            w._apply_ship_messages(SimpleNamespace())  # the same with a panel open, when nothing waits
+            self.assertEqual([d[0] for d in w.delivered], ['Incoming missile warning'])
+        w.ship_computer_monitor.update.return_value = [('No hostiles in range', 50, 'sc:log')]
+
         # Non-ship blips (white canister / unresolved signature) must NOT trigger ship-cycle coaching.
         canister = _make_blip(0.1, 0.0, 0.9, affiliation='object_white', hardpoints=False, targeted=False)
         unresolved = _make_blip(-0.2, 0.0, 0.8, affiliation='unresolved', hardpoints=False, targeted=False)
@@ -221,7 +232,7 @@ class CombatPhase1AwarenessTests(unittest.TestCase):
                 w._poll_ship_computer_monitor()
                 self.assertEqual(w.delivered[-1][0], 'No hostiles in range')
 
-    def test_radar_target_without_hud_meta_never_falls_back_to_nav_destination_and_uses_bound_lock_keys(self):
+    def test_radar_target_without_hud_meta_never_falls_back_to_nav_destination_or_an_armed_ship(self):
         w = _stub_worker(hardpoints=True)
         w._recent_destination_name = lambda: 'Mawson Dock'
         w._fresh_hud_target_meta = lambda max_age_s=3.5: (None, None)
@@ -249,22 +260,18 @@ class CombatPhase1AwarenessTests(unittest.TestCase):
                 self.assertIn(generic_lbl, spoken)
                 self.assertNotIn('Mawson Dock', spoken)
 
-        # Unlocked radar_contact uses the player's actual verified bindings (CycleNextTarget / SelectTarget).
+        # An armed ship nobody targeted is not what the beacon leads to, so nothing is named.
         w._latest_radar_target_pos = None
         w._latest_radar_target_mono = 0.0
         armed = _make_blip(0.1, 0.0, 0.99, affiliation='armed_orange', hardpoints=True, targeted=False)
         w._latest_radar_snap = RadarSnapshot(visible=True, blips=(armed,), targeted_position=None)
         w._latest_radar_snap_mono = time.monotonic()
-        w.bindings['actions_by_context']['ship'] = {
-            'CycleNextTarget': [{'device': 'Keyboard', 'key': 'Key_V', 'modifiers': []}],
-            'SelectTarget': [{'device': 'Keyboard', 'key': 'Key_F', 'modifiers': []}],
-        }
-        for lang, expected_hint in (('ko', 'V 또는 F로 잠금'), ('en', 'press V or F to lock')):
-            with self.subTest(case='bound_keys', lang=lang), use_language(lang):
+        for lang, nothing in (('ko', '선택된 목적지 없음'), ('en', 'No destination selected')):
+            with self.subTest(case='armed_ship', lang=lang), use_language(lang):
                 w.delivered.clear()
                 w._handle_compass_angle_hotkey()
                 spoken = w.delivered[-1][0]
-                self.assertIn(expected_hint, spoken)
+                self.assertIn(nothing, spoken)
                 self.assertNotIn('Mawson Dock', spoken)
 
     def test_sync_latest_radar_from_provider_preserves_age_and_clears_when_hidden(self):

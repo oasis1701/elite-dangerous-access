@@ -7,8 +7,12 @@ from ..i18n import pick
 from ..post_jump_avoidance_helpers import is_native_post_jump_supercruise_ready
 from ..state_catalog import state_entry_is_valid, state_entry_primary_invalidated
 from ..ui import UIProvider
+from ..ui.fss_polling import FSS_GUI_FOCUS
 from ..windows import foreground_pid
 from .native_data_readers import is_transient_zero_status_dict
+
+
+COMPASS_BLUE_HOLD_S = 3.0  # our own choice, as for other readings that are missed for a moment
 
 
 class DashboardSyncMixin:
@@ -256,6 +260,7 @@ class DashboardSyncMixin:
         self._was_in_game_cockpit = in_game
         if stream_ended and not getattr(self, '_shutdown_teardown_done', False):
             self._manual_beacon_enabled = False
+            self._beacon_default_done = False
             self._horizon_beacon_enabled = False
             self._seamless_beacon_auto_active = False
             self._scoop_auto_beacon_active = False
@@ -434,7 +439,9 @@ class DashboardSyncMixin:
         self._cached_engine_target_name = eng_tgt
 
         latest_cmp = (
-            self._resolve_live_compass_snapshot(self.provider.latest_compass_snapshot(max_age_s=1.5))
+            self._resolve_live_compass_snapshot(
+                self.provider.latest_compass_snapshot(max_age_s=1.5), for_destination=True,
+            )
             if isinstance(self.provider, UIProvider)
             else None
         )
@@ -443,6 +450,11 @@ class DashboardSyncMixin:
             and getattr(latest_cmp, 'active', False)
             and getattr(latest_cmp, 'prev_dir', 0) in (2, 4)
         )
+        if compass_fsd_blue:
+            self._compass_blue_at = now_m
+        elif self._escape_align_active and fsd_charging_now and not getattr(latest_cmp, 'active', False):
+            # One missed reading is not the end of the escape vector, and it would be announced again.
+            compass_fsd_blue = now_m - getattr(self, '_compass_blue_at', -1e9) <= COMPASS_BLUE_HOLD_S
 
         # Never blindly trigger escape-vector steering on a normal station departure Supercruise
         # charge just because charge_elapsed >= 4.5s; instead passively probe compass for a real
@@ -480,17 +492,11 @@ class DashboardSyncMixin:
                 or compass_fsd_blue
                 or hyperdrive_now
                 or supercruise_now
-                or (
-                    not supercruise_now
-                    and (
-                        self._near_body_for_escape
-                        or in_danger_now
-                        or overheating_now
-                        or near_planet_alt
-                    )
-                )
             )
         )
+        # Danger or a planet nearby only makes an escape vector likely. The game shows a real one in blue: five of five in
+        # the recordings of 2026-12-24 and 25, while a charge in danger near Orna had none and pointed at the star.
+        escape_likely = bool(self._near_body_for_escape or in_danger_now or overheating_now or near_planet_alt)
         want_escape_probe = (
             in_game
             and isinstance(self.provider, UIProvider)
@@ -505,7 +511,7 @@ class DashboardSyncMixin:
             and gui_focus in (None, 0)
             and not dash_open
             and is_fg
-            and charge_elapsed >= 3.5
+            and (charge_elapsed >= 3.5 or escape_likely)
         )
 
         last_arr_mono = float(getattr(self, '_last_fsd_jump_arrival_mono', -1e9))
@@ -675,10 +681,10 @@ class DashboardSyncMixin:
             in_game
             and isinstance(self.provider, UIProvider)
             and effective_vehicle == 'ship'
-            and gui_focus in (None, 0)
+            and gui_focus in (None, 0, FSS_GUI_FOCUS)  # the scanner reports a failed zoom only there
             and not dash_open
         )
-        desired_sc_interval = 1.5 if docked_now else 0.9
+        desired_sc_interval = 0.4 if gui_focus == FSS_GUI_FOCUS else (1.5 if docked_now else 0.9)
         if isinstance(self.provider, UIProvider) and (
             want_sc_monitor != self._sc_monitor_active
             or (want_sc_monitor and desired_sc_interval != self._sc_monitor_interval_s)

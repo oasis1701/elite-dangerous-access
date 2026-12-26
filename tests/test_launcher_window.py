@@ -42,6 +42,11 @@ class LauncherWindowTests(unittest.TestCase):
     def setUp(self):
         self._prev_lang = i18n.get_language_setting()
         self.addCleanup(i18n.set_language, self._prev_lang)
+        # The real helpers take keyboard focus and stop other programs from coming to the front.
+        for name in ('_force_foreground_hwnd', '_lock_foreground_window'):
+            stub = patch(f'elite_access.launcher_tabs.{name}', return_value=True)
+            stub.start()
+            self.addCleanup(stub.stop)
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.project = Path(self.td.name)

@@ -30,6 +30,7 @@ class UIFocusSnapshot:
     is_editing: bool = False
     slot_id: int | None = None
     is_wait_state: bool = False
+    reader_lines: tuple[str, ...] = ()  # read with Left Alt and the arrows, not part of the signature
 
     @property
     def signature(self) -> tuple[Any, ...]:
@@ -128,6 +129,16 @@ class UISessionCache:
         self.ancestor_chains: dict[tuple[int, int], dict[str, Any]] = {}
         # Fast-path cached HUD/overlay root metadata keyed by hud_key (validated in hud/_fast_root.py).
         self.hud_roots_fast: dict[str, dict[str, Any]] = {}
+        # Last reading of all Fire Groups rows: key, time, rows and summary lines (screens/fire_groups.py).
+        self.fire_groups: tuple | None = None
+        # Last reading of the open mission: details address, time, lines and whether they settled (screens/mission_board.py).
+        self.mission_page: tuple | None = None
+        # Commodities Market (screens/market.py): headings of the list, details, buy window, and names of categories.
+        self.market_headings: tuple | None = None
+        self.market_details: tuple | None = None
+        self.market_popup: tuple | None = None
+        self.market_categories: dict[str, str] = {}
+        self.market_careful: str | None = None  # the last focused goods, when a mission needs them and they are on board
         # Scoped trait-ownership tracking: root_display -> holder, traits -> {holders}, pending traits -> root.
         self._root_to_holder: dict[int, int] = {}
         self._trait_holders: dict[int, set[int]] = {}
@@ -279,6 +290,10 @@ class UISessionCache:
         self._pending_invalidated_holders.clear()
         self._pending_unscoped_invalidation = False
         self.hud_roots_fast.clear()
+        self.fire_groups = self.mission_page = None
+        self.market_headings = self.market_details = self.market_popup = None
+        self.market_categories = {}
+        self.market_careful = None
         self.invalidate_traits()
         for col in (self.resource_classes, self.resource_roots, self.resource_holders, self._root_to_holder):
             col.clear()
@@ -292,13 +307,15 @@ class HudTelemetrySnapshot:
     """Verified read-only snapshot of live cockpit HUD telemetry (speed, distance, vitals)."""
 
     speed_text: str | None = None
-    throttle_desired: float | None = None
+    throttle_desired: float | None = None  # lever, as a share of top speed with full engine power
+    throttle_top: float | None = None  # top speed with the present engine power, on the same scale
     heat_text: str | None = None
     shield_text: str | None = None
     hull_text: str | None = None
     target_name: str | None = None
     target_type: str | None = None
     target_distance: str | None = None
+    cruise_name: str | None = None
     cruise_distance: str | None = None
     cruise_speed: str | None = None
     cruise_alignment: str | None = None
@@ -317,6 +334,9 @@ class HudTelemetrySnapshot:
     target_module_name: str | None = None
     target_module_health: str | None = None
     legal_plate_text: str | None = None
+    speed_bars: int | None = None  # lit bars on the speed gauge, 0 to 21
+    turn_zone: tuple[int, int] | None = None  # lowest and highest blue mark the gauge shows
+    turn_limits: tuple[float, float] | None = None  # ends of the blue zone, on the scale of throttle_desired
     validated: bool = False
     elapsed_ms: int = 0
     request_count: int = 0
@@ -325,12 +345,14 @@ class HudTelemetrySnapshot:
         return {
             'speed_text': self.speed_text,
             'throttle_desired': self.throttle_desired,
+            'throttle_top': self.throttle_top,
             'heat_text': self.heat_text,
             'shield_text': self.shield_text,
             'hull_text': self.hull_text,
             'target_name': self.target_name,
             'target_type': self.target_type,
             'target_distance': self.target_distance,
+            'cruise_name': self.cruise_name,
             'cruise_distance': self.cruise_distance,
             'cruise_speed': self.cruise_speed,
             'cruise_alignment': self.cruise_alignment,
@@ -349,6 +371,9 @@ class HudTelemetrySnapshot:
             'target_module_name': self.target_module_name,
             'target_module_health': self.target_module_health,
             'legal_plate_text': self.legal_plate_text,
+            'speed_bars': self.speed_bars,
+            'turn_zone': list(self.turn_zone) if self.turn_zone else None,
+            'turn_limits': list(self.turn_limits) if self.turn_limits else None,
             'validated': self.validated,
             'elapsed_ms': self.elapsed_ms,
             'request_count': self.request_count,
@@ -381,6 +406,7 @@ class CompassSnapshot:
     source: str = 'compass'
     scoop_in_range: bool | None = None
     scoop_out_of_cone: bool = False
+    scoop_path_error: float | None = None  # predicted miss / allowed miss; 1 or less is lined up
     scoop_warning: str | None = None
     target_name: str | None = None
     target_distance: str | None = None
@@ -406,6 +432,8 @@ class CompassSnapshot:
             rec['scoop_in_range'] = self.scoop_in_range
         if self.scoop_out_of_cone:
             rec['scoop_out_of_cone'] = True
+        if self.scoop_path_error is not None:
+            rec['scoop_path_error'] = self.scoop_path_error
         if self.scoop_warning is not None:
             rec['scoop_warning'] = self.scoop_warning
         if self.target_name is not None:
@@ -445,6 +473,7 @@ class ShipComputerSnapshot:
     headlocked_text: str | None = None
     tutorial_checklist: tuple[str, ...] = ()
     tutorial_control_info: str | None = None
+    drive_prompt: str | None = None  # the line in the middle, such as "Align with target destination"
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -471,6 +500,7 @@ class ShipComputerSnapshot:
             'headlocked_text': self.headlocked_text,
             'tutorial_checklist': list(self.tutorial_checklist),
             'tutorial_control_info': self.tutorial_control_info,
+            'drive_prompt': self.drive_prompt,
             'validated': self.validated,
             'elapsed_ms': self.elapsed_ms,
             'request_count': self.request_count,
@@ -493,6 +523,8 @@ class OrbitalHudSnapshot:
     altitude_ratio: float | None = None
     marker_low_text: str | None = None
     marker_high_text: str | None = None
+    marker_low_ratio: float | None = None
+    marker_high_ratio: float | None = None
     gravity_g: float | None = None
     landing_guide_shown: bool = False
     landing_guide_state: int = 0
@@ -522,6 +554,8 @@ class OrbitalHudSnapshot:
             'altitude_ratio': self.altitude_ratio,
             'marker_low_text': self.marker_low_text,
             'marker_high_text': self.marker_high_text,
+            'marker_low_ratio': self.marker_low_ratio,
+            'marker_high_ratio': self.marker_high_ratio,
             'gravity_g': self.gravity_g,
             'landing_guide_shown': self.landing_guide_shown,
             'landing_guide_state': self.landing_guide_state,

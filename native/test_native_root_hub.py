@@ -1586,7 +1586,7 @@ class NativeRootHubTests(unittest.TestCase):
         ship_snap = ShipStateSnapshot(
             status=None,
             engine=ShipEngineView(speed_m_s=145.4, throttle_ratio=0.5),
-            heat=ShipHeatView(heat_ratio=1.08),
+            heat=ShipHeatView(heat_ratio=1.62),
             nav_target=ShipNavTargetView(
                 locked_target_id=7,
                 target_name='Coelho Station',
@@ -1607,7 +1607,10 @@ class NativeRootHubTests(unittest.TestCase):
         self.assertEqual(merged.speed_text, '210')
         self.assertEqual(merged.target_name, 'Existing Target')
         self.assertEqual(merged.heat_text, '108%')
-        self.assertEqual(merged.target_distance, '15.4 km')
+        # The distance belongs to Coelho Station, not to another target that is named on the HUD.
+        self.assertIsNone(merged.target_distance)
+        same = HudTelemetrySnapshot(speed_text='210', heat_text=None, target_name='Coelho Station', target_distance=None)
+        self.assertEqual(_DefaultScaleformReader._merge_hud_with_ship_state(same, ship_snap, sfh).target_distance, '15.4 km')
 
         # 2. Verify UIProvider enriches Outfitting3App focus speech from UIRootHub and passes include_powerplay lazily
         ctx = ProductContext(

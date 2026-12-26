@@ -33,6 +33,10 @@ class TransitionsMixin:
         if (getattr(prev_obs, 'root_class', None) != 'MainMenuApp'
                 or getattr(snapshot, 'root_class', None) != 'MainMenuApp'):
             return False
+        if (getattr(snapshot, 'control_name', None) is None
+                and getattr(snapshot, 'control_class', None) == 'MainMenuApp'
+                and getattr(prev_obs, 'control_class', None) != 'MainMenuApp'):
+            return True
         prev_cls = (getattr(prev_obs, 'control_class', None) or '').rsplit('::', 1)[-1]
         cur_cls = (getattr(snapshot, 'control_class', None) or '').rsplit('::', 1)[-1]
         if prev_cls != 'HMenuGlowButton' or cur_cls != 'HMenuGlowButton':
@@ -134,6 +138,31 @@ class TransitionsMixin:
             for t in cur_texts
         )
         return bool(any(norm_prev) and norm_prev == norm_cur)
+
+    @staticmethod
+    def _list_row_key(snapshot) -> tuple | None:
+        """A list row without its number and live distance, or None for a control without a number."""
+        if snapshot is None or type(getattr(snapshot, 'focused_index', None)) is not int:
+            return None
+        texts = tuple(
+            _NAV_DISTANCE_TOKEN_RE.sub('', t).strip()
+            for t in (getattr(snapshot, 'texts', ()) or ()) if isinstance(t, str)
+        )
+        if not any(texts):
+            return None
+        return tuple(getattr(snapshot, attr, None) for attr in (
+            'root_class', 'section_name', 'popup_label', 'control_class')) + (texts,)
+
+    @classmethod
+    def _needs_list_row_settle(cls, last_row, snapshot) -> bool:
+        """True when the number of a list row moved on but its text is still that of the row before.
+
+        The game updates the number first and the focused row a moment later. Rows that really share a
+        name look the same, so this only asks for another look, not for silence.
+        """
+        key = cls._list_row_key(snapshot)
+        return (key is not None and key == cls._list_row_key(last_row)
+                and last_row.focused_index != snapshot.focused_index)
 
     @staticmethod
     def _needs_mission_category_settle(snapshot) -> bool:
@@ -284,7 +313,7 @@ class TransitionsMixin:
                 self._transition_candidate_sig = None
                 self._transition_candidate_since_ns = None
                 self._transition_confirm_pending = False
-                self._current_snapshot = snapshot
+                self._current_snapshot = self._last_row_snapshot = snapshot
                 self._current_completed_ns = completed_ns
                 self._current_stamp = stamp
                 now_ti = bool(getattr(snapshot, 'is_text_input', False))
@@ -293,12 +322,13 @@ class TransitionsMixin:
                 if ti_changed:
                     self.publication_ready.set()
                 self._reason, self._error_type = f'ui_focus:{snapshot.screen_kind}', None
+                self._last_observed_reason = self._reason
                 return False
             if self._is_nav_distance_only_refresh(self._prev_announced, snapshot):
                 self._transition_candidate_sig = None
                 self._transition_candidate_since_ns = None
                 self._transition_confirm_pending = False
-                self._current_snapshot = snapshot
+                self._current_snapshot = self._last_row_snapshot = snapshot
                 self._current_completed_ns = completed_ns
                 self._current_stamp = stamp
                 self._announced_sig = snapshot.signature
@@ -309,17 +339,26 @@ class TransitionsMixin:
                 if ti_changed:
                     self.publication_ready.set()
                 self._reason, self._error_type = f'ui_focus:{snapshot.screen_kind}', None
+                self._last_observed_reason = self._reason
                 return False
             baseline = self._prev_announced if self._prev_announced is not None else self._current_snapshot
             mb_hydrating = self._needs_mission_board_entry_hydrate(baseline, snapshot)
-            if (self._needs_submenu_transition_confirm(baseline, snapshot)
-                    or self._needs_mission_category_settle(snapshot)
-                    or self._needs_outfitting_group_settle(baseline, snapshot)
-                    or mb_hydrating):
-                confirm_s = 0.45 if mb_hydrating else self.SUBMENU_TRANSITION_CONFIRM_S
+            submenu_settling = (
+                self._needs_submenu_transition_confirm(baseline, snapshot)
+                or self._needs_mission_category_settle(snapshot)
+                or self._needs_outfitting_group_settle(baseline, snapshot)
+            )
+            row_settling = (not (mb_hydrating or submenu_settling)
+                            and self._needs_list_row_settle(self._last_row_snapshot, snapshot))
+            if mb_hydrating or submenu_settling or row_settling:
+                confirm_s = (0.45 if mb_hydrating else self.SUBMENU_TRANSITION_CONFIRM_S if submenu_settling
+                             else self.LIST_ROW_CONFIRM_S)
                 confirm_ns = int(confirm_s * 1_000_000_000)
-                if self._transition_candidate_sig != snapshot.signature:
-                    self._transition_candidate_sig = snapshot.signature
+                # A distance that ticks while flying must not start the wait again.
+                candidate = ((self._list_row_key(snapshot), snapshot.focused_index) if row_settling
+                             else snapshot.signature)
+                if self._transition_candidate_sig != candidate:
+                    self._transition_candidate_sig = candidate
                     self._transition_candidate_since_ns = completed_ns
                     self._transition_confirm_pending = True
                     return False
@@ -334,7 +373,7 @@ class TransitionsMixin:
             self._transition_candidate_sig = None
             self._transition_candidate_since_ns = None
             self._transition_confirm_pending = False
-            self._current_snapshot = snapshot
+            self._current_snapshot = self._last_row_snapshot = snapshot
             self._current_completed_ns = completed_ns
             self._current_stamp = stamp
             now_ti = bool(getattr(snapshot, 'is_text_input', False))
@@ -343,6 +382,7 @@ class TransitionsMixin:
             if ti_changed:
                 self.publication_ready.set()
             self._reason, self._error_type = f'ui_focus:{snapshot.screen_kind}', None
+            self._last_observed_reason = self._reason
             is_outf = getattr(snapshot, 'root_class', None) == 'Outfitting3App'
             intra_outf_return = bool(is_outf and self._prev_announced is None and self._outfitting_header_announced)
             prev_for_format = (

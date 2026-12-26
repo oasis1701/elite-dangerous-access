@@ -633,7 +633,7 @@ class CombatSurvivalMonitor:
 
             t_parts: list[str] = []
             if t_name:
-                t_parts.append(t('표적 {name}', 'Target {name}', name=t_name))
+                t_parts.append(t_name)
             if t_dist:
                 t_parts.append(t_dist)
             if t_shield_pct is not None:

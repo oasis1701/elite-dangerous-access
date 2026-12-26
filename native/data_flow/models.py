@@ -117,6 +117,7 @@ class InventoryModulesView:
     ship_type: str = ''
     ship_name: str = ''
     ship_ident: str = ''
+    cargo_reads_failed: int = 0  # how many times in a row the list of the cargo could not be read
 
 
 @dataclass(frozen=True)
@@ -222,6 +223,8 @@ class DataFlowSnapshot:
             'Vessel': 'Ship',
             'Count': int(count),
             'Inventory': items,
+            # One or two missed readings keep the list from before (our own choice).
+            'ListUnread': inv.cargo_reads_failed >= 3 or bool(inv.cargo_reads_failed and not items),
         }
 
     def to_nav_route_dict(self) -> dict[str, Any]:

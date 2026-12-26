@@ -501,13 +501,14 @@ def read_compass_state(
 
     if scoop_visible:
         if scoop_canister_visible:
-            vec, az_deg, el_deg, off_deg, aligned, in_zone = cargo_scoop_vector_from_twips(
+            vec, az_deg, el_deg, off_deg, aligned, in_zone, path_error = cargo_scoop_vector_from_twips(
                 scoop_raw_x,
                 scoop_raw_y,
                 width=scoop_width,
                 height=scoop_height,
                 central_width=scoop_cwidth,
                 central_height=scoop_cheight,
+                distance_text=scoop_target_dist,
             )
             return CompassSnapshot(
                 active=True,
@@ -525,6 +526,7 @@ def read_compass_state(
                 request_count=io.count,
                 source='cargo_scoop',
                 scoop_in_range=in_zone,
+                scoop_path_error=path_error,
                 scoop_out_of_cone=False,
                 scoop_warning=scoop_warning,
                 target_name=scoop_target_name,

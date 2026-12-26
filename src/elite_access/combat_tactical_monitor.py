@@ -23,6 +23,7 @@ from typing import Any, Mapping, Sequence
 from .accessibility import CRITICAL, FOCUS, WARNING
 from .combat_arbiter import format_bound_action, parse_distance_meters
 from .i18n import pick, t
+from .speed_match import SpeedMatch
 
 
 _PERCENT_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*%')
@@ -39,7 +40,21 @@ LOCK_NAME_WAIT_S = 0.9
 REAR_CROSS_ENTER_OFF_DEG = 105.0
 REAR_CROSS_REARM_OFF_DEG = 75.0
 
-TARGET_HULL_MILESTONES: tuple[int, ...] = (75, 50, 25, 10)
+TARGET_HULL_MILESTONES: tuple[int, ...] = (90, 80, 70, 60, 50, 40, 30, 20, 10)
+# A fast kill crosses several steps a second. NVDA would read them all, long out of date.
+TARGET_HULL_SPEECH_GAP_S = 1.5
+# Spoken while closing in, so the pilot can slow down before flying past the target.
+CLOSING_CALLOUTS_M: tuple[float, ...] = (2000.0, 1000.0, 500.0)
+CLOSING_REARM_RATIO = 1.25
+# Which way the target flies, as an angle: 0 straight away from us, 180 straight at us. The second
+# number keeps a state that has begun. Spoken only for a target ahead and near enough to fight.
+TAIL_ASPECT_DEG = (45.0, 60.0)
+HEAD_ON_ASPECT_DEG = (135.0, 120.0)
+ASPECT_MAX_M = 2000.0
+ASPECT_MAX_OFF_DEG = 40.0
+ASPECT_HOLD_S = 0.4
+# How long the speed has to stay inside or outside the gauge's blue zone before that is spoken.
+TURN_ZONE_HOLD_S = 0.9
 
 
 @dataclass
@@ -93,6 +108,13 @@ def _with_key(label: str, key: str | None) -> str:
     return f'{label}({key})' if key else label
 
 
+def _closing_callout(meters: float) -> str:
+    if meters < 1000.0:
+        return pick(f'{meters:.0f}미터', f'{meters:.0f} meters')
+    km = round(meters / 1000.0)
+    return pick(f'{km}킬로미터', '1 kilometer' if km == 1 else f'{km} kilometers')
+
+
 class CombatTacticalMonitor:
     """Stateful edge detector for combat target vitals, rear-crossing, survival thresholds, and Pips."""
 
@@ -122,6 +144,10 @@ class CombatTacticalMonitor:
         self._lock_loss_debounce_s = float(lock_loss_debounce_s)
         self.reset()
 
+    def no_reading(self) -> None:
+        """Nothing was read, as while another window is in front. A target that was missing just before counts afresh afterwards."""
+        self._lock_lost_since = None
+
     def reset(self) -> None:
         self._was_target_locked: bool = False
         self._lock_lost_since: float | None = None
@@ -136,6 +162,8 @@ class CombatTacticalMonitor:
         self._target_shield_50_spoken: bool = False
         self._target_shield_down_spoken: bool = False
         self._target_hull_spoken: set[int] = set()
+        self._target_hull_due: bool = False
+        self._last_target_hull_at: float = -math.inf
         self._target_destroyed_spoken: bool = False
         self._last_hit_sfx_at: float = -1e9
 
@@ -144,6 +172,10 @@ class CombatTacticalMonitor:
         self._last_rear_cue_at: float = -1e9
 
         self._range_band: str | None = None
+        self._closing_armed: set[float] = set()
+        self._reset_aspect()
+        self._reset_turn_zone()
+        self._speed_match = SpeedMatch()
         self._last_range_cue_at: float = -1e9
         self._last_collision_cue_at: float = -1e9
 
@@ -164,8 +196,56 @@ class CombatTacticalMonitor:
         self._target_shield_50_spoken = False
         self._target_shield_down_spoken = False
         self._target_hull_spoken.clear()
+        self._target_hull_due = False
         self._target_destroyed_spoken = False
         self._range_band = None
+        self._closing_armed.clear()
+        self._reset_aspect()
+
+    def _reset_aspect(self) -> None:
+        self._aspect_state: str | None = None
+        self._aspect_next: str | None = None
+        self._aspect_since = 0.0
+
+    def _reset_turn_zone(self) -> None:
+        self._turn_zone_spoken: str | None = None
+        self._turn_zone_next: str | None = None
+        self._turn_zone_since = 0.0
+
+    def _update_turn_zone(
+        self, now: float, speed_bars: int | None, turn_zone: tuple[int, int] | None,
+        speed_mps: float | None = None, turn_zone_mps: tuple[float, float] | None = None,
+    ) -> str | None:
+        """Return 'slow', 'blue' or 'fast' once the speed has settled there.
+
+        The gauge's exact limits are used when both they and the speed are known, else its marks and lit bars.
+        """
+        state = None
+        value, zone = (speed_bars, turn_zone) if speed_mps is None or turn_zone_mps is None else (speed_mps, turn_zone_mps)
+        if speed_bars is not None and speed_bars >= 0 and zone is not None:
+            low, high = zone
+            state = 'slow' if value < low else 'fast' if value > high else 'blue'
+        if state != self._turn_zone_next:
+            self._turn_zone_next, self._turn_zone_since = state, now
+        if state is None or state == self._turn_zone_spoken or now - self._turn_zone_since < TURN_ZONE_HOLD_S:
+            return None
+        self._turn_zone_spoken = state
+        return state
+
+    def _update_aspect(self, now: float, aspect_deg: float | None) -> str | None:
+        """Return 'tail' or 'head_on' when that has just become true, given None unless it matters now."""
+        state = None
+        if aspect_deg is not None:
+            if aspect_deg <= TAIL_ASPECT_DEG[self._aspect_state == 'tail']:
+                state = 'tail'
+            elif aspect_deg >= HEAD_ON_ASPECT_DEG[self._aspect_state == 'head_on']:
+                state = 'head_on'
+        if state != self._aspect_next:
+            self._aspect_next, self._aspect_since = state, now
+        if state == self._aspect_state or now - self._aspect_since < ASPECT_HOLD_S:
+            return None
+        self._aspect_state = state
+        return state
 
     def update(
         self,
@@ -179,6 +259,14 @@ class CombatTacticalMonitor:
         target_in_front: bool | None = None,
         target_off_axis_deg: float | None = None,
         target_distance_text: str | None = None,
+        target_aspect_deg: float | None = None,
+        speed_bars: int | None = None,
+        turn_zone: tuple[int, int] | None = None,
+        speed_mps: float | None = None,
+        turn_zone_mps: tuple[float, float] | None = None,
+        target_handle: int = 0,
+        target_speed_mps: float | None = None,
+        own_speed_mps: float | None = None,
         target_shield_pct: Any = None,
         target_hull_pct: Any = None,
         own_shields_up: bool | None = None,
@@ -337,6 +425,29 @@ class CombatTacticalMonitor:
                             'combat:target_lost',
                         ))
 
+        # Blue zone: the speed where the ship turns best, as the game marks it on the speed gauge.
+        # Spoken for any targeted ship, scanned or not and with hardpoints in or out, as the fork's owner asked.
+        if not self._was_target_locked:
+            self._reset_turn_zone()
+            self._speed_match.reset()
+        aiming = self._was_target_locked and not quiet
+        turn_state = self._update_turn_zone(
+            now, speed_bars if aiming else None, turn_zone, speed_mps, turn_zone_mps)
+        if turn_state is not None:
+            out.alerts.append((
+                {'slow': pick('블루존 미만', 'Below blue zone'), 'blue': pick('블루존', 'Blue zone'),
+                 'fast': pick('블루존 초과', 'Above blue zone')}[turn_state],
+                FOCUS + 4,
+                f'combat:turn_{turn_state}',
+            ))
+
+        # Our speed against the target's, as the owner asked. It waits until the name of a new target was said.
+        if aiming and self._lock_pending_voice_since is None:
+            match = self._speed_match.update(now, target_handle, own_speed_mps, target_speed_mps)
+            if match is not None:
+                # Lines of one moment are spoken by priority, and this one belongs after the name of the target.
+                out.alerts.append((match, FOCUS - 1, 'combat:speed_match'))
+
         if not combat_active:
             self._rear_state = False
             self._rear_since = None
@@ -471,12 +582,16 @@ class CombatTacticalMonitor:
                         for ms in TARGET_HULL_MILESTONES:
                             if ms >= lowest:
                                 self._target_hull_spoken.add(ms)
-                        if not journal_target_active and (not quiet or lowest <= 25):
-                            out.alerts.append((
-                                t('표적 선체 {pct}%', 'Target hull {pct}%', pct=lowest),
-                                FOCUS + (10 if lowest <= 25 else 0),
-                                f'combat:target_hull_{lowest}',
-                            ))
+                        self._target_hull_due = not journal_target_active and (not quiet or lowest <= 25)
+                    if self._target_hull_due and (now - self._last_target_hull_at) >= TARGET_HULL_SPEECH_GAP_S:
+                        self._target_hull_due = False
+                        self._last_target_hull_at = now
+                        step = min(self._target_hull_spoken)
+                        out.alerts.append((
+                            t('표적 선체 {pct}%', 'Target hull {pct}%', pct=max(1, round(t_hu))),
+                            FOCUS + (10 if step <= 25 else 0),
+                            f'combat:target_hull_{step}',
+                        ))
                 self._prev_target_hull = t_hu
 
             if hit_detected and (now - self._last_hit_sfx_at) >= self._hit_sfx_cooldown_s:
@@ -487,6 +602,20 @@ class CombatTacticalMonitor:
             # Entering firing range is already signaled instantaneously by the 1 kHz crosshair.
             dist_m = parse_distance_meters(target_distance_text)
             if dist_m is not None:
+                crossed = {m for m in self._closing_armed if dist_m <= m}
+                self._closing_armed -= crossed
+                self._closing_armed.update(m for m in CLOSING_CALLOUTS_M if dist_m > m * CLOSING_REARM_RATIO)
+                if crossed and hardpoints and target_in_front is True and not quiet:
+                    out.alerts.append((_closing_callout(min(crossed)), FOCUS + 5, 'combat:closing'))
+                matters = (
+                    hardpoints and not quiet and target_in_front is True and dist_m <= ASPECT_MAX_M
+                    and target_off_axis_deg is not None and target_off_axis_deg <= ASPECT_MAX_OFF_DEG
+                )
+                turned = self._update_aspect(now, target_aspect_deg if matters else None)
+                if turned == 'tail':
+                    out.alerts.append((pick('적 꼬리 잡음', 'On its tail'), FOCUS + 6, 'combat:on_tail'))
+                elif turned == 'head_on':
+                    out.alerts.append((pick('적 정면 접근', 'Coming at you'), FOCUS + 6, 'combat:head_on'))
                 if dist_m <= COLLISION_DIST_M and target_in_front is True:
                     band = 'collision'
                 elif dist_m > 3500.0:

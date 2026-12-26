@@ -50,6 +50,7 @@ from native.radar_fusion import (
 )
 from native.radar_models import (
     BLIP_BUCKETS,
+    RADAR_BODY_MARKS,
     RADAR_INST_READ_SIZE,
     RADAR_TARGET_BRACKET_OFFSET,
     RADAR_TARGET_BRACKET_STRIDE,
@@ -63,6 +64,7 @@ from native.radar_models import (
     RadarSnapshot,
     RadarSphere,
     _MAX_BLIPS_PER_BUCKET,
+    _MAX_BODY_MARKS,
     _MAX_COORD_ABS,
     _MAX_PAIRS,
     _MAX_RADAR_INST_READS,
@@ -211,6 +213,13 @@ def _parse_radar_inst(
     all_reqs.extend(item[6] for item in blip_specs)
     if bracket_req is not None:
         all_reqs.append(bracket_req)
+    marks_at, marks_stride = RADAR_BODY_MARKS.get(visible_offset, (0, 0))
+    marks_count = 0
+    if marks_at:
+        _mcap, mcnt, mdptr = struct.unpack_from('<QQQ', raw, marks_at)
+        if 0 < mcnt <= _MAX_BODY_MARKS and _is_plausible_user_ptr(mdptr):
+            marks_count = int(mcnt)
+            all_reqs.append((mdptr, marks_count * marks_stride, radar_inst + marks_at + 16, mdptr, marks_count * marks_stride))
 
     all_blobs = (
         (_read_batch_chunked(session, all_reqs) if allow_batch else [session.read(*req) for req in all_reqs])
@@ -222,6 +231,12 @@ def _parse_radar_inst(
     sphere_blobs = all_blobs[:n_sp]
     blip_blobs = all_blobs[n_sp:n_sp + n_bl]
     bracket_blob = all_blobs[n_sp + n_bl] if bracket_req is not None else b''
+
+    body_marks: list[tuple[float, float, float, bool]] = []
+    for k in range(marks_count if marks_count and len(all_blobs[-1]) >= marks_count * marks_stride else 0):
+        mx, my, mz, msize = struct.unpack_from('<4f', all_blobs[-1], k * marks_stride + 16)
+        if _finite_coords(mx, my, mz, max_abs=_MAX_SPHERE_COORD_ABS) and math.isfinite(msize):
+            body_marks.append((mx, my, mz, msize > 1.0))
 
     for (cnt, kind, is_hazard, stride, _idx, req), bdata in zip(sphere_specs, sphere_blobs):
         if len(bdata) < req[1]:
@@ -322,6 +337,7 @@ def _parse_radar_inst(
         small_spheres=tuple(small_spheres),
         blips=tuple(blips),
         targeted_position=targeted_pos,
+        body_marks=tuple(body_marks),
         radar_sys_addr=radar_sys_addr,
         radar_inst_addr=radar_inst,
         radar_obj_addr=radar_obj_addr,
@@ -639,6 +655,61 @@ def _probe_radar_candidate(
     return snap
 
 
+# Both numbers are our own choice. One slice holds up the other live readings for at most a quarter
+# of a second, and the pause lets them run before the next one.
+_SEARCH_SLICE_MS = 250
+_SEARCH_PAUSE_S = 0.1
+_SEARCH_PAUSE_HIDDEN_S = 0.5  # with a hidden radar in hand there is less hurry
+
+
+# Our own choice. A radar object that is still there but gives no reading for this long is given up.
+_GIVE_UP_RADAR_S = 3.0
+_SAME_FAILURE_S = 2.0  # failures further apart than this do not add up, as with a panel open in between
+
+
+def _radar_object_is_there(session, sys_addr: int, radar_vt: int) -> bool:
+    """Whether the known address still holds a radar object, or that can't be told right now."""
+    if getattr(session, 'closed', False) or getattr(session, 'connection_failed', False) or getattr(session, 'packet_id', None) is not None:
+        return True
+    packet_open = False
+    try:
+        session.begin(4, 200, fast=True)
+        packet_open = True
+        session.object_fields(sys_addr, radar_vt, ((RADAR_VIEWS_OFFSET, 16),))
+        _end_packet(session)
+        packet_open = False
+    except PacketAnchorChanged as exc:
+        packet_open = False
+        reason = str(getattr(exc, 'reason', str(exc)))
+        return not any(tok in reason for tok in ('object_vtable_mismatch', 'read_failed_or_partial'))
+    except (NativeReadError, ValueError, KeyError, struct.error) as exc:
+        return not any(tok in str(exc) for tok in ('object_vtable_mismatch', 'read_failed_or_partial', 'range_not_readable'))
+    finally:
+        if packet_open:
+            _discard_packet(session)
+    return True
+
+
+def _has_contents(snap: RadarSnapshot) -> bool:
+    return (snap.raw_blip_count + snap.raw_sphere_count + snap.raw_bracket_count) > 0
+
+
+def _search_due(session, state: RadarBridgeCache, now: float, cooldown_s: float, pause_s: float = _SEARCH_PAUSE_S) -> bool:
+    """Whether to search now: soon after the last slice, or after the cooldown for a new search."""
+    if state.search_from and getattr(session, 'supports_vtable_scan_resume', False) is True:
+        cooldown_s = pause_s
+    return (now - state.last_scan_mono) >= cooldown_s
+
+
+def _find_radar_hits(session, radar_vt: int, state: RadarBridgeCache | None) -> tuple[int, ...]:
+    """Search one slice further, or up to 3 seconds from the start with a collector that can't go on."""
+    if state is None or getattr(session, 'supports_vtable_scan_resume', False) is not True:
+        return session.scan_vtable(radar_vt, max_hits=4, max_ms=3000)
+    start, state.search_from = state.search_from, 0
+    hits, state.search_from = session.scan_vtable_slice(radar_vt, start=start, max_hits=4, max_ms=_SEARCH_SLICE_MS)
+    return hits
+
+
 def _scan_radar_candidates(
     session,
     radar_vt: int,
@@ -653,7 +724,7 @@ def _scan_radar_candidates(
     if getattr(session, 'packet_id', None) is not None:
         return None, None
     try:
-        hits = session.scan_vtable(radar_vt, max_hits=4, max_ms=3000)
+        hits = _find_radar_hits(session, radar_vt, cache)
     except (NativeReadError, ValueError):
         return None, None
     plausible = [h for h in hits if _is_plausible_user_ptr(h)]
@@ -673,6 +744,7 @@ def _scan_radar_candidates(
                 cache.last_view_idx = probe_cache.last_view_idx
                 cache.last_pair_idx = probe_cache.last_pair_idx
                 cache.last_rinst_addr = probe_cache.last_rinst_addr
+                cache.search_from = 0
             return cand, snap
         if not visible_only and (
             fallback_snap is None
@@ -734,7 +806,7 @@ def read_radar_snapshot(
         state.last_scan_mono = -1e9
 
     if state.radar_sys_addr is None:
-        if (now - state.last_scan_mono) < state.scan_cooldown_s:
+        if not _search_due(session, state, now, state.scan_cooldown_s):
             return None
         state.last_scan_mono = now
         try:
@@ -750,29 +822,41 @@ def read_radar_snapshot(
     snap, should_invalidate = _read_radar_packet_with_fallback(session, sys_addr, radar_vt, cache=state, visible_offset=visible_offset)
     if snap is None:
         if should_invalidate:
-            state.invalidate()
+            # Often only a list inside the radar moved during the read. Finding the object again takes long.
+            if state.failing_since is None or now - state.failed_at > _SAME_FAILURE_S:
+                state.failing_since = now
+            state.failed_at = now
+            if now - state.failing_since >= _GIVE_UP_RADAR_S or not _radar_object_is_there(session, sys_addr, radar_vt):
+                state.invalidate()
         return None
+    state.failing_since = None
 
     if not snap.visible:
         rescan_cd = state.invisible_rescan_cooldown_s
         if rescan_cd is None:
             rescan_cd = state.scan_cooldown_s
         rescan_cd = max(0.0, float(rescan_cd))
-        if (now - state.last_scan_mono) >= rescan_cd:
+        if _search_due(session, state, now, rescan_cd, _SEARCH_PAUSE_HIDDEN_S):
             state.last_scan_mono = now
             try:
                 better_cand, better_snap = _scan_radar_candidates(
                     session,
                     radar_vt,
                     skip_addr=sys_addr,
-                    visible_only=True,
+                    visible_only=_has_contents(snap),
                     cache=state,
                     visible_offset=visible_offset,
                 )
             finally:
                 state.last_scan_mono = time.monotonic() if now_mono is None else now
+            if better_cand is not None and better_snap is not None and not better_snap.visible and _has_contents(better_snap):
+                # Both are hidden, and the one in hand is empty. The other is more likely the radar in use.
+                state.radar_sys_addr = better_cand
+                state.last_view_idx = state.last_pair_idx = state.last_rinst_addr = None
+                return better_snap
             if better_cand is not None and better_snap is not None and better_snap.visible:
                 state.radar_sys_addr = better_cand
                 return _maybe_enrich_with_sensors(session, better_snap, build_id=bid, cache=state)
         return snap
+    state.search_from = 0
     return _maybe_enrich_with_sensors(session, snap, build_id=bid, cache=state)

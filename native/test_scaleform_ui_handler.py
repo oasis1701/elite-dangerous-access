@@ -265,7 +265,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         hit = _walk_focus_tree(g, nodes[0x10])
         self.assertIsNotNone(hit)
         self.assertEqual(hit['section_label'], 'Fire Groups')
-        self.assertEqual(hit['texts'], ('Data Link Scanner', '새 그룹'))
+        self.assertEqual(hit['texts'], ('Data Link Scanner', '새 그룹', '비어 있음'))
 
     def test_walk_reads_mission_category_header_and_empty_notice(self):
         nodes = {
@@ -2180,14 +2180,14 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
 
         # Dead center (2240, 1680) -> aligned + in capture zone
-        vec0, az0, el0, off0, aligned0, zone0 = cargo_scoop_vector_from_twips(2240, 1680)
+        vec0, az0, el0, off0, aligned0, zone0, _err0 = cargo_scoop_vector_from_twips(2240, 1680)
         self.assertEqual(vec0, (0.0, 1.0, 0.0))
         self.assertEqual((az0, el0, off0), (0.0, 0.0, 0.0))
         self.assertTrue(aligned0)
         self.assertTrue(zone0)
 
         # Live observed sample (2465, 1364): slightly right and above center, inside capture zone
-        vec1, az1, el1, off1, aligned1, zone1 = cargo_scoop_vector_from_twips(2465, 1364)
+        vec1, az1, el1, off1, aligned1, zone1, _err1 = cargo_scoop_vector_from_twips(2465, 1364)
         self.assertGreater(vec1[0], 0.0)
         self.assertGreater(vec1[2], 0.0)
         self.assertTrue(zone1)
@@ -2196,7 +2196,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         self.assertAlmostEqual(el1, 7.02, delta=0.1)
 
         # Outside central blue capture box (sx > 1.0)
-        _v2, az2, el2, _off2, aligned2, zone2 = cargo_scoop_vector_from_twips(4000, 1680)
+        _v2, az2, el2, _off2, aligned2, zone2, _err2 = cargo_scoop_vector_from_twips(4000, 1680)
         self.assertFalse(zone2)
         self.assertFalse(aligned2)
         self.assertGreater(az2, 16.0)
@@ -2221,11 +2221,11 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         self.assertEqual(
             format_compass_direction(snap_off),
-            '화물 스쿠프, Food Cartridges, 거리 1.21km, 오른쪽 12도, 아래 8도, 포획 구역 밖, TOO FAST',
+            '화물 스쿠프, Food Cartridges, 거리 1.21km, 오른쪽 6도, 아래 4도, 포획 구역 밖, TOO FAST',
         )
         self.assertEqual(
             format_compass_direction(snap_off, concise=True),
-            '오른쪽 12도, 아래 8도, TOO FAST',
+            '오른쪽 6도, 아래 4도, TOO FAST',
         )
         snap_ooc = CompassSnapshot(
             active=True, in_front=False, prev_dir=3, validated=True,
@@ -2293,6 +2293,13 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         tname, ttype, tdist = _read_target_panel_summary(g, objs[0x01], None)
         self.assertEqual((tname, ttype, tdist), ('Encrypted Data Storage', 'Canister', '1.21km'))
 
+        # A mining fragment says what it is and every mineral with its share.
+        nodes[0x16] = {**nodes[0x15], 'address': 0x16, 'owner_slot': 8}
+        objs[0x16] = {**objs[0x15], 'as3': 0x116, 'owner_slot': 8, 'display': 0x16, 'text': 'Praseodymium (12%)'}
+        objs[0x15]['text'], objs[0x12]['text'] = 'Lepidolite (10%)', 'Mining Fragment'
+        g = _FakeGraph(nodes, objs, {0x14: [nodes[0x15], nodes[0x16]]}, {0x15: 'Lepidolite (10%)', 0x16: 'Praseodymium (12%)'}, refs_map=refs)
+        self.assertEqual(_read_target_panel_summary(g, objs[0x01], None)[0], 'Mining Fragment, Praseodymium 12%, Lepidolite 10%')
+
     def test_supercruise_eta_in_format_hud_telemetry_and_notification_queue_visibility_gate(self):
         from native.scaleform.models import HudTelemetrySnapshot
         from native.scaleform.hud.telemetry_format import format_hud_telemetry
@@ -2308,9 +2315,9 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         dist_txt = format_hud_telemetry(sc_snap, 'distance', supercruise=True)
         self.assertIn('Coelho Station', dist_txt)
         self.assertIn('14.0 광초', dist_txt)
-        self.assertIn('도달 약 7초', dist_txt)
+        self.assertIn('현재 속도로 7초', dist_txt)
         sum_txt = format_hud_telemetry(sc_snap, 'summary', supercruise=True)
-        self.assertIn('도달 약 7초', sum_txt)
+        self.assertIn('현재 속도로 7초', sum_txt)
 
         # Hidden NotificationQueue MUST NOT leak Frontier design-time placeholder text!
         nodes = {
@@ -2712,9 +2719,9 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         txt_inv = format_orbital_hud(snap_inv, body_name='Dromi 3 a', mass_locked=True)
         self.assertIn('Dromi 3 a', txt_inv)
         self.assertIn('중력 0.41G', txt_inv)
-        self.assertIn('고도 165m', txt_inv)
+        self.assertIn('고도 165미터', txt_inv)
         self.assertIn('기수 수평 아래 11도', txt_inv)
-        self.assertIn('기체 뒤집힘 오른쪽으로 롤 177도', txt_inv)
+        self.assertIn('뒤집힘, 왼쪽으로 177도 기울어짐', txt_inv)
         self.assertIn('방위 40도', txt_inv)
         self.assertIn('질량 잠금', txt_inv)
 
@@ -2727,7 +2734,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         txt_lvl = format_orbital_hud(snap_lvl, body_name='Achenar 3')
         self.assertIn('중력 1.85G 고중력 주의', txt_lvl)
-        self.assertIn('완전 수평', txt_lvl)
+        self.assertIn('기수 수평, 날개 수평', txt_lvl)
         self.assertIn('방위 0도 북쪽', txt_lvl)
         self.assertIn('착륙 가능 지형 수평 정렬 완료', txt_lvl)
 
@@ -2742,7 +2749,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             )
             self.assertIn('Dromi 3 a', fb_oc_ko)
             self.assertIn('궤도 크루즈', fb_oc_ko)
-            self.assertIn('고도 1.46Mm', fb_oc_ko)
+            self.assertIn('고도 1.46메가미터', fb_oc_ko)
             self.assertIn('방위 195도', fb_oc_ko)
             self.assertIn('자세 HUD 일시 미수신', fb_oc_ko)
             self.assertNotIn('피치', fb_oc_ko)
@@ -2751,24 +2758,24 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
                 None, body_name='Dromi 3 a', altitude_m=3_340.0, heading_deg=61.0, glide_mode=True,
             )
             self.assertIn('글라이드 중', fb_gl_ko)
-            self.assertIn('고도 3.3km', fb_gl_ko)
+            self.assertIn('고도 3.3킬로미터', fb_gl_ko)
 
         with use_language('en'):
             fb_oc_en = format_orbital_hud(
                 None, body_name='Dromi 3 a', altitude_m=1_460_000.0, heading_deg=195.0, supercruise=True,
             )
             self.assertIn('Dromi 3 a', fb_oc_en)
-            self.assertIn('Orbital cruise', fb_oc_en)
-            self.assertIn('Altitude 1.46Mm', fb_oc_en)
-            self.assertIn('Heading 195 degrees', fb_oc_en)
-            self.assertIn('Attitude HUD temporarily unavailable', fb_oc_en)
+            self.assertIn('orbital cruise', fb_oc_en)
+            self.assertIn('Altitude 1.46 megameters', fb_oc_en)
+            self.assertIn('heading 195 degrees', fb_oc_en)
+            self.assertIn('attitude HUD temporarily unavailable', fb_oc_en)
             self.assertNotIn('Pitch', fb_oc_en)
 
             fb_inact_en = format_orbital_hud(
                 OrbitalHudSnapshot(active=False), body_name='Dromi 3 a', altitude_m=31_200.0, supercruise=True,
             )
-            self.assertIn('Altitude 31.2km', fb_inact_en)
-            self.assertIn('Orbital HUD inactive', fb_inact_en)
+            self.assertIn('Altitude 31.2 kilometers', fb_inact_en)
+            self.assertIn('orbital HUD inactive', fb_inact_en)
 
     def test_parse_percent_value_and_heat_hull_warning_threshold_suppression(self):
         from native.scaleform.hud.telemetry import _parse_percent_value, read_hud_telemetry
@@ -3923,6 +3930,37 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             '_data', ('subLabel', 'label'), None,
         )
         self.assertEqual(got, {'label': 'Allegiance', 'subLabel': "Pilots' Federation"})
+
+        # Boolean properties: only the low byte counts, because the game leaves stale bytes above it.
+        item = {'as3': btn_as3, 'traits': 99, 'owner_slot': 0x10}
+        for raw_value, expected in ((0x384448_9D01, True), (0x384448_9D00, False), (0x384448_9D07, None)):
+            struct.pack_into('<I', vrows, 2 * 32, 1)  # kBoolean
+            struct.pack_into('<Q', vrows, 2 * 32 + 16, raw_value)
+            mem[vals_addr] = bytes(vrows)
+            flags = _read_dynamic_object_strings(
+                _MemGraph(), item, '_data', ('subLabel', 'label'), None, scalars=True,
+            )
+            self.assertEqual(flags, {} if expected is None else {'subLabel': expected})
+        # Integers use the low 4 bytes, with the same stale bytes above them. Row depth is a kUInt.
+        for kind, raw_value, expected in ((2, 0x238_0000001C, 28), (2, 0x238_FFFFFFFF, -1), (3, 0x238_00000002, 2)):
+            struct.pack_into('<I', vrows, 2 * 32, kind)
+            struct.pack_into('<Q', vrows, 2 * 32 + 16, raw_value)
+            mem[vals_addr] = bytes(vrows)
+            self.assertEqual(
+                _read_dynamic_object_strings(_MemGraph(), item, '_data', ('subLabel',), None, scalars=True),
+                {'subLabel': expected},
+            )
+        # An Object found elsewhere, such as in an Array, is read by its address.
+        self.assertEqual(
+            _read_dynamic_object_strings(
+                _MemGraph(), item, '', ('subLabel',), None, scalars=True, obj_ref=(data_obj, btn_as3 + 0x50),
+            ),
+            {'subLabel': 2},
+        )
+        self.assertEqual(
+            _read_dynamic_object_strings(_MemGraph(), item, '_data', ('subLabel', 'label'), None),
+            {'label': 'Allegiance'},
+        )
 
     def test_cargo_list_row_scrolling_index_and_semantic_fields(self):
         from native.scaleform.hud.compass_math import _DISPLAY_GEOM_PTR_OFFSET
@@ -5186,6 +5224,64 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
                         self.assertNotIn(selected_tok, speech)
                         self.assertNotIn(expanded_tok, speech)
                         self.assertNotIn(collapsed_tok, speech)
+
+    def test_main_menu_unfocused_screen_text_fallback_ko_en(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from elite_access.i18n import use_language
+        from native.current_menu_probe import BUILD_ID
+        from native.scaleform.focus import read_active_ui_focus
+
+        game = {'pid': 123, 'creation': 456, 'path': str(Path(__file__).resolve())}
+
+        class _MockSession:
+            module_base = 0x140000000
+            build_id = BUILD_ID
+            closed = False
+            connection_failed = False
+            command_id = 0
+            def __init__(self):
+                self.game = game
+            def begin(self, max_cmds, max_ms):
+                pass
+            def end(self):
+                return {'validated': True, 'identity_and_file_verified_at_end': True, 'elapsed_ms': 1}
+
+        for lang in ('ko', 'en'):
+            for with_texts in (True, False):
+                with self.subTest(lang=lang, with_texts=with_texts), use_language(lang):
+                    nodes = {
+                        0x10: {'address': 0x10, 'owner_slot': 1, 'name': None, 'kind': 'container', 'own_visible': True},
+                        0x11: {'address': 0x11, 'owner_slot': 2, 'name': 'startLabel', 'kind': 'text', 'own_visible': True},
+                        0x12: {'address': 0x12, 'owner_slot': 3, 'name': 'socialLabel', 'kind': 'text', 'own_visible': True},
+                        0x13: {'address': 0x13, 'owner_slot': 4, 'name': 'optionsLabel', 'kind': 'text', 'own_visible': True},
+                    }
+                    objs = {
+                        0x10: {'as3': 0x100, 'traits': 1, 'owner_slot': 1, 'display': 0x10, 'class': 'MainMenuApp', 'values': {'isOpen': True}},
+                    }
+                    if with_texts:
+                        children = {0x10: [nodes[0x11], nodes[0x12], nodes[0x13]]}
+                        texts_map = {0x11: 'START', 0x12: 'SOCIAL', 0x13: 'OPTIONS'}
+                    else:
+                        children = {0x10: []}
+                        texts_map = {}
+                    g = _FakeGraph(nodes, objs, children, texts_map)
+                    chain = {'root': 0x10}
+                    chosen = (1, 'MainMenuApp', 'main_menu', 'Main Menu', g, chain, objs[0x10])
+                    with (
+                        patch('native.scaleform.focus._select_active_root', return_value=chosen),
+                        patch('native.scaleform.focus._read_focus_via_focus_manager', return_value=None),
+                    ):
+                        snap = read_active_ui_focus(_MockSession(), game=game)
+                    if with_texts:
+                        self.assertIsNotNone(snap)
+                        self.assertEqual(snap.screen_kind, 'main_menu')
+                        self.assertEqual(snap.root_class, 'MainMenuApp')
+                        self.assertEqual(snap.control_name, None)
+                        self.assertEqual(snap.control_class, 'MainMenuApp')
+                        self.assertEqual(snap.texts, ('START', 'SOCIAL', 'OPTIONS'))
+                    else:
+                        self.assertIsNone(snap)
 
 
 if __name__ == '__main__':

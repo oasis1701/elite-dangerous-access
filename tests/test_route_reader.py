@@ -145,12 +145,11 @@ class NativeRouteReader4502Tests(unittest.TestCase):
 
         for lang, next_dromi, next_sharur, no_route, arrived in (
             ('ko', '다음 도약 Dromi', '다음 도약 Sharur', '설정된 경로 없음', '경로 최종 성계 도착'),
-            ('en', 'Next jump Dromi', 'Next jump Sharur', 'No route plotted', 'Arrived at final route system'),
+            ('en', 'next jump Dromi', 'next jump Sharur', 'No route plotted', 'Arrived at final route system'),
         ):
             with self.subTest(lang=lang), use_language(lang):
                 start_txt = format_route_readiness(
                     system_name='Matet',
-                    destination='Sharur',
                     fuel_main=13.6,
                     fuel_capacity=16.0,
                     supercruise=False,
@@ -167,7 +166,6 @@ class NativeRouteReader4502Tests(unittest.TestCase):
 
                 late_txt = format_route_readiness(
                     system_name='Tarnkappe',
-                    destination='Sharur',
                     fuel_main=4.0,
                     fuel_capacity=16.0,
                     supercruise=True,
@@ -241,6 +239,40 @@ class NativeRouteReader4502Tests(unittest.TestCase):
                 self.assertEqual(reader.last_reject_reason, 'bad_header')
                 self.assertEqual(reader.reject_count, 1)
                 self.assertEqual(len(cm.output), 1)
+
+    def test_a_route_of_300_jumps_comes_from_the_games_own_file(self) -> None:
+        offset = route_sentinel_offset(BUILD_4502)
+        entries = tuple((f'System {n}', 5000 + n, (float(n), 0.0, 0.0), 5) for n in range(300))
+        file = [{'StarSystem': name, 'SystemAddress': address, 'StarPos': list(pos), 'StarClass': 'K'} for name, address, pos, _c in entries]
+        passed = {'StarSystem': 'Left behind', 'SystemAddress': 1, 'StarPos': [-1.0, 0.0, 0.0], 'StarClass': 'M'}
+        for name, route, found in (
+            ('the same route', file, True), ('the game holds only what is left of it', [passed, *file], True),
+            ('an older, shorter route', file[:200], False), ('another route', [{**h, 'SystemAddress': h['SystemAddress'] + 9000} for h in file], False),
+            ('the same way at first, to another system', [*file[:-1], {**file[-1], 'SystemAddress': 7}], False), ('no route', [], False),
+        ):
+            with self.subTest(name):
+                session = _build_route_session(BUILD_4502, offset, entries)
+                hops = NativeRouteReader(route_file=lambda: route).read_in_packet(session, {'build_id': BUILD_4502}, build_id=BUILD_4502)
+                if not found:
+                    self.assertIsNone(hops)
+                    continue
+                self.assertEqual((len(hops), hops[0].star_system, hops[-1].star_system), (300, 'System 0', 'System 299'))
+                self.assertEqual((hops[0].distance_ly, hops[1].distance_ly, hops[1].star_class), (None, 1.0, 'K'))
+
+    def test_a_file_that_is_being_written_is_tried_again(self) -> None:
+        entries = tuple((f'System {n}', 5000 + n, (float(n), 0.0, 0.0), 5) for n in range(130))
+        answers = [ValueError('half a file'), [{'StarSystem': n, 'SystemAddress': a, 'StarPos': list(p), 'StarClass': 'K'} for n, a, p, _c in entries]]
+
+        def read():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        session, reader = _build_route_session(BUILD_4502, route_sentinel_offset(BUILD_4502), entries), NativeRouteReader(route_file=read)
+        self.assertIsNone(reader.read_in_packet(session, {'build_id': BUILD_4502}, build_id=BUILD_4502))
+        for _ in range(2):  # the second time it is remembered, so the file is not read again
+            self.assertEqual(len(reader.read_in_packet(session, {'build_id': BUILD_4502}, build_id=BUILD_4502)), 130)
 
 
 if __name__ == '__main__':

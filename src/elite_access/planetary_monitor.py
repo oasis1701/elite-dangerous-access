@@ -33,8 +33,23 @@ CRITICAL = 80
 CLIMB_MILESTONES_M = (500.0, 1000.0, 1500.0)
 OC_APPROACH_MILESTONES_KM = (400.0, 300.0, 200.0, 150.0, 100.0)
 GLIDE_MILESTONES_M = (20000.0, 10000.0, 5000.0)
+GLIDE_MILESTONE_LATE_M = 2500.0  # a second of glide. A height passed longer ago is old news
+DROP_LINE_M = 30_000.0  # only while the game's own DRP mark is unknown
+GLIDE_NOSE_DEG = (-60.0, -5.0)  # the game's blue range in a glide, read on 2026-12-23
+LEAST_SCALE_M = 100_000.0  # the altimeter's scale in normal flight is 2.5 km, in orbital cruise about 1,800
+NEAR_DROP_LINE_M = 15_000.0  # our own choice: warn this far above the drop line while sinking
 GPWS_LANDING_THRESHOLDS_M = (200.0, 100.0, 50.0, 30.0, 20.0, 10.0, 5.0, 2.0)
 GPWS_CRUISE_THRESHOLDS_M = (500.0, 200.0, 100.0, 50.0)
+
+STEEP_PITCH_DEG = -52.0  # only when the game's own red range can't be read
+BEFORE_RED_DEG = 3.0  # our own choice: warn this long before the red range
+DOCKING_RANGE_KM = 7.5
+# The game's own angle scale turned red at 60 degrees on Dromi 3 a (read 2026-12-23). The guide itself keeps the
+# angle right, so its warning comes only shortly before that.
+GUIDED_STEEP_PITCH_DEG = -57.0
+# Our own choice: with the planet guide on, a steep nose matters only this close to the ground. Higher up
+# the horizon still turns so much on the way that the ship arrives at a good angle.
+GUIDED_STEEP_BELOW_M = 120_000.0
 
 DIVE_SLOPE_ENTER_MIN_DEG = 32.0
 DIVE_SLOPE_ENTER_MAX_DEG = 48.0
@@ -52,6 +67,87 @@ def compute_glide_slope_deg(altitude_m: float | None, target_dist_km: float | No
         return None
     ratio = min(1.0, max(0.0, alt_km / target_dist_km))
     return math.degrees(math.asin(ratio))
+
+
+def game_lines_m(snap: Any | None) -> dict[str, float]:
+    """The heights of the marks on the game's altimeter by their own names: OC for orbital cruise, DRP for the drop line.
+
+    The altimeter gives its marks and the ship as a share of the same scale. Both flights of 2026-12-23 gave
+    about 700 and 25 kilometres on Dromi 3 a, where the journal's ApproachBody and LeaveBody came at 700.
+    """
+    ratio = getattr(snap, 'altitude_ratio', None)
+    height_km = parse_distance_km(getattr(snap, 'altitude_text', None))
+    if height_km is None or ratio is None or not 0.005 <= ratio <= 1.0:
+        return {}
+    scale = height_km * 1000.0 / ratio
+    marks = {getattr(snap, f'marker_{end}_text', None): getattr(snap, f'marker_{end}_ratio', None) for end in ('low', 'high')}
+    cruise, drop = marks.get('OC'), marks.get('DRP')
+    # While the gauge changes from one set of marks to another, names and places may not belong together.
+    if not cruise or not drop or cruise <= drop or scale < LEAST_SCALE_M:
+        return {}
+    return {'OC': cruise * scale, 'DRP': drop * scale}
+
+
+def planet_here(before: int | None, event: Any, data: Any) -> int | None:
+    """The number of the planet the ship is at, after one journal event. It stays through a landing and a take-off."""
+    body = data.get('BodyID') if isinstance(data, dict) else None
+    if event in ('ApproachBody', 'ApproachSettlement'):
+        return body if type(body) is int else before
+    if event in ('Location', 'SupercruiseExit'):
+        return body if type(body) is int and data.get('BodyType') == 'Planet' else None
+    return None if event in ('LeaveBody', 'FSDJump', 'LoadGame', 'Died') else before
+
+
+def line_height_text(metres: float) -> str:
+    """The height of a line in round numbers. A climbing or falling ship shifts the result by up to 1 percent, because
+    the altimeter's text is a moment older than its needle, and the same line must not get two heights."""
+    km = metres / 1000.0
+    if km < 100.0:
+        return t('{v}킬로미터', '{v} kilometers', v=round(km))
+    km = 25 * round(km / 25.0)
+    return t('{v}킬로미터', '{v} kilometers', v=km) if km < 1000 else t('{v:g}메가미터', '{v:g} megameters', v=km / 1000.0)
+
+
+def says_glide(snap: Any | None) -> bool:
+    """True while the game's angle scale is the one for a glide: its blue range lies wholly below the horizon.
+
+    Read on 2026-12-24: 60 to 5 degrees below in the glide, 6 below to 6 above in orbital cruise, none otherwise.
+    """
+    low, high = getattr(snap, 'pitch_sweet_min', None), getattr(snap, 'pitch_sweet_max', None)
+    return bool(getattr(snap, 'active', False)) and type(low) is int and type(high) is int and low < high < 0
+
+
+def steep_limit_deg(snap: Any | None, *, guided: bool) -> float:
+    """The nose angle at which to warn: shortly before the game's own red range, if it shows one."""
+    red = getattr(snap, 'pitch_danger_min', None)
+    if type(red) is int and -90 < red < -10:
+        return red + BEFORE_RED_DEG
+    return GUIDED_STEEP_PITCH_DEG if guided else STEEP_PITCH_DEG
+
+
+def glide_complete_text(
+    distance: str, distance_km: float | None, *, port: str | None, pitch_deg: float | None, inverted: bool, throttle: float | None,
+) -> str:
+    """Where the ship is when the glide is over. "Press X" only comes when it is close and still under power."""
+    parts = [pick('글라이드 완료', 'Glide complete')]
+    if distance:
+        parts.append(t('{port}까지 {dist}', '{port} {dist}', port=port or pick('목표', 'target'), dist=distance))
+    if pitch_deg is not None:
+        deg = int(round(abs(pitch_deg)))
+        parts.append(
+            pick('기수 수평', 'nose level') if deg <= 2
+            else t('기수 수평 아래 {deg}도', 'nose {deg} degrees below the horizon', deg=deg) if pitch_deg < 0
+            else t('기수 수평 위 {deg}도', 'nose {deg} degrees above the horizon', deg=deg))
+    if inverted:
+        parts.append(pick('기체 뒤집힘', 'upside down'))
+    if distance_km is not None and distance_km > DOCKING_RANGE_KM:
+        parts.append(pick('7.5킬로미터 이내에서 도킹 요청', 'docking request within 7.5 kilometers'))
+    else:
+        if throttle is None or abs(throttle) > 0.02:
+            parts.append(pick('X로 정지', 'press X to stop'))
+        parts.append(pick('도킹 요청 가능', 'you can request docking') if distance_km is not None
+                     else pick('7.5킬로미터 이내에서 도킹 요청', 'docking request within 7.5 kilometers'))
+    return ', '.join(parts)
 
 
 @dataclass(frozen=True)
@@ -101,6 +197,13 @@ class PlanetaryFlightMonitor:
 
     def reset(self) -> None:
         self._gravity_announced_body: str | None = None
+        self.lines_m: dict[str, float] = {}
+        self._lines_planet: str | None = None
+        self._lines_ratio = 0.0
+        self._reset_flight_state()
+
+    def leave_orbit(self) -> None:
+        """The ship climbs out of orbital cruise, still near the same planet."""
         self._reset_flight_state()
 
     def _reset_flight_state(self) -> None:
@@ -116,6 +219,7 @@ class PlanetaryFlightMonitor:
         self._climb_milestones_hit: set[float] = set()
         self._oc_dist_milestones_hit: set[float] = set()
         self._drp_climb_announced = False
+        self._near_drop_said = False
         self._oc_100k_announced = False
         self._in_dive_corridor = False
         self._last_dive_announce_at = -999.0
@@ -160,6 +264,9 @@ class PlanetaryFlightMonitor:
         docked: bool = False,
         landed: bool = False,
         landing_gear: bool = False,
+        guided_stage: str | None = None,
+        destination_in_view: bool = False,
+        destination_here: bool = False,
         hud_snap: Any | None = None,
         compass_snap: Any | None = None,
         verbosity: str = 'normal',
@@ -179,6 +286,13 @@ class PlanetaryFlightMonitor:
         now = time.monotonic() if now_mono is None else float(now_mono)
         alerts: list[tuple[str, int, str]] = []
         terrain_chime = False
+        planet = body_name.strip().casefold() if isinstance(body_name, str) and body_name.strip() else None
+        if planet is not None and planet != self._lines_planet:
+            self._lines_planet, self.lines_m, self._lines_ratio = planet, {}, 0.0
+        lines, ratio = game_lines_m(orbital_snap), getattr(orbital_snap, 'altitude_ratio', None) or 0.0
+        if lines and ratio >= self._lines_ratio:  # the higher the ship, the more exact
+            self.lines_m, self._lines_ratio = lines, ratio
+        drop_line = self.lines_m.get('DRP', DROP_LINE_M)
 
         if orbital_active:
             pitch_deg = getattr(orbital_snap, 'pitch_deg', None)
@@ -283,7 +397,7 @@ class PlanetaryFlightMonitor:
                 for m in CLIMB_MILESTONES_M:
                     if alt_m >= m:
                         self._climb_milestones_hit.add(m)
-                if supercruise and alt_m >= 30_000.0:
+                if supercruise and alt_m >= drop_line:
                     self._drp_climb_announced = True
                 if supercruise and alt_m >= 100_000.0:
                     self._oc_100k_announced = True
@@ -311,7 +425,8 @@ class PlanetaryFlightMonitor:
 
         # Mode transition resets
         if supercruise and not prev_sc:
-            self._drp_climb_announced = bool(alt_m is not None and alt_m >= 30_000.0)
+            self._drp_climb_announced = bool(alt_m is not None and alt_m >= drop_line)
+            self._near_drop_said = False
             self._oc_100k_announced = bool(alt_m is not None and alt_m >= 100_000.0)
             self._in_dive_corridor = False
             self._oc_dist_milestones_hit.clear()
@@ -387,6 +502,7 @@ class PlanetaryFlightMonitor:
 
         # 3. Orbital Cruise climb safety, 30km DRP, 100km safe band, occlusion, & exact glide slope timing
         hold_level = False
+        guided = guided_stage is not None
         if supercruise and not glide_mode:
             slope_deg = compute_glide_slope_deg(alt_m, target_dist_km)
             was_in_dive = self._in_dive_corridor
@@ -406,38 +522,48 @@ class PlanetaryFlightMonitor:
             hold_level = bool(target_dist_km is not None and not self._in_dive_corridor)
             far_target = (target_dist_km is None or (slope_deg is None or slope_deg < 28.0))
             if alt_m is not None:
-                # Climbing out from planet: warn if leveling off too early below 35km DRP!
-                if (far_target and alt_m < 35_000.0 and pitch_deg is not None and pitch_deg < 15.0
+                glide_ahead = (alt_m > drop_line and pitch_deg is not None
+                               and GLIDE_NOSE_DEG[0] <= pitch_deg <= GLIDE_NOSE_DEG[1])
+                # Sinking towards the line where orbital cruise ends, with a nose at which no glide would begin
+                if alt_m > drop_line + 2.0 * NEAR_DROP_LINE_M:
+                    self._near_drop_said = False
+                elif (not self._near_drop_said and guided_stage not in ('descend', 'gate')
+                        and pitch_deg is not None and not glide_ahead
+                        and prev_alt is not None and drop_line < alt_m < min(prev_alt, drop_line + NEAR_DROP_LINE_M)):
+                    self._near_drop_said = True
+                    self._last_low_oc_warn_at = now
+                    alerts.append((
+                        t('이탈선에 가까움, {line}', 'Close to the drop line, {line}', line=line_height_text(drop_line)),
+                        WARNING, 'planet:near_drop_line'))
+                # Climbing out from planet: warn if leveling off too early, below or little above the drop line
+                if (far_target and not glide_ahead and guided_stage != 'descend' and alt_m < drop_line + 5_000.0 and pitch_deg is not None and pitch_deg < 15.0
                         and (now - self._last_low_oc_warn_at) >= 12.0):
                     self._last_low_oc_warn_at = now
                     alt_km = max(1, int(round(alt_m / 1000.0)))
                     if is_inverted:
                         climb_msg = t(
-                            '고도 아직 {km}킬로미터입니다. 기체 뒤집힘, 먼저 {side} 롤해 정자세로 세운 뒤 100킬로미터까지 기수를 위로 유지하세요',
-                            'Altitude still {km} kilometers. Ship inverted, roll {side} upright first, then keep pitching up to 100 kilometers above drop line',
+                            '고도 아직 {km}킬로미터입니다. 기체 뒤집힘, {side} 롤하세요',
+                            'Altitude still {km} kilometers. Upside down, roll {side}',
                             km=alt_km, side=roll_upright_side,
                         )
                     else:
                         climb_msg = t(
-                            '고도 아직 {km}킬로미터입니다. 이탈선 위 100킬로미터까지 기수를 위로 유지하세요',
-                            'Altitude still {km} kilometers. Keep pitching up to 100 kilometers above drop line',
-                            km=alt_km,
+                            '고도 아직 {km}킬로미터, 이탈선 {line}. 기수를 위로 유지하세요',
+                            'Altitude still {km} kilometers, drop line at {line}. Keep pitching up',
+                            km=alt_km, line=line_height_text(drop_line),
                         )
                     alerts.append((climb_msg, WARNING, 'planet:climb_hold'))
-                # Crossing DRP 30km upward while climbing out
-                if (verbosity != 'quiet' and far_target and not self._drp_climb_announced
-                        and prev_alt is not None and prev_alt < 30_000.0 <= alt_m):
+                # Climbing past the drop line, wherever the ship is going
+                if (verbosity != 'quiet' and guided_stage != 'descend' and not self._drp_climb_announced
+                        and prev_alt is not None and prev_alt < drop_line <= alt_m):
                     self._drp_climb_announced = True
                     alerts.append((
-                        pick(
-                            '이탈선 30킬로미터 통과, 100킬로미터까지 계속 상승하세요',
-                            'Passed 30 kilometer drop line, keep climbing to 100 kilometers',
-                        ),
+                        t('이탈선 통과, {line}', 'Passed the drop line, {line}', line=line_height_text(drop_line)),
                         INFO,
                         'planet:drp_climb',
                     ))
-                # Crossing 100km safe Orbital Cruise altitude upward
-                if (not self._oc_100k_announced
+                # High enough to fly level to another port on the same planet. On the way out it would be wrong advice.
+                if (destination_here and not guided and not self._oc_100k_announced
                         and prev_alt is not None and prev_alt < 100_000.0 <= alt_m):
                     self._oc_100k_announced = True
                     alerts.append((
@@ -450,7 +576,7 @@ class PlanetaryFlightMonitor:
                     ))
 
             # Target occluded behind planet curve (> 280km away & below horizon)
-            if (verbosity != 'quiet' and alt_m is not None and alt_m >= 35_000.0
+            if (verbosity != 'quiet' and not guided and not destination_in_view and alt_m is not None and alt_m >= 35_000.0
                     and target_dist_km is not None and target_dist_km > 280.0
                     and ((compass_el is not None and compass_el < -12.0)
                          or (pitch_deg is not None and pitch_deg < -12.0))
@@ -466,7 +592,7 @@ class PlanetaryFlightMonitor:
                 ))
 
             # Exact glide dive corridor entry (32..48 deg depression angle -> lands 5..10km over port!)
-            if self._in_dive_corridor and not was_in_dive and (now - self._last_dive_announce_at) >= 15.0:
+            if not guided and self._in_dive_corridor and not was_in_dive and (now - self._last_dive_announce_at) >= 15.0:
                 self._last_dive_announce_at = now
                 target_pitch = max(30, min(42, int(round(slope_deg or 35.0))))
                 if is_inverted:
@@ -482,7 +608,7 @@ class PlanetaryFlightMonitor:
                         dist=int(round(target_dist_km)), pitch=target_pitch,
                     )
                 alerts.append((dive_msg, FOCUS + 10, 'planet:glide_window'))
-            elif (not self._in_dive_corridor and slope_deg is not None and slope_deg > DIVE_SLOPE_HOLD_MAX_DEG
+            elif (not guided and not self._in_dive_corridor and slope_deg is not None and slope_deg > DIVE_SLOPE_HOLD_MAX_DEG
                   and alt_m is not None and 30_000.0 <= alt_m <= 250_000.0
                   and (now - self._last_overhead_warn_at) >= 15.0):
                 self._last_overhead_warn_at = now
@@ -494,7 +620,7 @@ class PlanetaryFlightMonitor:
                     WARNING,
                     'planet:overhead',
                 ))
-            elif (not self._in_dive_corridor and verbosity != 'quiet'
+            elif ((guided or not self._in_dive_corridor) and verbosity != 'quiet'
                   and alt_m is not None and alt_m >= 30_000.0
                   and target_dist_km is not None and prev_dist_km is not None
                   and target_dist_km < prev_dist_km and compass_in_front is not False):
@@ -503,7 +629,9 @@ class PlanetaryFlightMonitor:
                         for passed in OC_APPROACH_MILESTONES_KM:
                             if passed >= dm:
                                 self._oc_dist_milestones_hit.add(passed)
-                        if slope_deg is not None and slope_deg >= 24.0:
+                        if guided:
+                            alerts.append((t('{dist}킬로미터', '{dist} kilometers', dist=int(dm)), INFO, 'planet:oc_dist'))
+                        elif slope_deg is not None and slope_deg >= 24.0:
                             alerts.append((
                                 t(
                                     '목표 {dist}킬로미터, 곧 하강 구간입니다, 수평 유지',
@@ -529,12 +657,13 @@ class PlanetaryFlightMonitor:
 
         # 4. Pitch guards during Orbital Cruise & Glide
         if (supercruise or glide_mode) and pitch_deg is not None:
-            if pitch_deg <= -52.0 and (now - self._last_steep_warn_at) >= 6.0:
+            if (pitch_deg <= steep_limit_deg(orbital_snap, guided=guided) and not (guided and alt_m is not None and alt_m > GUIDED_STEEP_BELOW_M)
+                    and (now - self._last_steep_warn_at) >= 6.0):
                 self._last_steep_warn_at = now
                 if is_inverted:
                     steep_msg = t(
-                        '하강 각도 너무 가파름, 기체 뒤집힘, 먼저 {side} 롤해 정자세로 세운 뒤 기수를 올리세요',
-                        'Descent angle too steep, ship inverted, roll {side} upright first, then pitch up',
+                        '하강 각도 너무 가파름, 기체 뒤집힘, {side} 롤하세요',
+                        'Descent angle too steep, upside down, roll {side}',
                         side=roll_upright_side,
                     )
                 else:
@@ -544,8 +673,8 @@ class PlanetaryFlightMonitor:
                 self._last_shallow_warn_at = now
                 if is_inverted:
                     shallow_msg = t(
-                        '하강 각도 너무 완만함, 기체 뒤집힘, 먼저 {side} 롤해 정자세로 세운 뒤 기수를 약간 내리세요',
-                        'Descent angle too shallow, ship inverted, roll {side} upright first, then pitch down slightly',
+                        '하강 각도 너무 완만함, 기체 뒤집힘, {side} 롤하세요',
+                        'Descent angle too shallow, upside down, roll {side}',
                         side=roll_upright_side,
                     )
                 else:
@@ -559,31 +688,20 @@ class PlanetaryFlightMonitor:
                     for passed in GLIDE_MILESTONES_M:
                         if passed >= gm:
                             self._glide_milestones_hit.add(passed)
-                    alerts.append((
-                        t('글라이드 고도 {km}킬로미터', 'Glide altitude {km} kilometers', km=int(gm // 1000)),
-                        INFO,
-                        'planet:glide_alt',
-                    ))
+                    if gm - alt_m <= GLIDE_MILESTONE_LATE_M:
+                        alerts.append((
+                            t('글라이드 고도 {km}킬로미터', 'Glide altitude {km} kilometers', km=int(gm // 1000)),
+                            INFO,
+                            'planet:glide_alt',
+                        ))
                     break
 
         if prev_glide is True and not glide_mode and not supercruise:
             dist_txt = _fmt_dist(target_dist_km)
             if target_dist_km is None or target_dist_km <= 30.0:
-                if dist_txt:
-                    msg = t(
-                        '글라이드 완료, 목표 거리 {dist}, X로 정지 후 7.5킬로미터 이내에서 도킹을 요청하세요. '
-                        '허가 전에는 패드 위로 내려가지 마세요',
-                        'Glide complete, target distance {dist}, press X to stop and request docking within '
-                        '7.5 kilometers. Do not descend over pads before clearance',
-                        dist=dist_txt,
-                    )
-                else:
-                    msg = pick(
-                        '글라이드 완료, X로 정지 후 7.5킬로미터 이내에서 도킹을 요청하세요. '
-                        '허가 전에는 패드 위로 내려가지 마세요',
-                        'Glide complete, press X to stop and request docking within 7.5 kilometers. '
-                        'Do not descend over pads before clearance',
-                    )
+                msg = glide_complete_text(
+                    dist_txt or '', target_dist_km, port=getattr(hud_snap, 'cruise_name', None), pitch_deg=pitch_deg,
+                    inverted=is_inverted, throttle=getattr(hud_snap, 'throttle_desired', None))
                 alerts.append((msg, FOCUS + 10, 'planet:glide_complete'))
             else:
                 alerts.append((

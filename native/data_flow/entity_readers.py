@@ -66,9 +66,14 @@ _CSA_ECON_TOKEN_OFF = 0x4F0
 _CSA_STATION_TYPE_OFF = 0x508
 _CSA_READ_SIZE = 0x520
 
-_SC_STATION_NAME_OFF = 0x370
-_SC_STATION_TYPE_OFF = 0x390
-_SC_READ_SIZE = 0x3B0
+# Where StationComponent keeps the station's name and type. Both moved by 0x20 in 4.5. On b1e9c86c the name was compared
+# with recordings of five stations on 2026-12-26, and the game's code uses the same places on ab682e9a. A build that is not
+# listed gets no name from here, because the name would be read as the type.
+STATION_TEXT_OFFSETS_BY_BUILD: dict[str, tuple[int, int]] = {
+    'ed5a8f8cd10f9a80d3bda5badd7ba1d4fcfc15996c8c7e018852cb170e264b63': (0x370, 0x390),
+    'ab682e9ac14c595729e260b7ee952b396672b0865a4a841f6782c51ed26d229e': (0x390, 0x3B0),
+    'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': (0x390, 0x3B0),
+}
 
 _NSMC_SYSTEM_OFF = 0x198
 _NSMC_READ_SIZE = 0x1B0
@@ -223,14 +228,15 @@ class NativeEntityContextReader:
             station_type = clean_named_token(_ref_str(inst, buf, _CSA_STATION_TYPE_OFF, 64))
 
         # 2. StationComponent -> station name/type corroboration
-        if not station_name or not station_type:
-            sc = _read_comp('StationComponent', _SC_READ_SIZE)
+        texts = STATION_TEXT_OFFSETS_BY_BUILD.get(build_id)
+        if texts and (not station_name or not station_type):
+            sc = _read_comp('StationComponent', max(texts) + 8)
             if sc is not None:
                 inst, buf = sc
                 if not station_name:
-                    station_name = _ref_str(inst, buf, _SC_STATION_NAME_OFF, 96)
+                    station_name = _ref_str(inst, buf, texts[0], 96)
                 if not station_type:
-                    station_type = clean_named_token(_ref_str(inst, buf, _SC_STATION_TYPE_OFF, 64))
+                    station_type = clean_named_token(_ref_str(inst, buf, texts[1], 64))
 
         # 3. NonStationMissionsComponent & StationMissionHub -> star system fallback (works off-station)
         if not star_system:

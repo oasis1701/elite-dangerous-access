@@ -30,7 +30,12 @@ _ESCAPE_LABELS: dict[str, tuple[str, str]] = {
     'down_left': ('왼쪽 아래로 회피', 'evade down left'),
     'down_right': ('오른쪽 아래로 회피', 'evade down right'),
     'reverse': ('감속 또는 후진', 'reverse throttle'),
+    'away': ('방향 전환', 'turn away'),  # a flat surface that is still far away
 }
+
+# The game says when something is close (its proximity warning, or its stronger obstacle warning). These two are our own.
+CLOSE_GAP_S = 1.5  # at least this long between a warning and the one for being close
+CLOSE_OVER_S = 3.0  # not close for this long, and the next time counts as new
 
 
 def format_escape_directive(code: str | None) -> str | None:
@@ -44,13 +49,15 @@ def format_escape_directive(code: str | None) -> str | None:
 
 
 def _format_distance_m(dist_m: float) -> str:
+    if dist_m >= 995.0:
+        return pick(f'{dist_m / 1000.0:.1f}킬로미터', f'{dist_m / 1000.0:.1f} kilometers')
     if dist_m >= 100.0:
         rounded = int(round(dist_m / 10.0) * 10)
     elif dist_m >= 20.0:
         rounded = int(round(dist_m / 5.0) * 5)
     else:
         rounded = max(1, int(round(dist_m)))
-    return pick(f'{rounded}미터', f'{rounded} meters')
+    return pick(f'{rounded}미터', '1 meter' if rounded == 1 else f'{rounded} meters')
 
 
 class ObstacleAvoidanceAdvisor:
@@ -73,8 +80,12 @@ class ObstacleAvoidanceAdvisor:
         self._last_spoken_mono: float = -1e9
         self._last_impact_spoken_mono: float = -1e9
         self._last_text: str | None = None
+        self._last_close_mono: float = -1e9
+        self._close_said = False
 
     def reset(self) -> None:
+        self._last_close_mono = -1e9
+        self._close_said = False
         self._last_impact_state = 0
         self._last_spoken_state = 0
         self._last_spoken_dir = None
@@ -106,9 +117,16 @@ class ObstacleAvoidanceAdvisor:
         state = int(getattr(snapshot, 'impact_state', 0) or 0)
         dist = getattr(snapshot, 'impact_distance_m', None)
         esc_code = getattr(snapshot, 'escape_direction_code', None)
+        close = state == 2 or int(getattr(snapshot, 'proximity_state', 0) or 0) >= 1
+        if close:
+            self._last_close_mono = ts
+        elif ts - self._last_close_mono >= CLOSE_OVER_S:
+            self._close_said = False
         if state not in (1, 2):
             self._last_impact_state = 0
             return None
+        if esc_code == 'reverse' and not close:
+            esc_code = 'away'
 
         prev_state = self._last_impact_state
         self._last_impact_state = state
@@ -121,17 +139,21 @@ class ObstacleAvoidanceAdvisor:
             return None
 
         elapsed = ts - self._last_spoken_mono
+        close_due = close and not self._close_said and elapsed >= CLOSE_GAP_S
         if audio_evasion_active:
             # Spatialized rhythmic evasion audio handles continuous left/right/up/down
             # steering; keep NVDA speech minimal so it never spams or talks over audio.
             self._last_impact_spoken_mono = ts
             is_reverse = (esc_code == 'reverse')
             if is_reverse:
-                if elapsed < 3.5:
+                if elapsed < 3.5 and not close_due:
                     return None
                 text = pick('감속 또는 후진', 'Reverse throttle')
+                if has_dist:
+                    text = f'{text}, {_format_distance_m(float(dist))}'
                 priority = 88
                 key = 'collision:reverse_evade'
+                self._close_said = True
                 self._last_spoken_state = state
                 self._last_spoken_dir = esc_code
                 self._last_spoken_dist = float(dist) if has_dist else None
@@ -147,7 +169,7 @@ class ObstacleAvoidanceAdvisor:
                 and float(dist) <= 20.0
                 and elapsed >= 4.0
             )
-            if not (entry_due or critical_close):
+            if not (entry_due or critical_close or close_due):
                 return None
 
             parts: list[str] = []
@@ -159,11 +181,12 @@ class ObstacleAvoidanceAdvisor:
                 parts.append(pick('전방 장애물', 'Obstacle ahead'))
                 priority = 78
                 key = 'collision:obstruction_evade'
-            if has_dist and (state == 2 or float(dist) <= 30.0):
+            if has_dist:
                 parts.append(_format_distance_m(float(dist)))
             if directive is not None:
                 parts.append(directive)
             text = ', '.join(parts)
+            self._close_said = self._close_said or close
             self._last_spoken_state = state
             self._last_spoken_dir = esc_code
             self._last_spoken_dist = float(dist) if has_dist else None
@@ -187,7 +210,7 @@ class ObstacleAvoidanceAdvisor:
         repeat_interval = self.impact_repeat_s if state == 2 else self.obstruction_repeat_s
         periodic_due = elapsed >= repeat_interval
 
-        if not (escalated or dir_changed or dist_closing_fast or periodic_due):
+        if not (escalated or dir_changed or dist_closing_fast or periodic_due or close_due):
             return None
 
         parts: list[str] = []
@@ -206,6 +229,7 @@ class ObstacleAvoidanceAdvisor:
             parts.append(directive)
 
         text = ', '.join(parts)
+        self._close_said = self._close_said or close
         self._last_spoken_state = state
         self._last_spoken_dir = esc_code
         self._last_spoken_dist = float(dist) if has_dist else None

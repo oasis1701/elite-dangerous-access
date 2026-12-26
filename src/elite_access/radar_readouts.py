@@ -14,7 +14,7 @@ from typing import Any
 from . import i18n
 from .dashboard import SCOOPABLE_STAR_CLASSES
 from .i18n import format_degrees
-from .star_avoidance import format_radar_distance
+from .star_avoidance import RADAR_UNREAD, format_radar_distance
 from .ui import UIProvider
 
 
@@ -189,6 +189,7 @@ def format_star_status_readout(
     star_class: str | None = None,
     has_fuel_scoop: bool | None = None,
     ko: bool | None = None,
+    unread: bool = False,
 ) -> str:
     """Format on-demand ``Left Alt + F`` neutral nearest-star bearing and fuel-scoop context."""
     use_ko = i18n.is_korean() if ko is None else bool(ko)
@@ -204,6 +205,8 @@ def format_star_status_readout(
             if use_ko
             else 'Landed on surface. Nearest star info inactive'
         )
+    if radar_snap is None and unread:
+        return RADAR_UNREAD[0 if use_ko else 1]
     if radar_snap is None or not getattr(radar_snap, 'visible', False):
         return '현재 3D 레이더가 비활성 상태입니다' if use_ko else '3D radar is currently inactive'
 
@@ -330,6 +333,7 @@ def format_hostile_status_readout(
     target_name: str | None = None,
     target_distance: str | None = None,
     ko: bool | None = None,
+    unread: bool = False,
 ) -> str:
     """Format on-demand ``Left Alt + E`` hostile contact count, neutral 3D bearing, and distance."""
     use_ko = i18n.is_korean() if ko is None else bool(ko)
@@ -345,6 +349,8 @@ def format_hostile_status_readout(
             if use_ko
             else 'Landed on surface. Hostile contact info inactive'
         )
+    if radar_snap is None and unread:
+        return RADAR_UNREAD[0 if use_ko else 1]
     if radar_snap is None or not getattr(radar_snap, 'visible', False):
         return '현재 3D 레이더가 비활성 상태입니다' if use_ko else '3D radar is currently inactive'
 
@@ -489,6 +495,7 @@ def build_star_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tuple[s
 
     text = format_star_status_readout(
         snap,
+        unread=bool(getattr(worker, '_radar_monitor_active', False)),
         docked=docked_now,
         landed=landed_now,
         body_is_planet=near_planet_now,
@@ -514,6 +521,7 @@ def build_hostile_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tupl
     hud_tname, hud_tdist = worker._fresh_hud_target_meta(max_age_s=3.5)
     text = format_hostile_status_readout(
         snap,
+        unread=bool(getattr(worker, '_radar_monitor_active', False)),
         docked=docked_now,
         landed=landed_now,
         supercruise=supercruise_now,

@@ -25,10 +25,11 @@ Everything below is available now in the Live ship game (**Elite Dangerous: Hori
    - Main Menu, Options and key bindings, New Commander setup, all four Cockpit Panels, Station Services (**Mission Board**, **Commodities Market**, **Outfitting**, **Shipyard**, **Contacts**, **Livery**, **Codex**), **Galaxy Map** and **System Map** (system search, route plotting, filters, system cards), and the Insurance / Redeploy screen.
 2. **Flight, Hyperspace & Supercruise:**
    - 3D directional audio beacon for destinations and cargo scooping, 3D proximity and obstacle soundscapes, Supercruise 7-second deceleration coaching, `SAFE DISENGAGE READY` alerts, route and fuel checks, and automatic post-jump star safety (0% arrival dethrottle + automatic 3D beacon).
+   - Full Spectrum System Scanner (`FSS`): speech, beacon ticks, and tones for tuning, aiming, and identifying the signals of a system.
 3. **Docking & Planetary Surface Ports:**
    - 7.5 km docking-range callouts, smooth **Advanced Docking Computer** use, manual landing-pad alignment (`Left Alt + L`) inside stations and on exterior pads once docking is granted, and planetary **Orbital Cruise**, **Glide**, altitude/gravity, and horizon audio cues for surface starports.
 4. **Manual Space Combat & Emergencies:**
-   - Stereo audio crosshair with elevation cues and a steady firing-cone lock tone, customizable combat sound effects, 3D audio for nearby ships, shield/hull/heat/module alerts with active defense key hints, interdiction guidance, and accidental `Tab` boost protection.
+   - 3D beacon ticks that guide your aim and a steady firing-cone lock tone, customizable combat sound effects, 3D audio for nearby ships, shield/hull/heat/module alerts with active defense key hints, interdiction guidance, and accidental `Tab` boost protection.
 5. **Controls, Accessible Launcher & Portable Download:**
    - `/` ship dashboard with 23 ship controls, `Left Alt` flight shortcuts, `EliteAccessKeyboard` v2 preset designed to avoid NVDA conflicts, integrated **Elite Launcher** tabs (Steam launch, direct game-version selection, updates and file validation, launcher settings, and launcher GalNet news), and a ready-to-run Windows portable ZIP.
 6. **Optional Community Data Sharing (EDDN — Off by Default):**
@@ -53,8 +54,8 @@ Everything below is available now in the Live ship game (**Elite Dangerous: Hori
 
 ## 4. Planned Gameplay Activities
 
-1. **Deep Exploration (FSS & DSS):**
-   - Audio and speech guidance for Full Spectrum System Scanner (`FSS`) frequency tuning, signal discovery, body identification, and Detailed Surface Scanner (`DSS`) probe aiming and mapping coverage.
+1. **Surface Mapping (DSS):**
+   - Audio and speech guidance for Detailed Surface Scanner (`DSS`) probe aiming and mapping coverage.
 2. **Surface Recon Vehicle (SRV):**
    - SRV cockpit instruments, Wave Scanner sound and speech guidance, slope/roll warnings, turret aiming, and surface material scooping.
 3. **Asteroid Mining & Refining:**

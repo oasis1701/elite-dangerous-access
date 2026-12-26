@@ -24,8 +24,12 @@ class _DefaultScaleformReader:
         self._session = None
         self._cache = None
         self._root_hub = None
+        self._object_texts: dict = {}  # names of things around the ship, by the game's key
         self._ship_hub = None
+        self._kept_radar = None  # where the radar was, for when only the collector restarts
         self._data_hub = None
+        self._fss_screen = None
+        self._fss_signals = None
         self._collector_sha: str | None = None
 
     def _ensure_session(self, context: ProductContext):
@@ -71,6 +75,8 @@ class _DefaultScaleformReader:
                 self._ship_hub.invalidate()
             if self._data_hub is not None:
                 self._data_hub.invalidate()
+            self._fss_screen = None
+            self._fss_signals = None
         return self._session, self._cache
 
     def read_focus(self, context: ProductContext, *, gui_focus: int | None, should_abort=None):
@@ -132,10 +138,12 @@ class _DefaultScaleformReader:
                 changed = True
         nav_t = getattr(ship_snap, 'nav_target', None)
         if nav_t is not None and bool(getattr(nav_t, 'has_locked_target', False)):
+            # A name on the HUD can be a selected ship, which is not where the destination's distance belongs.
+            is_destination = tgt_name is None or tgt_name == getattr(nav_t, 'target_name', None)
             if tgt_name is None and getattr(nav_t, 'target_name', None):
                 tgt_name = nav_t.target_name
                 changed = True
-            if tgt_dist is None and getattr(nav_t, 'best_distance_m', None) is not None:
+            if is_destination and tgt_dist is None and getattr(nav_t, 'best_distance_m', None) is not None:
                 d_str = _loader._ship_state_hub_mod().format_nav_distance(nav_t.best_distance_m)
                 if d_str:
                     tgt_dist = d_str
@@ -267,9 +275,25 @@ class _DefaultScaleformReader:
                 return snapshot, time.monotonic_ns()
         return None
 
+    def read_fss(self, context: ProductContext, *, with_text: bool = True):
+        """Scanner state and, when asked for, what its screen writes."""
+        from native import fss_bridge
+
+        session, _cache = self._ensure_session(context)
+        if self._fss_signals is None:
+            self._fss_signals = fss_bridge.FssSignals()
+        snapshot = fss_bridge.read_fss_state(session, self._fss_signals)
+        if snapshot is None or not with_text:
+            return snapshot, None
+        if self._fss_screen is None:
+            self._fss_screen = fss_bridge.FssScreen()
+        return snapshot, self._fss_screen.read_text(session)
+
     def _ensure_ship_hub(self):
         if self._ship_hub is None:
             self._ship_hub = _loader._ship_state_hub_mod().ShipStateHub()
+            if self._kept_radar is not None:
+                self._ship_hub.radar_cache, self._kept_radar = self._kept_radar, None
         return self._ship_hub
 
     def _ensure_data_hub(self):
@@ -392,7 +416,22 @@ class _DefaultScaleformReader:
         snapshot = hub.read_radar(session, game)
         if snapshot is None:
             return None
-        return snapshot, time.monotonic_ns()
+        return self._with_object_names(session, game, snapshot), time.monotonic_ns()
+
+    def _with_object_names(self, session, game, snapshot):
+        """Give the things around the ship the game's own names. The radar goes on without them when they cannot be read."""
+        objects = getattr(snapshot, 'surroundings', None)
+        if not objects or not any(o.name_key for o in objects):
+            return snapshot
+        try:
+            from native.surroundings import with_names
+
+            texts = self._ensure_root_hub().localisation
+            named = with_names(session, objects, lambda key: texts.resolve_text(session, game, f'${key};', drop_unresolved=True),
+                               self._object_texts, time.monotonic())
+        except Exception:
+            return snapshot
+        return _dc_replace(snapshot, surroundings=named)
 
     def _ensure_root_hub(self):
         if self._root_hub is None:
@@ -552,7 +591,10 @@ class _DefaultScaleformReader:
         if self._root_hub is not None:
             self._root_hub.invalidate()
             self._root_hub = None
+            self._object_texts = {}
         if self._ship_hub is not None:
+            radar = getattr(self._ship_hub, 'radar_cache', None)
+            self._kept_radar = radar.carried_over() if hasattr(radar, 'carried_over') else None
             self._ship_hub.invalidate()
             self._ship_hub = None
         if self._data_hub is not None:

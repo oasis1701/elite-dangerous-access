@@ -338,7 +338,7 @@ def _read_active_ui_focus_once(
                     sec_name, sec_label, sec_texts[:4] if sec_texts else (_pick('항목 없음', 'No items'),),
                 )
             elif (hit is None
-                  and screen_kind in ('commander_creation', 'dialog_overlay', 'menu')
+                  and screen_kind in ('commander_creation', 'dialog_overlay', 'menu', 'main_menu')
                   and start_node is not None):
                 st_texts, st_desc = _collect_structured_texts(graph, start_node, max_nodes=96)
                 clean_st = tuple(
@@ -511,6 +511,7 @@ def _read_active_ui_focus_once(
         is_editing=bool(hit.get('is_editing', False)),
         slot_id=hit.get('slot_id'),
         is_wait_state=bool(hit.get('is_wait_state', False)),
+        reader_lines=tuple(hit.get('reader_lines') or ()),
     ), False
 
 

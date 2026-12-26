@@ -5,7 +5,7 @@ Zero writes, zero injection, zero OCR; fail-closed on non-finite or implausible 
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import struct
 from typing import Any
@@ -18,6 +18,12 @@ RADAR_VISIBLE_OFFSET_BY_BUILD: dict[str, int] = {
     'ed5a8f8cd10f9a80d3bda5badd7ba1d4fcfc15996c8c7e018852cb170e264b63': 0x2D0,
     'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': 0x2F0,
 }
+
+
+# In supercruise the scanner has an icon for each star, planet and moon: colour, place, size and eight more numbers. A star's icon is
+# larger than 1. Found on 4.5.0.2, where the visibility byte is at 0x2F0, and not looked for on other versions.
+RADAR_BODY_MARKS = {0x2F0: (0x198, 60)}
+_MAX_BODY_MARKS = 256
 
 
 def radar_visible_offset(build_id: str | None) -> int | None:
@@ -279,17 +285,27 @@ class RadarSnapshot:
     radar_obj_addr: int = 0
     sensor_enriched: bool = False
     own_speed_mps: float | None = None
+    own_local_velocity_mps: tuple[float, float, float] | None = None  # right, forward, up
     targeted_distance_m: float | None = None
     targeted_closing_speed_mps: float | None = None
+    targeted_speed_mps: float | None = None
+    targeted_handle: int = 0  # tells one target from the next
+    targeted_aspect_deg: float | None = None
     lead_position: tuple[float, float, float] | None = None
     lead_offset_deg: float | None = None
     gimbal_tracking: bool = False
+    gimbal_locked: bool = False
+    gimbal_miss_m: float | None = None
+    gimbal_seen: bool = False
+    gun_ranges: tuple[tuple[float, float], ...] | None = None  # of the active fire group: maximum range and full damage distance
     view_count: int = 0
     pair_count: int = 0
     raw_visible_byte: int | None = None
     raw_blip_count: int = 0
     raw_sphere_count: int = 0
     raw_bracket_count: int = 0
+    body_marks: tuple[tuple[float, float, float, bool], ...] = ()  # right, up, forward, and whether it is a star
+    surroundings: tuple[Any, ...] | None = None  # native.surroundings.SpaceObject, nearest first. None when not read
 
     @property
     def aim_position(self) -> tuple[float, float, float] | None:
@@ -378,13 +394,36 @@ class RadarBridgeCache:
     gunsight_last_walk_mono: float = -1e9
     gunsight_last_locked_handle: int = 0
     last_scan_mono: float = -1e9
+    failing_since: float | None = None  # since when the known radar gives no reading
+    failed_at: float = -1e9  # and the last time it gave none
+    search_from: int = 0  # where the next slice of the search begins; 0 means no search is under way
     scan_cooldown_s: float = 3.0
     invisible_rescan_cooldown_s: float | None = None
     pid: int | None = None
     creation: str | None = None
     build_id: str | None = None
+    surroundings: Any = None  # native.surroundings.SurroundingsCache
+    guns: Any = None  # native.gun_ranges.GunCache
+    told_rocks: set[bytes] = field(default_factory=set)  # the depleted rocks the pilot was told about. They stay when the rest is forgotten
+    red_since: dict[int, tuple[float, float]] = field(default_factory=dict)  # by contact, the first and last time its mark looked red
+
+    def carried_over(self) -> RadarBridgeCache:
+        """What stays true when only the collector restarts, which is where the radar is and how far the search got.
+
+        The next read checks that it is the same game process, and the object's type.
+        """
+        return RadarBridgeCache(
+            module_base=self.module_base, radar_vtable_rva=self.radar_vtable_rva, radar_sys_addr=self.radar_sys_addr,
+            last_scan_mono=self.last_scan_mono, search_from=self.search_from, scan_cooldown_s=self.scan_cooldown_s,
+            invisible_rescan_cooldown_s=self.invisible_rescan_cooldown_s,
+            pid=self.pid, creation=self.creation, build_id=self.build_id, told_rocks=self.told_rocks)
 
     def invalidate(self) -> None:
+        self.surroundings = None
+        self.guns = None
+        self.red_since = {}
+        self.failing_since = None
+        self.search_from = 0
         self.radar_sys_addr = None
         self.last_view_idx = None
         self.last_pair_idx = None

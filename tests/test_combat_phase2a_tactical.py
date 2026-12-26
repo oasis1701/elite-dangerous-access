@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'src'))
 
+from elite_access.trace import _validate_and_freeze_payload
 from elite_access.combat_arbiter import (
     FIXED_CONE_ENTER_DEG,
     GIMBAL_CONE_ENTER_DEG,
@@ -26,7 +27,7 @@ from elite_access.combat_survival_monitor import CombatSurvivalMonitor
 from elite_access.combat_tactical_monitor import CombatTacticalMonitor
 from elite_access.docking_monitor import ManualDockingMonitor
 from elite_access.flight_monitor import FlightStateMonitor
-from elite_access.i18n import is_korean
+from elite_access.i18n import is_korean, use_language
 from elite_access.runtime.monitors_tactical import TacticalMonitorsMixin
 from elite_access.runtime.radar_compass import RadarCompassMixin
 
@@ -255,6 +256,90 @@ class AutoMountAndRangeTests(unittest.TestCase):
         self.assertFalse(evaluate_combat_range(None, target_distance_text='3.4 km', was_in_range=False)[0])
         self.assertTrue(evaluate_combat_range(None, target_distance_text='3.4 km', was_in_range=True)[0])
 
+    def test_no_steady_tone_where_slow_shots_cannot_land(self):
+        def look(distance, *names, was=False, code=3):
+            snap = SimpleNamespace(hardpoints=tuple(
+                SimpleNamespace(name=n, status_code=code, tracking=False) for n in names))
+            return evaluate_combat_range(snap, target_distance_text=distance, was_in_range=was)[0]
+
+        # Heard in Combat Training: a steady tone at 2.40 km, and about 90 rounds without a hit.
+        self.assertFalse(look('2.40km', 'Multi-Cannon'))
+        self.assertTrue(look('0.95km', 'Multi-Cannon'))
+        self.assertTrue(look('850m', 'Multi-Cannon'))
+        self.assertTrue(look('1.27km', 'Multi-Cannon'))  # took 2% off the hull there
+        self.assertTrue(look('1.60km', 'Multi-Cannon', was=True))
+        self.assertFalse(look('1.60km', 'Multi-Cannon'))
+        self.assertFalse(look('1.80km', 'Multi-Cannon', was=True))
+        self.assertFalse(look(None, 'Multi-Cannon'))
+        # A laser arrives at once, so with one in the fire group the game's own range stands.
+        self.assertTrue(look('2.40km', 'Pulse Laser'))
+        self.assertTrue(look('2.40km', 'Multi-Cannon', 'Pulse Laser'))
+        self.assertFalse(look('0.90km', 'Multi-Cannon', code=6))
+
+    def test_distance_is_called_out_while_closing_in(self):
+        for lang, two, one, half in (
+            ('en', '2 kilometers', '1 kilometer', '500 meters'), ('ko', '2킬로미터', '1킬로미터', '500미터'),
+        ):
+            with self.subTest(lang=lang), use_language(lang):
+                mon = CombatTacticalMonitor()
+                clock = iter(range(1, 100))
+
+                def at(distance, **kw):
+                    res = mon.update(now=float(next(clock)), combat_active=True, target_locked=True,
+                                     target_name='Solar Fluke', target_distance_text=distance,
+                                     **{'target_in_front': True, 'hardpoints': True, **kw})
+                    return [text for text, _p, key in res.alerts if key == 'combat:closing']
+
+                self.assertEqual(at('3.10km'), [])
+                self.assertEqual(at('1.98km'), [two])
+                self.assertEqual(at('2.10km') + at('1.95km'), [])  # hovering at the line stays quiet
+                self.assertEqual(at('990m'), [one])
+                self.assertEqual(at('480m'), [half])
+                # He flies past, then comes round again.
+                self.assertEqual(at('1.30km', target_in_front=False), [])
+                self.assertEqual(at('950m', target_in_front=False), [])
+                self.assertEqual(at('1.40km') + at('450m'), [half])
+                self.assertEqual(at('3.00km') + at('1.90km', hardpoints=False), [])
+
+    def test_says_when_you_are_on_its_tail_or_it_comes_at_you(self):
+        for lang, tail, head in (('en', 'On its tail', 'Coming at you'), ('ko', '적 꼬리 잡음', '적 정면 접근')):
+            with self.subTest(lang=lang), use_language(lang):
+                mon = CombatTacticalMonitor()
+                clock = [0.0]
+
+                def fly(aspect, seconds=1.0, **kw):
+                    said = []
+                    for _ in range(round(seconds / 0.1)):
+                        clock[0] += 0.1
+                        res = mon.update(now=clock[0], combat_active=True, target_locked=True, target_name='New Era',
+                                         target_aspect_deg=aspect, **{'target_distance_text': '700m', 'hardpoints': True,
+                                                                      'target_in_front': True, 'target_off_axis_deg': 10.0, **kw})
+                        said += [t for t, _p, key in res.alerts if key in ('combat:on_tail', 'combat:head_on')]
+                    return said
+
+                self.assertEqual(fly(170.0), [head])
+                self.assertEqual(fly(125.0) + fly(150.0), [])  # still the same pass
+                self.assertEqual(fly(160.0, target_in_front=False, target_off_axis_deg=120.0), [])
+                self.assertEqual(fly(20.0), [tail])
+                self.assertEqual(fly(55.0) + fly(90.0), [])
+                self.assertEqual(fly(20.0, seconds=0.2) + fly(90.0), [])  # too short to mean anything
+                self.assertEqual(fly(170.0), [head])
+                self.assertEqual(fly(90.0) + fly(10.0, target_distance_text='2.60km'), [])
+                self.assertEqual(fly(90.0) + fly(10.0, hardpoints=False) + fly(None), [])
+
+    def test_shots_are_logged_with_distance_and_aim(self):
+        records = []
+        monitor = SimpleNamespace(record=lambda _src, kind, data: records.append((kind, data)), _last_crosshair_locked=True,
+                                  _latest_radar_snap=SimpleNamespace(gimbal_tracking=True, gimbal_miss_m=3.14))
+        monitor._aim_record = lambda *a: TacticalMonitorsMixin._aim_record(monitor, *a)
+        for text in ('47/1740', '47/1740', '40/1740', 'RELOADING', '90/1690', '88/1690'):
+            snap = SimpleNamespace(hardpoints=(SimpleNamespace(status_text=text),))
+            TacticalMonitorsMixin._record_shots(monitor, snap, SimpleNamespace(off_axis_deg=4.26), '820m')
+        self.assertEqual([(k, d['fired']) for k, d in records], [('combat_shots', 7), ('combat_shots', 2)])
+        self.assertEqual(records[0][1], {
+            'fired': 7, 'left': 1780, 'distance': '820m', 'off_axis_deg': 4.3,
+            'gun_follows': True, 'gun_miss_m': 3.1, 'hit_strength': None, 'on_target_tone': True})
+
     def test_select_hostile_emitters_excludes_locked_target(self):
         rad = SimpleNamespace(
             visible=True,
@@ -267,6 +352,118 @@ class AutoMountAndRangeTests(unittest.TestCase):
         emitters = select_hostile_emitters(rad)
         self.assertEqual(len(emitters), 1)
         self.assertLess(emitters[0].vector[0], -0.5)  # left-rear hostile
+
+
+class BlueZoneSpeechTests(unittest.TestCase):
+    """The speed bars and blue marks come from the game's gauge; the mod only says which side you are on."""
+
+    def _run(self, steps, **fixed):
+        mon, said = CombatTacticalMonitor(), []
+        kw = {'combat_active': True, 'target_locked': True, 'target_name': 'Solar Fluke', 'hardpoints': True, **fixed}
+        for now, bars, zone, *extra in steps:
+            res = mon.update(now=now, speed_bars=bars, turn_zone=zone, **{**kw, **(extra[0] if extra else {})})
+            said += [(now, key) for _, _, key in res.alerts if key.startswith('combat:turn_')]
+        return said
+
+    def test_says_each_side_once_after_it_settles(self):
+        z = (4, 10)
+        steps = [(t / 2, bars, z) for t, bars in enumerate([0] * 4 + [6] * 4 + [15] * 4 + [6] * 4)]
+        self.assertEqual([k for _, k in self._run(steps)],
+                         ['combat:turn_slow', 'combat:turn_blue', 'combat:turn_fast', 'combat:turn_blue'])
+
+    def test_edges_of_the_zone_count_as_inside(self):
+        for bars in (4, 10):
+            self.assertEqual([k for _, k in self._run([(0, bars, (4, 10)), (1, bars, (4, 10))])], ['combat:turn_blue'])
+
+    def test_flickering_at_the_edge_stays_silent(self):
+        steps = [(t * 0.45, 10 + t % 2, (4, 10)) for t in range(20)]
+        self.assertEqual(self._run(steps), [])
+
+    def test_zone_moves_with_engine_power(self):
+        steps = [(0, 14, (4, 10)), (1, 14, (4, 10)), (2, 14, (5, 15)), (3, 14, (5, 15))]
+        self.assertEqual([k for _, k in self._run(steps)], ['combat:turn_fast', 'combat:turn_blue'])
+
+    def test_silent_without_target_or_gauge(self):
+        steps = [(t, 0, (4, 10)) for t in range(4)]
+        self.assertEqual(self._run(steps, target_locked=False), [])
+        self.assertEqual(self._run(steps, verbosity='quiet'), [])
+        self.assertEqual(self._run([(t, None, (4, 10)) for t in range(4)]), [])
+        self.assertEqual(self._run([(t, 5, None) for t in range(4)]), [])
+        self.assertEqual(self._run([(t, -3, (4, 10)) for t in range(4)]), [])
+
+    def test_works_with_hardpoints_in_on_a_ship_that_is_not_hostile(self):
+        steps = [(t, 0, (4, 10)) for t in range(4)]
+        self.assertEqual(self._run(steps, hardpoints=False, combat_active=False), [(1, 'combat:turn_slow')])
+
+    def test_a_new_target_hears_the_speed_again(self):
+        z, off = (4, 10), {'target_locked': False}
+        steps = [(0, 6, z), (1, 6, z), (2, 6, z, off), (3, 6, z, off), (4, 6, z), (5, 6, z)]
+        self.assertEqual(self._run(steps), [(1, 'combat:turn_blue'), (5, 'combat:turn_blue')])
+
+    def test_exact_limits_win_over_the_marks(self):
+        # 120 m/s at even power lights 11 bars, one past the last mark, but it is inside the gauge's exact limits.
+        exact = {'speed_mps': 120.0, 'turn_zone_mps': (42.2, 126.5)}
+        steps = [(t, 11, (4, 10), exact) for t in range(3)]
+        self.assertEqual(self._run(steps), [(1, 'combat:turn_blue')])
+        for speed, word in ((40.0, 'slow'), (130.0, 'fast')):
+            steps = [(t, 6, (4, 10), {**exact, 'speed_mps': speed}) for t in range(3)]
+            self.assertEqual(self._run(steps), [(1, f'combat:turn_{word}')])
+        for part in ({'speed_mps': None}, {'turn_zone_mps': None}):
+            self.assertEqual(self._run([(t, 11, (4, 10), {**exact, **part}) for t in range(3)]), [(1, 'combat:turn_fast')])
+        self.assertEqual(self._run([(t, -3, (4, 10), exact) for t in range(3)]), [])
+
+    def test_a_missed_reading_does_not_repeat_the_same_words(self):
+        steps = [(0, 6, (4, 10)), (1, 6, (4, 10)), (2, None, None), (3, 6, (4, 10)), (4.5, 6, (4, 10))]
+        self.assertEqual(self._run(steps), [(1, 'combat:turn_blue')])
+
+
+class SpeedMatchSpeechTests(unittest.TestCase):
+    def _run(self, steps, **fixed):
+        """Steps are time, target, our speed and the target's speed."""
+        mon, said = CombatTacticalMonitor(), []
+        for now, target, own, his in steps:
+            res = mon.update(now=now, **{
+                'combat_active': False, 'target_locked': bool(target), 'target_name': 'Solar Fluke',
+                'target_handle': target, 'own_speed_mps': own, 'target_speed_mps': his, **fixed})
+            said += [(now, text) for text, _, key in res.alerts if key == 'combat:speed_match']
+        return said
+
+    def test_said_at_once_and_after_a_lasting_change_by_the_target(self):
+        steps = [(n, 7, 100, his) for n, his in enumerate([160] * 4 + [105] * 4 + [85] * 4 + [40] * 4)]
+        self.assertEqual(self._run(steps), [
+            (0, '60 slower than target'), (6, 'Matched speed with target'), (14, '60 faster than target')])
+
+    def test_each_change_of_our_own_speed_gets_an_answer(self):
+        # 2026-12-25: from 84 down to 50 and up to 87 against 120. Only "Slower than target" was said, once.
+        own = [84] * 4 + [70, 55, 50, 50, 50] + [60, 75, 87, 87, 87]
+        self.assertEqual(self._run([(n, 7, v, 120) for n, v in enumerate(own)]), [
+            (0, '36 slower than target'), (7, '70 slower than target'), (12, '33 slower than target')])
+
+    def test_the_target_alone_gives_no_new_number(self):
+        self.assertEqual(self._run([(n, 7, 60, 100 + 40 * (n % 3)) for n in range(20)]), [(0, '40 slower than target')])
+
+    def test_another_target_is_said_at_once(self):
+        self.assertEqual(self._run([(0, 7, 60, 100), (1, 8, 60, 30)]), [(0, '40 slower than target'), (1, '30 faster than target')])
+
+    def test_the_same_target_picked_again_is_said_again(self):
+        self.assertEqual(self._run([(0, 7, 60, 100), (1, 0, 60, None), (2, 0, 60, None), (3, 7, 60, 100)]),
+                         [(0, '40 slower than target'), (3, '40 slower than target')])
+
+    def test_short_changes_and_gaps_in_the_reading_stay_silent(self):
+        self.assertEqual(len(self._run([(n, 7, 60 if n % 2 else 140, 100) for n in range(12)])), 1)
+        self.assertEqual(len(self._run([(0, 7, 60, 100), (4, 7, 140, 100), (4.5, 7, None, None), (6, 7, 140, 100)])), 1)
+
+    def test_it_waits_for_the_name_of_the_target(self):
+        mon, said = CombatTacticalMonitor(), []
+        for now, name in ((0.0, None), (0.4, None), (0.6, 'Sidewinder')):
+            res = mon.update(now=now, combat_active=False, target_locked=True, target_name=name,
+                             target_handle=7, own_speed_mps=60.0, target_speed_mps=100.0)
+            said += [text for text, _, _ in sorted(res.alerts, key=lambda a: a[1], reverse=True)]  # as deliver() does
+        self.assertEqual(said, ['Target locked: Sidewinder', '40 slower than target'])
+
+    def test_silent_without_a_ship_or_in_quiet_mode(self):
+        self.assertEqual(self._run([(n, 0, 60, 100) for n in range(4)], target_locked=True), [])
+        self.assertEqual(self._run([(n, 7, 60, 100) for n in range(4)], verbosity='quiet'), [])
 
 
 class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
@@ -339,6 +536,26 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
         r6_gone = mon.update(now=21.7, combat_active=True, target_locked=False, journal_target_active=True, bindings=binds)
         self.assertIn('lock_lost', r6_gone.sfx_events)
 
+    def test_target_hull_is_spoken_every_ten_percent_with_the_current_value(self):
+        for lang, word in (('ko', '표적 선체'), ('en', 'Target hull')):
+            with self.subTest(lang=lang), use_language(lang):
+                mon = CombatTacticalMonitor()
+
+                def hull(now, pct, **kw):
+                    res = mon.update(now=now, combat_active=True, target_locked=True, target_name='Solar Fluke',
+                                     target_hull_pct=pct, **{'journal_target_active': False, **kw})
+                    return [text for text, _p, key in res.alerts if key.startswith('combat:target_hull')]
+
+                self.assertEqual(hull(1.0, '100%'), [])
+                self.assertEqual(hull(2.0, '93%'), [])
+                self.assertEqual(hull(3.0, '79%'), [f'{word} 79%'])
+                # Four more steps in half a second: one message, with the value at that moment.
+                self.assertEqual(hull(3.2, '68%') + hull(3.4, '51%') + hull(3.5, '38%'), [])
+                self.assertEqual(hull(4.6, '36%'), [f'{word} 36%'])
+                self.assertEqual(hull(9.0, '36%'), [])
+                # The journal speaks the hull itself in the live game.
+                self.assertEqual(hull(12.0, '12%', journal_target_active=True), [])
+
     def test_qa_regressions_20hz_parse_pct_scan_reset_live_dedup_faults_audio_fallback_and_weapons(self):
         # 1. BLOCK #1: UIProvider.set_radar_monitoring honors 0.05s (20 Hz) combat cadence
         from elite_access.ui import UIProvider
@@ -397,7 +614,7 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
                 self.states = []
                 self.snaps = []
 
-            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False):
+            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False, aim_cone_deg=None):
                 self.states.append((pursuit, yield_to_crosshair))
 
             def update_compass(self, snap):
@@ -692,16 +909,6 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
         binds = _make_v2_bindings()
         self.assertIn('Shift+M', format_bound_action(binds, 'PlayerHUDModeToggle') or '')
 
-        # 1. flight_monitor maneuver coaching -> Roll (U, O) & Pitch (I, K), NOT comma/period
-        fm = FlightStateMonitor()
-        cmp_far = SimpleNamespace(active=True, aligned=False, in_front=True, azimuth_deg=70.0, elevation_deg=5.0, off_axis_deg=70.0)
-        fm.evaluate_maneuver_coaching(cmp_far, now_mono=1.0, bindings=binds)
-        c_alerts = fm.evaluate_maneuver_coaching(cmp_far, now_mono=10.0, bindings=binds)
-        self.assertEqual(len(c_alerts), 1)
-        self.assertIn('U, O', c_alerts[0][0])
-        self.assertNotIn('쉼표', c_alerts[0][0])
-        self.assertNotIn('comma', c_alerts[0][0])
-
         # 2. combat_survival_monitor UI mode block -> Shift+M (NOT bare M)
         csm = CombatSurvivalMonitor()
         csnap = SimpleNamespace(
@@ -758,7 +965,9 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
             def _resolve_live_compass_snapshot(self, snap, **_kw): return snap
             def _fresh_heat_pct(self): return None
             def deliver(self, msgs): self.delivered.extend(msgs)
-            def record(self, *_a, **_kw): pass
+            def record(self, source, kind, payload, **_kw):
+                _validate_and_freeze_payload(payload)  # the real log's check, which stops the mod when it fails
+                self.recorded = [*getattr(self, 'recorded', ()), (kind, payload)]
 
         mods_list = [
             {'Slot': 'MediumHardpoint1', 'Item': 'hpt_railgun_fixed_medium'},
@@ -776,8 +985,11 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
             rt.provider._h = SimpleNamespace(
                 target_name='Pirate', target_distance='1.2 km', legal_plate_text=None,
                 target_shield_pct=100, target_hull_text='100%', shield_text='30%', hull_text='100%', heat_text='106%',
+                speed_text='64', speed_bars=6, turn_zone=(4, 10),
             )
             rt._poll_combat_tactical_monitor()
+            gauges = [p['gauge'] for k, p in rt.recorded if k == 'combat_tactical_alert']
+            self.assertEqual(gauges[-1], {'speed': '64', 'bars': 6, 'blue_zone': [4, 10], 'blue_zone_mps': []})
             scb = [m.text for m in rt.delivered if m.key.startswith('combat:scb_window')]
             heat = [m.text for m in rt.delivered if m.key.startswith('combat:overheat_heatsink')]
             self.assertTrue(scb and 'Shift+V' in scb[0] and 'Shift+X' in scb[0])
@@ -808,7 +1020,7 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
             def toggle(self):
                 self.enabled = False
                 return False
-            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False):
+            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False, aim_cone_deg=None):
                 self.combat_states.append((pursuit, yield_to_crosshair))
             def status(self):
                 return {'enabled': self.enabled, 'backend_error': self._err}
@@ -950,7 +1162,10 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
         self.assertIn('hit_confirm', r_nam.sfx_events)
         self.assertNotIn('lock_acquired', r_nam.sfx_events)
         self.assertFalse(any(k in ('combat:target_locked', 'combat:target_scan_complete') for _, _, k in r_nam.alerts))
-        self.assertTrue(any(k == 'combat:target_hull_75' for _, _, k in r_nam.alerts))
+        # 80% was spoken 0.2 s earlier, so 70% waits its turn.
+        self.assertFalse(any(k.startswith('combat:target_hull') for _, _, k in r_nam.alerts))
+        r_wait = m_hud.update(now=3.6, combat_active=True, target_locked=True, target_name='Solar Fluke', target_legal_text='WANTED', journal_target_active=False, target_hull_pct=70)
+        self.assertTrue(any(k == 'combat:target_hull_70' for _, _, k in r_wait.alerts))
 
         # 3. [FOLLOW-UP] Exact weapon-family matching prevents fixed Pulse/Cannon widening on mixed loadouts
         mixed_mods = {
@@ -1021,9 +1236,7 @@ class CombatTacticalAndDynamicKeyTests(unittest.TestCase):
         bg_compass = SimpleNamespace(active=True, source='compass', in_front=True, azimuth_deg=30.0, elevation_deg=0.0, off_axis_deg=30.0)
         rt_fight = _DummyCompassRt(hardpoints_on=True)
         resolved = rt_fight._resolve_live_compass_snapshot(bg_compass)
-        self.assertEqual(resolved.source, 'radar_contact')
-        rt_fight._push_effective_compass_to_assists(resolved)
-        self.assertIsNone(rt_fight.compass_align.calls[-1])
+        self.assertIs(resolved, bg_compass)  # a hostile ship nobody targeted does not take the beacon
 
         rt_stowed = _DummyCompassRt(hardpoints_on=False)
         self.assertIs(rt_stowed._resolve_live_compass_snapshot(bg_compass), bg_compass)

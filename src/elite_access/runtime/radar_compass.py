@@ -1,20 +1,40 @@
 """Live 3D radar-to-compass synthesis and provider telemetry sample callbacks."""
 from __future__ import annotations
 
+from dataclasses import is_dataclass, replace
 import math
 import threading
 import time
+from typing import Any
 
 from ..combat_arbiter import (
+    FIXED_CONE_ENTER_DEG,
     GIMBAL_CONE_ENTER_DEG,
     GIMBAL_CONE_EXIT_DEG,
     evaluate_beacon_mode,
+    hit_strength,
     select_hostile_emitters,
 )
-from ..combat_audio import compute_crosshair_state, compute_pursuit_elevation_state
+from ..combat_audio import compute_crosshair_state, compute_lock_pan, lock_volume
+from ..combat_tactical_monitor import TAIL_ASPECT_DEG
+from ..destination import current_destination
+from ..enhanced_beacon.speech import clean_beacon_destination_name
 from ..i18n import pick
+from ..scanner_attitude import SCANNER_FRESH_S, attitude_from_scanner
 from ..state_catalog import state_entry_value
 from ..ui import UIProvider
+
+
+def in_hyperspace(worker: Any) -> bool:
+    """True from a jump's countdown to the arrival. Safe on every thread.
+
+    The saved flag alone could be a moment old, so the jump itself must still be on as well.
+    """
+    flags = getattr(worker, '_cached_flight_flags', None)
+    return bool(
+        getattr(worker, '_hyperspace_jump_in_progress', False)
+        and isinstance(flags, dict) and flags.get('hyperspace', False)
+    )
 
 
 class RadarCompassMixin:
@@ -35,7 +55,8 @@ class RadarCompassMixin:
         provider = getattr(self, 'provider', None)
         if isinstance(provider, UIProvider):
             hud = provider.latest_hud_snapshot(max_age_s=max_age_s)
-            if hud is not None:
+            # While the destination panel shows, the HUD's name and distance are the destination's.
+            if hud is not None and not getattr(hud, 'cruise_name', None):
                 raw_n = getattr(hud, 'target_name', None)
                 if isinstance(raw_n, str) and raw_n.strip():
                     tname = raw_n.strip()
@@ -189,105 +210,6 @@ class RadarCompassMixin:
             return bool(getattr(self, '_cached_supercruise_active', False))
         return read_val('flight.supercruise') is True
 
-    def _build_radar_contact_compass_snapshot(self, *, max_age_s: float = 2.5, from_callback: bool = False):
-        """Synthesize a live 360-deg CompassSnapshot for the highest-priority unlocked ship on radar."""
-        rad = getattr(self, '_latest_radar_snap', None)
-        ts = float(getattr(self, '_latest_radar_snap_mono', 0.0) or 0.0)
-        now_m = time.monotonic()
-        if rad is None or not getattr(rad, 'visible', False) or ts <= 0.0 or (now_m - ts) > max_age_s:
-            self._last_radar_contact_sig = None
-            return None
-        blips = tuple(getattr(rad, 'blips', ()) or ())
-        candidates = [b for b in blips if getattr(b, 'affiliation', None) in self._SHIP_AFFILIATIONS]
-        if self._is_supercruise_active(from_callback=from_callback):
-            # In supercruise with no locked target, never hijack the 3D beacon onto ambient
-            # unlocked neutral/friendly NPC traffic (prevents rapid blip flip-flop oscillations).
-            candidates = [b for b in candidates if getattr(b, 'affiliation', None) == 'hostile_red']
-        if not candidates:
-            self._last_radar_contact_sig = None
-            return None
-
-        from native.radar_bridge import blip_sort_distance, radar_local_to_compass_vector
-        from native.scaleform.models import CompassSnapshot
-
-        def _tier(b) -> int:
-            aff = getattr(b, 'affiliation', '')
-            if aff == 'hostile_red':
-                return 0
-            if aff == 'armed_orange' or getattr(b, 'hardpoints', False):
-                return 1
-            if aff == 'neutral_orange':
-                return 2
-            return 3
-
-        def _prio(b):
-            return (_tier(b), blip_sort_distance(b))
-
-        best = min(candidates, key=_prio)
-        # Apply angular/distance hysteresis so two comparable unlocked ships never oscillate.
-        prev_sig = getattr(self, '_last_radar_contact_sig', None)
-        if len(candidates) >= 2 and isinstance(prev_sig, tuple) and len(prev_sig) == 3:
-            prev_vec, prev_tier, prev_mono = prev_sig
-            if (now_m - float(prev_mono)) <= 3.0:
-                sticky = None
-                sticky_dot = 0.80
-                for cand in candidates:
-                    if _tier(cand) != prev_tier:
-                        continue
-                    cvec = radar_local_to_compass_vector(float(cand.x), float(cand.y), float(cand.z))[0]
-                    dot = cvec[0] * prev_vec[0] + cvec[1] * prev_vec[1] + cvec[2] * prev_vec[2]
-                    if dot >= sticky_dot:
-                        sticky_dot = dot
-                        sticky = cand
-                if sticky is not None and sticky is not best:
-                    best_t, sticky_t = _tier(best), _tier(sticky)
-                    if best_t >= sticky_t:
-                        b_dm = getattr(best, 'distance_m', None)
-                        s_dm = getattr(sticky, 'distance_m', None)
-                        both_m = (
-                            not isinstance(b_dm, bool) and isinstance(b_dm, (int, float)) and b_dm > 0
-                            and not isinstance(s_dm, bool) and isinstance(s_dm, (int, float)) and s_dm > 0
-                        )
-                        if both_m:
-                            significantly_closer = float(b_dm) <= float(s_dm) * 0.80
-                        else:
-                            significantly_closer = blip_sort_distance(best) <= (blip_sort_distance(sticky) - 0.15)
-                        if not significantly_closer:
-                            best = sticky
-
-        vec, az_deg, el_deg, off_deg, in_front, aligned = radar_local_to_compass_vector(
-            float(best.x), float(best.y), float(best.z),
-        )
-        self._last_radar_contact_sig = (vec, _tier(best), now_m)
-        aff = getattr(best, 'affiliation', '')
-        if aff == 'hostile_red':
-            lbl = pick('미잠금 적대 함선', 'Unlocked hostile ship')
-        elif aff == 'armed_orange' or getattr(best, 'hardpoints', False):
-            lbl = pick('미잠금 무장 함선', 'Unlocked armed ship')
-        else:
-            lbl = pick('미잠금 함선', 'Unlocked ship')
-        best_dm = getattr(best, 'distance_m', None)
-        best_dist_txt = None
-        if not isinstance(best_dm, bool) and isinstance(best_dm, (int, float)) and math.isfinite(best_dm) and best_dm >= 0.0:
-            from ..star_avoidance import format_radar_distance
-            best_dist_txt = format_radar_distance(float(best_dm)) or None
-        return CompassSnapshot(
-            active=True,
-            in_front=in_front,
-            prev_dir=(1 if in_front else 3),
-            raw_x=int(round(float(best.x) * 1000.0)),
-            raw_y=int(round(float(best.y) * 1000.0)),
-            vector=vec,
-            azimuth_deg=az_deg,
-            elevation_deg=el_deg,
-            off_axis_deg=off_deg,
-            aligned=aligned,
-            validated=True,
-            source='radar_contact',
-            target_name=lbl,
-            target_distance=best_dist_txt,
-        )
-
     def _is_combat_context_active(self, *, from_callback: bool = False) -> bool:
         owner_tid = getattr(self, '_owner_thread_id', None)
         engine = getattr(self, 'engine', None)
@@ -307,27 +229,6 @@ class RadarCompassMixin:
                 return True
         return False
 
-    def _should_override_location_pointer_with_radar(self, snapshot, contact_snap, *, from_callback: bool = False) -> bool:
-        """Detect stale/frozen tutorial LocationPointer when a live combat/ship radar contact is active."""
-        if snapshot is None or getattr(snapshot, 'source', None) != 'location_pointer' or contact_snap is None:
-            return False
-        # Active moving arrow (aligned=False) on a real non-combat waypoint stays authoritative.
-        if not getattr(snapshot, 'aligned', False):
-            return False
-        combat_active = self._is_combat_context_active(from_callback=from_callback)
-        rad = getattr(self, '_latest_radar_snap', None)
-        has_armed_or_hostile = bool(
-            rad is not None
-            and any(
-                getattr(b, 'affiliation', None) in ('hostile_red', 'armed_orange')
-                or getattr(b, 'hardpoints', False)
-                for b in (getattr(rad, 'blips', ()) or ())
-            )
-        )
-        if combat_active or has_armed_or_hostile:
-            return True
-        return False
-
     def _is_beacon_tracking_active(self) -> bool:
         """Return True when either manual or seamless post-jump 3D beacon tracking is active."""
         return bool(
@@ -335,13 +236,54 @@ class RadarCompassMixin:
             or getattr(self, '_seamless_beacon_auto_active', False)
         )
 
+    def _note_target_for_beacon(self, flags: dict, read_val: Any) -> None:
+        """Note on the main thread what decides whether the selected target takes the beacon.
+
+        A target that is the destination itself stays on the compass, which already leads there. Any other
+        target takes the beacon, also a station that is still selected after undocking (the owner's choice).
+        """
+        ship_locked = read_val('target.locked') is True  # the journal reports only ships here
+        flags['target_ship_locked'] = ship_locked
+        charging = read_val('flight.fsd_charging')
+        if type(charging) is bool:  # Status.json is unreadable for a moment now and then, and the last answer holds
+            flags['fsd_charging'] = charging
+        flags['target_yields'] = False
+        flags['target_known'] = ship_locked  # what it is, so that the beacon's spoken line does not guess
+        if ship_locked or getattr(self, '_latest_radar_target_pos', None) is None:
+            return
+
+        provider, hud = getattr(self, 'provider', None), None
+        if isinstance(provider, UIProvider):  # other topics, such as the one for Left Alt+H, hold no target name
+            hud = (provider.latest_hud_snapshot(max_age_s=3.5, topic='distance')
+                   or provider.latest_hud_snapshot(max_age_s=3.5, topic='summary'))
+        name = getattr(hud, 'target_name', None) if not getattr(hud, 'cruise_name', None) else None
+        name = clean_beacon_destination_name(name) if isinstance(name, str) else None
+        flags['target_known'] = bool(name)
+        if name:
+            destination = clean_beacon_destination_name(self._recent_destination_name())
+            flags['target_yields'] = bool(destination) and destination.casefold() == name.casefold()
+
+    @staticmethod
+    def _target_takes_beacon(flags: dict) -> bool:
+        """True when the beacon follows a selected target instead of the destination (the owner's rule, 2026-12-24)."""
+        if any(flags.get(key) for key in (
+            'fsd_jump', 'fsd_charging', 'glide_mode', 'docked', 'landed', 'interdicted', 'target_yields',
+        )):
+            return False
+        # In supercruise only a ship counts. Whether the scanner also marks the destination there is not known.
+        return not flags.get('supercruise') or bool(flags.get('target_ship_locked'))
+
     def _resolve_live_compass_snapshot(
         self,
         snapshot,
         *,
         allow_radar_fallback: bool = False,
         from_callback: bool = False,
+        for_destination: bool = False,
     ):
+        """Choose what the beacon points at. ``for_destination`` is for cues about the destination, such as the drop."""
+        if getattr(self, '_beacon_choice', None) is not None:
+            return snapshot  # the pilot gave the destination the beacon with Left Alt + Q (beacon_switch.py)
         if snapshot is not None and getattr(snapshot, 'source', None) == 'cargo_scoop' and getattr(snapshot, 'scoop_out_of_cone', False):
             live_rad = self._build_radar_target_compass_snapshot(snapshot, from_callback=from_callback)
             if live_rad is not None:
@@ -349,10 +291,14 @@ class RadarCompassMixin:
         radar_allowed = bool(allow_radar_fallback or self._is_beacon_tracking_active())
         if not radar_allowed:
             return snapshot
-
         flags = getattr(self, '_cached_flight_flags', None)
         if not isinstance(flags, dict):
             flags = {}
+        # During an interdiction the beacon has to lead to the escape vector.
+        tracked = None if for_destination or flags.get('interdicted') else getattr(self, '_tracked_compass_snapshot', lambda: None)()
+        if tracked is not None:
+            return tracked
+
         in_nav_locked_phase = bool(
             flags.get('supercruise', False)
             or flags.get('fsd_jump', False)
@@ -361,38 +307,35 @@ class RadarCompassMixin:
             or flags.get('landed', False)
             or flags.get('interdicted', False)
         )
-        if not in_nav_locked_phase:
-            has_h, _has_a, target_is_ship, target_is_hostile = self._radar_combat_flags()
+        charging_to_leave = bool(
+            flags.get('fsd_charging', False) and not flags.get('hardpoints', False)
+            and getattr(snapshot, 'active', False)
+        )
+        target_first = not for_destination and self._target_takes_beacon(flags)
+        if in_nav_locked_phase and target_first:
+            live_rad = self._build_radar_target_compass_snapshot(None, from_callback=from_callback)
+            if live_rad is not None:
+                return live_rad
+        if not in_nav_locked_phase and not charging_to_leave:
+            _has_h, _has_a, target_is_ship, target_is_hostile = self._radar_combat_flags()
             scoop_on = bool(flags.get('cargo_scoop', False))
             hardpoints_on = bool(flags.get('hardpoints', False))
             in_danger_on = bool(flags.get('in_danger', False))
             # In normal-space combat (e.g. RES / Nav Beacon / pirate ambush near a station),
-            # a locked combat ship (or remaining unlocked hostile while hardpoints stay deployed)
-            # takes priority over a background route/station compass.
+            # a locked combat ship takes priority over a background route/station compass.
             if not (scoop_on and getattr(snapshot, 'source', None) == 'cargo_scoop'):
-                if target_is_ship and (hardpoints_on or target_is_hostile or in_danger_on):
+                if target_first or (target_is_ship and (hardpoints_on or target_is_hostile or in_danger_on)):
                     live_rad = self._build_radar_target_compass_snapshot(None, from_callback=from_callback)
                     if live_rad is not None:
                         return live_rad
-                elif hardpoints_on and has_h and not scoop_on:
-                    live_contact = self._build_radar_contact_compass_snapshot(from_callback=from_callback)
-                    if live_contact is not None:
-                        return live_contact
 
         is_inactive = (snapshot is None or not getattr(snapshot, 'active', False))
         is_loc_ptr = bool(snapshot is not None and getattr(snapshot, 'source', None) == 'location_pointer')
         if is_inactive or is_loc_ptr:
             live_rad = self._build_radar_target_compass_snapshot(None, from_callback=from_callback)
             if live_rad is not None:
-                self._last_radar_contact_sig = None
                 return live_rad
-            live_contact = self._build_radar_contact_compass_snapshot(from_callback=from_callback)
-            if live_contact is not None and (
-                is_inactive or self._should_override_location_pointer_with_radar(
-                    snapshot, live_contact, from_callback=from_callback,
-                )
-            ):
-                return live_contact
+        # Without a target the beacon never picks a ship by itself (the owner's rule, 2026-12-24).
         return snapshot
 
     def _refresh_flight_flags_cache(self) -> dict:
@@ -421,6 +364,14 @@ class RadarCompassMixin:
         base['hardpoints'] = _bool_state('controls.hardpoints')
         base['hud_analysis_mode'] = _bool_state('controls.hud_analysis_mode')
         base['in_danger'] = _bool_state('warning.danger')
+        in_cockpit = getattr(self, '_is_in_game_cockpit', None)
+        # From the countdown to the arrival the compass spins and means nothing. Both halves are needed, so that
+        # the beacon can never stay quiet once the game shows the ship flying, whatever became of the jump.
+        base['hyperspace'] = bool(
+            getattr(self, '_hyperspace_jump_in_progress', False)
+            and (base['fsd_jump'] or (callable(in_cockpit) and not in_cockpit()))
+        )
+        self._note_target_for_beacon(base, read_val)
         self._cached_flight_flags = base
         self._cached_supercruise_active = bool(base['supercruise'])
         self._cached_combat_context_active = bool(base['hardpoints'] or base['in_danger'])
@@ -451,6 +402,22 @@ class RadarCompassMixin:
                     target_is_hostile = True
         return (has_hostile, has_armed, target_is_ship, target_is_hostile)
 
+    def _gun_follows_target(self) -> bool | None:
+        """Whether the game shows a gimballed gun locked on right now, or None when that is unreadable."""
+        rad = getattr(self, '_latest_radar_snap', None)
+        age = time.monotonic() - float(getattr(self, '_latest_radar_snap_mono', 0.0) or 0.0)
+        if rad is None or age > 1.0 or not getattr(rad, 'gimbal_seen', False):
+            return None
+        return bool(getattr(rad, 'gimbal_tracking', False))
+
+    def _hit_strength(self) -> float | None:
+        """Share of full damage our guns do to the target from here, or None when that is unreadable."""
+        rad = getattr(self, '_latest_radar_snap', None)
+        age = time.monotonic() - float(getattr(self, '_latest_radar_snap_mono', 0.0) or 0.0)
+        if rad is None or age > 1.0:
+            return None
+        return hit_strength(getattr(rad, 'gun_ranges', None), getattr(rad, 'targeted_distance_m', None))
+
     def _push_effective_compass_to_assists(
         self,
         effective,
@@ -458,15 +425,35 @@ class RadarCompassMixin:
         from_callback: bool = False,
         enqueue_speech: bool = True,
     ) -> None:
-        self._latest_raw_compass_snap = effective
         flags = getattr(self, '_cached_flight_flags', None)
         if not isinstance(flags, dict):
             flags = {}
+        if in_hyperspace(self):
+            self._latest_raw_compass_snap = self._latest_scoop_reference = None
+            for guide in (getattr(self, 'spatial_beacon', None), getattr(self, 'compass_align', None)):
+                if guide is not None:
+                    guide.update_compass(None)
+            return
+        self._latest_raw_compass_snap = effective
+        self._latest_scoop_reference = (effective, time.monotonic())
         has_hostile, has_armed, target_is_ship, target_is_hostile = self._radar_combat_flags()
         eff_src = getattr(effective, 'source', None) if effective is not None else None
         eff_active = bool(effective is not None and getattr(effective, 'active', False))
         eff_in_front = bool(effective is not None and getattr(effective, 'in_front', False))
 
+        cone_enter = float(flags.get('firing_cone_enter_deg', GIMBAL_CONE_ENTER_DEG))
+        gun_follows = self._gun_follows_target() if cone_enter > FIXED_CONE_ENTER_DEG else None
+        # The range of the guns decides, as the game has it. Without that, the game's lock counts, but not against its
+        # "Out of Range" display, because a gun at rest that points straight at a ship looks locked on.
+        strength = self._hit_strength()
+        if strength is not None:
+            in_range = strength > 0.0
+            if gun_follows is None and cone_enter > FIXED_CONE_ENTER_DEG:
+                # Nobody knows where the gun points, and the angle alone is a poor guess far out. The old limits are safer here.
+                in_range = in_range and bool(flags.get('combat_in_range', False))
+        else:
+            gun_locked = gun_follows is True and bool(getattr(self._latest_radar_snap, 'gimbal_locked', False))
+            in_range = bool(flags.get('combat_in_range', False)) or (gun_locked and not flags.get('weapons_out_of_range', False))
         prev_decision = getattr(self, '_last_beacon_mode_decision', None)
         decision = evaluate_beacon_mode(
             supercruise=bool(flags.get('supercruise', False)),
@@ -485,55 +472,60 @@ class RadarCompassMixin:
             target_is_hostile=target_is_hostile,
             radar_has_hostile=has_hostile,
             radar_has_armed=has_armed,
-            radar_target_is_ship=target_is_ship,
-            in_range=bool(flags.get('combat_in_range', False)),
+            # The beacon leads elsewhere with these two, so it is no chase and no gun tone.
+            radar_target_is_ship=target_is_ship and eff_src != 'tracked' and getattr(self, '_beacon_choice', None) is None,
+            in_range=in_range,
+            charging_to_leave=bool(flags.get('fsd_charging', False)),
         )
         self._last_beacon_mode_decision = decision
 
         combat_audio = getattr(self, 'combat_audio', None)
         combat_audio_ready = bool(combat_audio is not None and combat_audio.enabled)
 
+        # The beacon's ticks guide the whole chase. The steady lock tone replaces them while the gun
+        # is locked on, or for a fixed gun while the target is in range and in the firing cone.
+        lock_state = None
+        aiming = bool(decision.allow_crosshair and eff_active and combat_audio_ready)
+        if aiming:
+            ch_state = compute_crosshair_state(
+                azimuth_deg=float(getattr(effective, 'azimuth_deg', 0.0)),
+                elevation_deg=float(getattr(effective, 'elevation_deg', 0.0)),
+                off_axis_deg=float(getattr(effective, 'off_axis_deg', 180.0)),
+                in_front=eff_in_front,
+                in_range=True,
+                cone_enter_deg=cone_enter,
+                cone_exit_deg=float(flags.get('firing_cone_exit_deg', GIMBAL_CONE_EXIT_DEG)),
+                was_locked=bool(getattr(self, '_last_crosshair_locked', False)),
+                native_locked=gun_follows is True or bool(flags.get('native_locked', False)),
+            )
+            # The game's own lock beats the angle, which is only a guess at what a gun can hit.
+            if ch_state.locked and gun_follows is not False:
+                aspect = getattr(getattr(self, '_latest_radar_snap', None), 'targeted_aspect_deg', None)
+                was_on_tail = bool(getattr(self, '_lock_tone_on_tail', False))
+                self._lock_tone_on_tail = aspect is not None and aspect <= TAIL_ASPECT_DEG[was_on_tail]
+                lock_state = replace(
+                    ch_state,
+                    pan=compute_lock_pan(float(getattr(effective, 'azimuth_deg', 0.0))),
+                    gain=ch_state.gain * lock_volume(strength),
+                    on_tail=self._lock_tone_on_tail,
+                )
+        self._last_crosshair_locked = lock_state is not None
+        if lock_state is None:
+            self._lock_tone_on_tail = False
+
         sb = getattr(self, 'spatial_beacon', None)
         if sb is not None and hasattr(sb, 'set_combat_state'):
-            yield_now = (decision.mode == 'combat_crosshair' and combat_audio_ready)
-            pursuit_now = (
-                decision.mode == 'combat_pursuit'
-                or (decision.mode == 'combat_crosshair' and not combat_audio_ready)
-            )
             sb.set_combat_state(
-                pursuit=pursuit_now,
-                yield_to_crosshair=yield_now,
+                pursuit=decision.is_combat and lock_state is None,
+                yield_to_crosshair=lock_state is not None,
+                aim_cone_deg=cone_enter if aiming and lock_state is None else None,
             )
+        if sb is not None and hasattr(sb, 'set_precise'):
+            # An escape vector moves all the time, so an interdiction keeps the wide limits, as combat does.
+            sb.set_precise(bool(flags.get('supercruise')) and not flags.get('interdicted') and not decision.is_combat)
 
         if combat_audio is not None:
-            if decision.allow_crosshair and eff_active:
-                cone_enter = float(flags.get('firing_cone_enter_deg', GIMBAL_CONE_ENTER_DEG))
-                cone_exit = float(flags.get('firing_cone_exit_deg', GIMBAL_CONE_EXIT_DEG))
-                native_locked = bool(flags.get('native_locked', False))
-                ch_state = compute_crosshair_state(
-                    azimuth_deg=float(getattr(effective, 'azimuth_deg', 0.0)),
-                    elevation_deg=float(getattr(effective, 'elevation_deg', 0.0)),
-                    off_axis_deg=float(getattr(effective, 'off_axis_deg', 180.0)),
-                    in_front=eff_in_front,
-                    in_range=True,
-                    cone_enter_deg=cone_enter,
-                    cone_exit_deg=cone_exit,
-                    was_locked=bool(getattr(self, '_last_crosshair_locked', False)),
-                    native_locked=native_locked,
-                )
-                self._last_crosshair_locked = ch_state.locked
-                combat_audio.update_crosshair(ch_state)
-            elif decision.mode == 'combat_pursuit' and eff_active and eff_in_front:
-                self._last_crosshair_locked = False
-                p_state = compute_pursuit_elevation_state(
-                    azimuth_deg=float(getattr(effective, 'azimuth_deg', 0.0)),
-                    elevation_deg=float(getattr(effective, 'elevation_deg', 0.0)),
-                    in_front=True,
-                )
-                combat_audio.update_crosshair(p_state if p_state.phase == 'crosshair' else None)
-            else:
-                self._last_crosshair_locked = False
-                combat_audio.update_crosshair(None)
+            combat_audio.update_crosshair(lock_state)
 
             if decision.allow_hostile_soundscape:
                 combat_audio.update_hostiles(select_hostile_emitters(getattr(self, '_latest_radar_snap', None)))
@@ -572,7 +564,7 @@ class RadarCompassMixin:
         ca = getattr(self, 'compass_align', None)
         if ca is not None:
             # Strict A-option guard: compass_align ONLY runs when the arbiter allows navigation alignment.
-            if decision.allow_compass_align and eff_src not in ('radar_target', 'radar_contact'):
+            if decision.allow_compass_align and eff_src not in ('radar_target', 'radar_contact', 'tracked'):
                 ca.update_compass(effective)
             else:
                 ca.update_compass(None)
@@ -610,7 +602,11 @@ class RadarCompassMixin:
 
     def _on_orbital_sample(self, snapshot) -> None:
         if self.horizon_beacon is not None:
-            self.horizon_beacon.update_orbital(snapshot)
+            tell = getattr(self.horizon_beacon, 'set_beacon_guiding', None)
+            if callable(tell):
+                tell(getattr(getattr(self, 'spatial_beacon', None), 'guiding', False) is True)
+            docking = getattr(self, '_docking_granted_active', False) or getattr(self, '_docking_computer_active', False)
+            self.horizon_beacon.update_orbital(None if docking else snapshot)
         active = bool(snapshot is not None and getattr(snapshot, 'active', False))
         pitch_deg = getattr(snapshot, 'pitch_deg', None) if active else None
         pitch_val = float(pitch_deg) if isinstance(pitch_deg, (int, float)) else None
@@ -626,7 +622,8 @@ class RadarCompassMixin:
 
     def _on_docking_sample(self, snapshot) -> None:
         docking_granted = bool(getattr(self, '_docking_granted_active', False))
-        effective_snap = snapshot if docking_granted else None
+        by_computer = bool(getattr(self, '_docking_computer_active', False))  # it lines the ship up by itself
+        effective_snap = snapshot if docking_granted and not by_computer else None
         if self.docking_beacon is not None:
             self.docking_beacon.update_pad(effective_snap)
         self._docking_pad_live = bool(
@@ -676,20 +673,25 @@ class RadarCompassMixin:
 
         if self._is_beacon_tracking_active():
             in_sc = self._is_supercruise_active(from_callback=True)
-            if not in_sc:
+            tracking_far = in_sc and getattr(self, '_tracked_object', None) is not None
+            if not in_sc or tracking_far:  # without a destination there are no compass readings to move the beacon
                 last_cmp = getattr(self, '_last_compass_snap', None)
                 last_dec = getattr(self, '_last_beacon_mode_decision', None)
                 has_h, _has_a, tgt_ship, _tgt_h = self._radar_combat_flags()
                 was_combat = bool(last_dec is not None and getattr(last_dec, 'is_combat', False))
+                was_target = getattr(getattr(self, '_latest_raw_compass_snap', None), 'source', None) == 'radar_target'
                 if (
-                    tgt_ship
+                    tracking_far
+                    or tgt_ship
+                    or tpos is not None
+                    or was_target
                     or has_h
                     or was_combat
                     or getattr(self, '_last_compass_was_inactive', False)
                     or (last_cmp is not None and getattr(last_cmp, 'source', None) == 'location_pointer')
                 ):
                     resolved = self._resolve_live_compass_snapshot(last_cmp, from_callback=True)
-                    if resolved is not None or was_combat:
+                    if resolved is not None or was_combat or was_target:
                         try:
                             self._push_effective_compass_to_assists(resolved, from_callback=True)
                         except TypeError:
@@ -715,6 +717,17 @@ class RadarCompassMixin:
         if (time.monotonic() - ts) > max_age_s:
             return None
         return float(val)
+
+    def _with_scanner_attitude(self, snapshot, supercruise: bool):
+        """Fill in nose and tilt from the scanner while the game hides its own scale, above orbital cruise."""
+        if (
+            not supercruise or not is_dataclass(snapshot) or not snapshot.active
+            or snapshot.pitch_deg is not None or snapshot.roll_deg is not None
+            or time.monotonic() - float(getattr(self, '_latest_radar_snap_mono', 0.0) or 0.0) > SCANNER_FRESH_S
+        ):
+            return snapshot
+        attitude = attitude_from_scanner(getattr(self, '_latest_radar_snap', None))
+        return snapshot if attitude is None else replace(snapshot, pitch_deg=attitude[0], roll_deg=attitude[1])
 
     def _latest_orbital_snapshot(self):
         if isinstance(self.provider, UIProvider):
@@ -745,6 +758,9 @@ class RadarCompassMixin:
         return None
 
     def _recent_destination_name(self) -> str | None:
+        destination, known = current_destination(self)
+        if destination is not None or known:
+            return destination.name if destination is not None else None
         df_loc = self.query_data_flow('location_route')
         if df_loc is not None and getattr(df_loc, 'destination_name', ''):
             return df_loc.destination_name

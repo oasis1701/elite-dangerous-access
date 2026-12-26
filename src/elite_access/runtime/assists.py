@@ -6,14 +6,18 @@ import threading
 import time
 
 from ..combat_audio import CombatAudioEngine
-from ..compass_align_assist import CAPTURE_CONE_DEG, CompassAlignAssist
+from ..compass_align_assist import CAPTURE_CONE_DEG, NOSE_HELP, STEER_TO_JUMPS, CompassAlignAssist
 from ..enhanced_beacon import format_turn_directive
 from ..environment import bindings_unchanged, read_bindings
 from ..i18n import pick, t
 from ..spatial_beacon import SpatialCompassBeacon
 from ..star_avoidance import format_star_evasion_callout
+from ..stick_input import SteeringSticks
 from ..ui import UIProvider
 from ..windows import InputGuard, foreground_pid
+from .radar_compass import in_hyperspace
+
+DETOUR_JUST_SAID_S = 4.0  # our own choice: the same direction is not said twice at an arrival
 
 
 class AssistsMixin:
@@ -82,6 +86,20 @@ class AssistsMixin:
         if obs is None:
             return False, 0
         return obs.gate.human_input_state()
+
+    def _steering_probe(self) -> tuple[bool, int]:
+        """Like ``_human_input_probe``, and it also notices the stick or controller that turns the ship."""
+        held, last_ns = self._human_input_probe()
+        bindings, sticks = getattr(self, '_steering_sticks', (None, None))
+        if sticks is None or bindings is not self.bindings:
+            executable = (getattr(self, 'install', None) or {}).get('executable')
+            sticks = SteeringSticks.from_bindings(
+                self.bindings, Path(executable).parent if isinstance(executable, str) else None,
+                clock_ns=self.input_observer.gate.clock_ns if self.input_observer is not None else time.perf_counter_ns,
+            )
+            self._steering_sticks = (self.bindings, sticks)
+        stick_held, stick_ns = sticks.state()
+        return held or stick_held, max(last_ns, stick_ns)
 
     def _flight_input_probe(self) -> tuple[bool, int]:
         obs = self.input_observer
@@ -218,13 +236,17 @@ class AssistsMixin:
                 activated = self._activate_seamless_beacon()
                 sol = getattr(self, '_latest_enhanced_solution', None)
                 if activated and sol is not None and sol.detour_active and sol.guided_snapshot is not None:
-                    dir_txt = format_turn_directive(
+                    self._drain_enhanced_speech()
+                    said = time.monotonic() - getattr(self, '_detour_said_at', -1e9) < DETOUR_JUST_SAID_S
+                    # With the beacon switched on just now nobody has announced the way around yet.
+                    text = '' if said else format_turn_directive(
                         sol.guided_snapshot,
                         detour_active=True,
                         detour_kind=sol.detour_kind,
                         concise=True,
+                        announce=True,
+                        has_goal=bool(getattr(getattr(self, '_latest_raw_compass_snap', None), 'active', False)),
                     )
-                    text = t('감속 완료, {direction}', 'Dethrottled, {direction}', direction=dir_txt)
                 elif activated:
                     text = pick('감속 완료, 3D 비콘 활성', 'Dethrottled, 3D beacon active')
                 else:
@@ -262,9 +284,10 @@ class AssistsMixin:
                     )
             else:
                 text = pick('안전 구역 정지 완료', 'Clear of star, stopped safely')
-            self.deliver([self.engine.make_message(
-                text, prio, f'flight:post_jump_avoidance_complete:{time.monotonic_ns()}', scope='status',
-            )])
+            if text:
+                self.deliver([self.engine.make_message(
+                    text, prio, f'flight:post_jump_avoidance_complete:{time.monotonic_ns()}', scope='status',
+                )])
             self.record('system', 'post_jump_avoidance_completed', {'outcome': outcome, 'text': text})
         while not self.stop.is_set() and not self._post_jump_abort_queue.empty():
             try:
@@ -291,6 +314,8 @@ class AssistsMixin:
             return
         if getattr(self, '_latest_enhanced_solution', None) is not None:
             return
+        if in_hyperspace(self):
+            return  # the compass spins in hyperspace
         last_mode = getattr(self, '_last_beacon_mode_decision', None)
         if last_mode is not None and getattr(last_mode, 'suppress_nav_whispers', False):
             return
@@ -322,7 +347,7 @@ class AssistsMixin:
             self._last_whispered_input_ns = last_human_ns
             return
         # Inside the magnetic auto-centering cone, let smooth auto-align finish silently into the chime.
-        if snap.in_front and snap.off_axis_deg <= CAPTURE_CONE_DEG:
+        if NOSE_HELP and snap.in_front and snap.off_axis_deg <= CAPTURE_CONE_DEG:
             self._last_whispered_input_ns = last_human_ns
             return
         from native.scaleform.hud.compass_math import format_compass_direction
@@ -335,6 +360,36 @@ class AssistsMixin:
         self._last_whisper_mono = now_m
         msg = self.engine.make_message(text, 45, f'hud:compass_whisper:{time.monotonic_ns()}', scope='flight_guidance')
         self.deliver([msg])
+
+    def _switch_beacon_on_by_default(self) -> None:
+        """Have the beacon on from the first moment in flight, as the fork's owner asked (2026-12-23).
+
+        Once per session, so that Left Alt+C still switches it off for the rest of it.
+        """
+        if getattr(self, '_beacon_default_done', False) or not isinstance(self.provider, UIProvider):
+            return
+        if (
+            not self._is_in_game_cockpit()
+            or self._read_valid_state('context.vehicle') != 'ship'
+            or self._read_valid_state('vehicle.docked') is not False
+        ):
+            return
+        self._beacon_default_done = True
+        if self._manual_beacon_enabled:
+            return
+        self._ensure_beacon_and_align()
+        if not self.spatial_beacon.enabled:
+            self.spatial_beacon.set_enabled(True)
+        if not self.spatial_beacon.enabled or self.spatial_beacon.status().get('backend_error'):
+            return
+        self._manual_beacon_enabled = True
+        if self.combat_audio is not None:
+            self.combat_audio.set_enabled(True)
+        self.compass_align.set_enabled(self._read_valid_state('warning.interdicted') is not True)
+        self.provider.set_compass_streaming(True, callback=self._on_compass_sample)
+        self._last_dashboard_sync_key = None
+        self._sync_dashboard_context()
+        self.record('system', 'spatial_beacon_default', {'enabled': True})
 
     def _ensure_beacon_and_align(self) -> None:
         if self.spatial_beacon is None:
@@ -351,10 +406,12 @@ class AssistsMixin:
             )
             self.compass_align = CompassAlignAssist(
                 key_sender=self._send_align_key,
-                human_input_probe=self._human_input_probe,
+                human_input_probe=self._steering_probe,
                 on_escape_aligned=self._on_escape_aligned,
                 bindings=self.bindings,
                 clock_ns=align_clock,
+                steer_to_jumps=STEER_TO_JUMPS,
+                nose_help=NOSE_HELP,
             )
         else:
             self.compass_align.set_bindings(self.bindings)

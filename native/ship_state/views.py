@@ -40,9 +40,16 @@ class ShipFuelView:
         return max(0.0, min(100.0, (self.main_current / self.main_capacity) * 100.0))
 
 
+HEAT_RATIO_AT_100_PERCENT = 1.5
+
+
 @dataclass(frozen=True)
 class ShipHeatView:
-    """Live 1-hop ``VesselHeatComponent`` + ``HeatManager`` thermal state."""
+    """Live 1-hop ``VesselHeatComponent`` + ``HeatManager`` thermal state.
+
+    ``heat_ratio`` is the ship's own number, which is 1.5 when the cockpit shows 100 percent and the game
+    reports overheating. Measured from 27 to 113 percent on 2026-12-23. ``heat_percent`` is on the cockpit's scale.
+    """
 
     heat_ratio: float
     thermal_energy: float | None = None
@@ -50,11 +57,11 @@ class ShipHeatView:
 
     @property
     def heat_percent(self) -> float:
-        return self.heat_ratio * 100.0
+        return self.heat_ratio / HEAT_RATIO_AT_100_PERCENT * 100.0
 
     @property
     def overheating(self) -> bool:
-        return self.heat_ratio >= 1.0
+        return self.heat_ratio >= HEAT_RATIO_AT_100_PERCENT
 
 
 @dataclass(frozen=True)
@@ -119,6 +126,8 @@ class ShipEngineView:
     speed_m_s: float
     throttle_ratio: float | None = None
     speed_ratio: float | None = None
+    full_speed_m_s: float | None = None  # top speed with full engine power, without boost
+    turning_deg_s: float | None = None  # pitch, turn and roll together
 
     @property
     def speed_c(self) -> float | None:
@@ -135,7 +144,8 @@ class ShipAssistView:
     docking_computer_phase: int = 0
     auto_dock_enabled: bool = False
     auto_launch_enabled: bool = False
-    supercruise_assist_active: bool = False
+    supercruise_assist_active: bool = False  # switched on for a destination, also while it waits and does not fly
+    supercruise_assist_target: int | None = None  # that destination's number, -1 for none, None if it was not read
     night_vision_enabled: bool = False
     is_being_scanned: bool = False
     has_target: bool = False
@@ -143,6 +153,20 @@ class ShipAssistView:
     has_subtarget: bool = False
     has_native_altitude: bool = False
     native_altitude_m: float | None = None
+
+
+@dataclass(frozen=True)
+class NearBodyView:
+    """The star or planet that slows the ship down in supercruise. Without a distance there is none."""
+
+    captured_mono: float = 0.0
+    name: str = ''
+    distance_m: float | None = None  # to its centre
+    radius_m: float | None = None
+    is_planet: bool = False  # or a moon
+    is_star: bool = False
+    same_place: bool = False  # the ship's place is measured from this body too, so the scanner shows the same one
+    direction: tuple[float, float, float] | None = None  # to it, as right, forward and up of the ship
 
 
 @dataclass(frozen=True)
@@ -389,6 +413,7 @@ class ShipStateSnapshot:
     defence: ShipDefenceView | None = None
     identity: ShipIdentityView | None = None
     nav_target: ShipNavTargetView | None = None
+    near_body: NearBodyView | None = None
     ship_computer: ShipComputerView | None = None
     active_components: tuple[str, ...] = ()
 
@@ -409,13 +434,12 @@ class ShipStateSnapshot:
     @property
     def best_speed_m_s(self) -> float | None:
         base_speed: float | None = None
-        if self.engine is not None and self.engine.speed_m_s > 0.0:
-            if self.engine.speed_c is not None or self.physics is None or self.physics.speed_m_s <= 0.5:
-                base_speed = self.engine.speed_m_s
-        if base_speed is None and self.physics is not None:
-            base_speed = self.physics.speed_m_s
-        if base_speed is None and self.engine is not None:
+        # The engine's speed matched the cockpit gauge in every sample on 2026-12-23. The ship body kept an
+        # old speed for minutes, so it is only a last resort.
+        if self.engine is not None:
             base_speed = self.engine.speed_m_s
+        elif self.physics is not None:
+            base_speed = self.physics.speed_m_s
         if (
             self.nav_target is not None
             and self.nav_target.cruise_approach_active

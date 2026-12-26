@@ -270,6 +270,7 @@ class SessionBootstrapMixin:
             and is_native_data_flow_build_supported(build_id)
         )
         jdir = journal_directory()
+        self._status_json_path = jdir / 'Status.json'
         if getattr(self, 'eddn_contributor', None) is not None:
             try:
                 self.eddn_contributor.close()
@@ -353,6 +354,7 @@ class SessionBootstrapMixin:
         self._escape_align_is_jump = False
         self._escape_probe_active = False
         self._manual_beacon_enabled = False
+        self._beacon_default_done = False
         self._scoop_auto_beacon_active = False
         self._scoop_auto_suppressed = False
         self._latest_radar_target_pos: tuple[float, float, float] | None = None

@@ -40,6 +40,9 @@ from .views import (
     _format_life_support_mmss,
 )
 
+# Our own choice: after this many seconds of failed reads, the drop values no longer count as current.
+STALE_DROP_VALUES_S = 2.0
+
 
 class ShipStateHub(ShipTelemetryReaderMixin, CockpitTelemetryMixin):
     """Single read-only coordinator for native ship entity components and flight bridges."""
@@ -53,6 +56,7 @@ class ShipStateHub(ShipTelemetryReaderMixin, CockpitTelemetryMixin):
         self._player_ship_entity: int = 0
         self._comp_slot_cache: dict[str, tuple[int, int]] = {}
         self._nav_target_meta_cache: tuple[int, int, int, int, float | None] | None = None
+        self._nav_target_mono = float('-inf')
         self._ship_computer_messages: deque[str] = deque(maxlen=_SHIP_COMPUTER_HISTORY_MAX)
         self._native_sc_alerts: dict[str, Any] | None = None
         self._native_sc_alerts_mono: float = 0.0
@@ -170,6 +174,7 @@ class ShipStateHub(ShipTelemetryReaderMixin, CockpitTelemetryMixin):
             defence=updates['defence'] if 'defence' in updates else prev.defence,
             identity=updates['identity'] if 'identity' in updates else prev.identity,
             nav_target=updates['nav_target'] if 'nav_target' in updates else prev.nav_target,
+            near_body=updates['near_body'] if 'near_body' in updates else prev.near_body,
             ship_computer=updates['ship_computer'] if 'ship_computer' in updates else prev.ship_computer,
             active_components=updates.get('active_components', prev.active_components),
         )
@@ -497,6 +502,8 @@ class ShipStateHub(ShipTelemetryReaderMixin, CockpitTelemetryMixin):
                 if not isinstance(end_res, dict) or end_res.get('validated', True) is True:
                     updates.update(pkt_updates)
                     pkt_committed = True
+                    if 'nav_target' in pkt_updates:
+                        self._nav_target_mono = updates['captured_mono']
             except (PacketAnchorChanged, NativeReadError, ValueError, KeyError, struct.error):
                 pass
             finally:
@@ -513,6 +520,20 @@ class ShipStateHub(ShipTelemetryReaderMixin, CockpitTelemetryMixin):
                             discard()
                         except Exception:
                             pass
+
+            nav = self._latest.nav_target if self._latest is not None else None
+            if (
+                include_telemetry
+                and not pkt_committed
+                and nav is not None
+                and nav.cruise_approach_active
+                and updates['captured_mono'] - self._nav_target_mono > STALE_DROP_VALUES_S
+            ):
+                updates['nav_target'] = replace(
+                    nav, cruise_approach_active=False, safe_disengage_ready=False, target_closing_or_aligned=False,
+                    cruise_dist_m=None, cruise_dist_min_m=None, cruise_dist_max_m=None,
+                    cruise_speed_m_s=None, cruise_speed_max_m_s=None,
+                )
 
         if include_collision:
             coll = read_collision_spatial(

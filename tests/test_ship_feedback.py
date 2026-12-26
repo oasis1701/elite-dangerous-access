@@ -131,9 +131,9 @@ class ShipFeedbackTests(unittest.TestCase):
             'StationName': 'Coelho Station',
         })
         denied_msgs = self.engine.consume(denied_obs)
-        self.assertEqual([m.text for m in denied_msgs], ['도킹 거부, Distance'])
+        self.assertEqual([m.text for m in denied_msgs], ['도킹 거부, 거리가 너무 멂, 7.5km 이내로 접근'])
 
-        # $STATION_docking_denied ReceiveText is NOT suppressed and speaks Message_Localised directly!
+        # $STATION_docking_denied_ ReceiveText is NOT suppressed and speaks Message_Localised directly!
         self.now += timedelta(seconds=1)
         denied_comms = self._emit('journal', 'ReceiveText', {
             'event': 'ReceiveText', 'timestamp': self.now.isoformat(),
@@ -141,6 +141,15 @@ class ShipFeedbackTests(unittest.TestCase):
             'Message_Localised': 'Docking request denied. Move closer to the station.', 'Channel': 'npc',
         })
         self.assertEqual([m.text for m in denied_comms], ['Coelho Station: Docking request denied. Move closer to the station.'])
+
+        # The bare denial only repeats the DockingDenied event, so it stays silent, with or without a sender.
+        for sender in ({'From': 'Schouten Hope'}, {'From': ''}, {}):
+            self.now += timedelta(seconds=1)
+            self.assertEqual([m.text for m in self._emit('journal', 'ReceiveText', {
+                'event': 'ReceiveText', 'timestamp': self.now.isoformat(), **sender,
+                'Message': '$STATION_docking_denied;',
+                'Message_Localised': 'Docking request denied.', 'Channel': 'npc',
+            })], [])
 
         # Benign $STATION_docking_granted and $STATION_docking_requested stay suppressed in normal mode.
         self.now += timedelta(seconds=1)
@@ -1283,13 +1292,13 @@ class ShipFeedbackTests(unittest.TestCase):
                 'ko',
                 '경로 설정 완료, 목적지 성계 Matet, 2회 점프, 다음 경유지 Tarnkappe',
                 '경로 설정 완료, 목적지 성계 Sharur, 1회 점프',
-                '항로가 해제되었습니다',
+                '설정된 항로가 해제되었습니다',
             ),
             (
                 'en',
                 'Route plotted to star system Matet, 2 jumps, Next hop Tarnkappe',
                 'Route plotted to star system Sharur, 1 jump',
-                'Route cleared',
+                'Plotted route cleared',
             ),
         ):
             with self.subTest(lang=lang), use_language(lang):

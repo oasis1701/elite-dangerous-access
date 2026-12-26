@@ -463,6 +463,7 @@ class SpeechDeliveryMixin:
         self._pja_native_trigger_ts_ns = 0
         self._pending_fsd_jump_arrival = None
         self._current_ship_name = None
+        self._forget_supercruise_left()
         self._docking_computer_active = False
         self._near_body_for_escape = False
         self._fsd_charge_started_mono = None
@@ -471,6 +472,7 @@ class SpeechDeliveryMixin:
         self._escape_align_is_jump = False
         self._escape_probe_active = False
         self._manual_beacon_enabled = False
+        self._beacon_default_done = False
         self._scoop_auto_beacon_active = False
         self._scoop_auto_suppressed = False
         self._latest_radar_target_pos: tuple[float, float, float] | None = None
@@ -550,6 +552,9 @@ class SpeechDeliveryMixin:
                 pass
             self.compass_align = None
         self._drain_queue(self._escape_aligned_queue)
+        close_fss = getattr(self, '_close_fss', None)
+        if callable(close_fss):
+            close_fss()
         if self.docking_beacon is not None:
             try:
                 self.docking_beacon.close()

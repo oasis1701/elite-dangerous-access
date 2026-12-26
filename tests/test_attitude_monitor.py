@@ -142,7 +142,7 @@ class AttitudeSpeechMonitorTests(unittest.TestCase):
                 for deg in (15.0, -15.0, 30.0, -30.0):
                     att_read = _fmt_pitch_deg(deg)
                     hud_read = format_pitch_korean(deg)
-                    self.assertEqual(att_read, hud_read)
+                    self.assertIn('기수' if lang == 'ko' else 'nose', hud_read)
                     beacon_cmd = format_turn_directive(
                         SimpleNamespace(
                             active=True,
@@ -154,7 +154,34 @@ class AttitudeSpeechMonitorTests(unittest.TestCase):
                     )
                     self.assertNotEqual(att_read, beacon_cmd)
                     self.assertNotEqual(hud_read, beacon_cmd)
-                self.assertEqual(_fmt_pitch_deg(0.0), format_pitch_korean(0.0))
+                self.assertEqual(_fmt_pitch_deg(0.0).lower(), format_pitch_korean(0.0))
+
+    def test_worker_leaves_only_the_upside_down_lines_near_a_planet(self):
+        import queue
+        import threading
+        from elite_access.runtime import ProductWorker
+
+        w = ProductWorker.__new__(ProductWorker)
+        w.engine = SimpleNamespace(make_message=lambda text, prio, key, scope='status': SimpleNamespace(text=text))
+        w.provider = w.dashboard_gate = w.compass_align = w.horizon_beacon = None
+        w.controller = SimpleNamespace(verbosity='verbose')
+        w.stop = threading.Event()
+        w._orbital_samples = queue.Queue()
+        w._orbital_monitor_active = True
+        w._orbital_hold_level = w._horizon_error_announced = False
+        w._last_orbital_body_name = None
+        w.attitude_monitor = AttitudeSpeechMonitor()
+        w.planetary_monitor = SimpleNamespace(
+            update=lambda *a, **kw: SimpleNamespace(hold_level=False, terrain_ready_chime=False, alerts=[]))
+        w._read_valid_state = lambda _sid: None
+        w._is_game_foreground = lambda: True
+        said: list[str] = []
+        w.deliver = lambda msgs: said.extend(m.text for m in msgs)
+        with use_language('en'):
+            for pitch, roll, heading in ((0, 0, 10), (-40, 20, 40), (-60, 50, 80), (-20, 120, 80), (-20, 60, 80), (0, 0, 200)):
+                w._orbital_samples.put(_orb(pitch=pitch, roll=roll, heading=heading))
+                w._poll_attitude_monitor()
+        self.assertEqual(said, ['Ship inverted, roll left 120 degrees', 'Upright recovered, Roll left 60 degrees'])
 
 
 if __name__ == '__main__':

@@ -4,17 +4,22 @@ import math
 import struct
 import unittest
 
+from native.gunsight_bridge import GunsightNode, classify_gunsight_nodes
 from native.menu_watch_probe import PacketAnchorChanged
-from native.radar_bridge import RadarBridgeCache
+from native.radar_bridge import RadarBlip, RadarBridgeCache, RadarSnapshot
+from native.radar_fusion import affiliation_from_standing, contact_affiliations, enrich_radar_snapshot_with_sensors
 from native.sensor_bridge import (
     _MAX_NON_ENTITY_XFORM_CACHE,
     _NON_ENTITY_XFORM_TTL_S,
+    SensorContact,
+    SensorSnapshot,
     _record_non_entity_ptr,
     _sync_non_entity_cache,
     read_sensor_snapshot,
 )
 from native.sensor_recipes import KNOWN_SENSOR_RECIPES_BY_BUILD
 
+UNIDENTIFIED = 3.4028234663852886e38
 BUILD_ID = 'ed5a8f8cd10f9a80d3bda5badd7ba1d4fcfc15996c8c7e018852cb170e264b63'
 RECIPE = KNOWN_SENSOR_RECIPES_BY_BUILD[BUILD_ID]
 MB = 0x7FF600000000
@@ -132,9 +137,10 @@ class _StrictSensorSession:
 
 
 class _MemoryBuilder:
-    def __init__(self) -> None:
+    def __init__(self, recipe: dict[str, int] | None = None) -> None:
+        self.recipe = recipe or RECIPE
         self.mem: dict[int, bytes] = {}
-        self.mod_mem: dict[int, bytes] = {RECIPE['xform_type_id_rva']: struct.pack('<I', 162)}
+        self.mod_mem: dict[int, bytes] = {self.recipe['xform_type_id_rva']: struct.pack('<I', 162)}
         self._alloc = 0x20100000
 
     def write(self, addr: int, data: bytes) -> None:
@@ -153,20 +159,20 @@ class _MemoryBuilder:
         own_vel: tuple[float, float, float] = (0.0, 0.0, 50.0),
     ) -> tuple[int, int, int, int]:
         ss_base = 0x20000000
-        robj_addr = ss_base + RECIPE['radar_obj_to_sensor_offset']
+        robj_addr = ss_base + self.recipe['radar_obj_to_sensor_offset']
         buckets_addr = 0x20010000
         own_xf = 0x20020000
         targ_if = 0x20030000
 
-        self.write(ss_base, struct.pack('<Q', MB + RECIPE['sensor_vtable_rva']))
-        self.write(ss_base + RECIPE['contacts_hash_offset'], struct.pack('<2Q', buckets_addr, num_buckets))
-        self.write(ss_base + RECIPE['own_xform_offset'], struct.pack('<Q', own_xf))
-        self.write(ss_base + RECIPE['targeting_offset'], struct.pack('<Q', targ_if))
+        self.write(ss_base, struct.pack('<Q', MB + self.recipe['sensor_vtable_rva']))
+        self.write(ss_base + self.recipe['contacts_hash_offset'], struct.pack('<2Q', buckets_addr, num_buckets))
+        self.write(ss_base + self.recipe['own_xform_offset'], struct.pack('<Q', own_xf))
+        self.write(ss_base + self.recipe['targeting_offset'], struct.pack('<Q', targ_if))
 
-        self.write(own_xf, struct.pack('<Q', MB + RECIPE['xform_dynamic_vtable_rva']))
+        self.write(own_xf, struct.pack('<Q', MB + self.recipe['xform_dynamic_vtable_rva']))
         self.write(own_xf + 0x410, b'\x01')
         self.write(own_xf + 0x188, struct.pack('<4f4f4f4f', 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1))
-        self.write(own_xf + RECIPE['xform_dyn_vel_offset'], struct.pack('<3f', *own_vel))
+        self.write(own_xf + self.recipe['xform_dyn_vel_offset'], struct.pack('<3f', *own_vel))
 
         for bi in range(num_buckets):
             self.write(buckets_addr + bi * 8, struct.pack('<Q', buckets_addr + bi * 8))
@@ -182,6 +188,7 @@ class _MemoryBuilder:
         pos: tuple[float, float, float],
         vel: tuple[float, float, float],
         flags: int = 0x81,
+        standing: float = 0.0,
     ) -> tuple[int, int, int]:
         node = self.alloc()
         handle = self.alloc()
@@ -194,17 +201,17 @@ class _MemoryBuilder:
         baddr = buckets_addr + bucket_idx * 8
         prev_head = struct.unpack('<Q', _raw_mem_read(self.mem, baddr, 8))[0]
         self.write(baddr, struct.pack('<Q', node))
-        self.write(node, struct.pack('<QQIfII', prev_head, handle, 0, dist_m, 0, flags))
-        self.write(handle + RECIPE['entity_handle_ent_offset'], struct.pack('<Q', ent_base + RECIPE['entity_interface_to_base_offset']))
-        self.write(ent_base, struct.pack('<QQQ', MB + RECIPE['entity_vtable_rva'], 0, schema))
-        self.write(ent_base + 0x10, struct.pack('<QQ', schema, comp_arr))
+        self.write(node, struct.pack('<QQIffI', prev_head, handle, 0, dist_m, standing, flags))
+        self.write(handle + self.recipe['entity_handle_ent_offset'], struct.pack('<Q', ent_base + self.recipe['entity_interface_to_base_offset']))
+        self.write(ent_base, struct.pack('<Q', MB + self.recipe['entity_vtable_rva']))
+        self.write(ent_base + self.recipe.get('entity_schema_offset', 0x10), struct.pack('<QQ', schema, comp_arr))
         self.write(schema + 0x30, struct.pack('<Q', slot_map))
         self.write(slot_map + 162 * 16, struct.pack('<Q', 2))
         self.write(comp_arr + 2 * 8, struct.pack('<Q', xf))
-        self.write(xf, struct.pack('<Q', MB + RECIPE['xform_dynamic_vtable_rva']))
+        self.write(xf, struct.pack('<Q', MB + self.recipe['xform_dynamic_vtable_rva']))
         self.write(xf + 0x410, b'\x01')
         self.write(xf + 0x188, struct.pack('<4f4f4f4f', 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, pos[0], pos[1], pos[2], 1))
-        self.write(xf + RECIPE['xform_dyn_vel_offset'], struct.pack('<3f', *vel))
+        self.write(xf + self.recipe['xform_dyn_vel_offset'], struct.pack('<3f', *vel))
         return handle, ent_base, xf
 
     def add_non_entity_contact(
@@ -224,12 +231,12 @@ class _MemoryBuilder:
         prev_head = struct.unpack('<Q', _raw_mem_read(self.mem, baddr, 8))[0]
         self.write(baddr, struct.pack('<Q', node))
         self.write(node, struct.pack('<QQIfII', prev_head, handle, 0, dist_m, 0, flags))
-        self.write(handle + RECIPE['entity_handle_ent_offset'], struct.pack('<Q', ent_bad + RECIPE['entity_interface_to_base_offset']))
+        self.write(handle + self.recipe['entity_handle_ent_offset'], struct.pack('<Q', ent_bad + self.recipe['entity_interface_to_base_offset']))
         self.write(ent_bad, struct.pack('<Q', MB + bad_vtable_rva))
         return handle, ent_bad
 
     def add_gunsight_lead(self, *, target_pos: tuple[float, float, float], lead_pos: tuple[float, float, float]) -> None:
-        pool_rva = RECIPE['gunsight_pool_rva']
+        pool_rva = self.recipe['gunsight_pool_rva']
         slab = self.alloc(0x2000)
         stride = 0x400
         slab_sz = 0x80 + stride * 2
@@ -240,13 +247,13 @@ class _MemoryBuilder:
         self.mod_mem[pool_rva] = bytes(hdr)
 
         gs_addr = slab + 0x80 + stride
-        self.write(gs_addr, struct.pack('<Q', MB + RECIPE['gunsight_vtable_rva']))
+        self.write(gs_addr, struct.pack('<Q', MB + self.recipe['gunsight_vtable_rva']))
 
         root_nd = self.alloc()
         lead_nd = self.alloc()
         tgt_nd = self.alloc()
-        sentinel = gs_addr + RECIPE['gunsight_tree_root_offset']
-        self.write(gs_addr + RECIPE['gunsight_tree_count_offset'], struct.pack('<2Q', 3, root_nd))
+        sentinel = gs_addr + self.recipe['gunsight_tree_root_offset']
+        self.write(gs_addr + self.recipe['gunsight_tree_count_offset'], struct.pack('<2Q', 3, root_nd))
 
         def write_node(addr: int, lp: int, rp: int, wid: int, act: int, vis: int, s0: float, pos: tuple[float, float, float]) -> None:
             buf = bytearray(0x58)
@@ -262,6 +269,203 @@ class _MemoryBuilder:
         write_node(root_nd, lead_nd, tgt_nd, 1, 0, 0, 0.375, (0.0, 0.0, 100.0))
         write_node(lead_nd, sentinel, sentinel, 101, 1, 1, 0.0938, lead_pos)
         write_node(tgt_nd, sentinel, sentinel, 0, 1, 1, 0.375, target_pos)
+
+
+class CurrentBuildLayoutTests(unittest.TestCase):
+    def test_game_4502_reads_distance_lock_speed_and_lead(self) -> None:
+        # Offsets found live on 2026-12-23. The old ones made every read return None without a word.
+        build = 'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae'
+        recipe = KNOWN_SENSOR_RECIPES_BY_BUILD[build]
+        self.assertEqual(
+            [recipe[k] for k in ('radar_obj_to_sensor_offset', 'own_xform_offset', 'targeting_offset',
+                                 'targeting_handle1_offset', 'entity_interface_to_base_offset', 'entity_schema_offset')],
+            [0x7A0, 0x3D8, 0x468, 0x2F0, 0x28, 0x8],
+        )
+        mb = _MemoryBuilder(recipe)
+        robj, buckets, targ_if, _n = mb.build_sensor_system()
+        handle, _ent, _xf = mb.add_dynamic_ship(buckets, 3, dist_m=2400.0, pos=(0.0, 0.0, 2400.0), vel=(150.0, 0.0, 0.0))
+        mb.write(targ_if + recipe['targeting_mode_offset'], struct.pack('<I', 1))
+        mb.write(targ_if + recipe['targeting_handle1_offset'], struct.pack('<Q', handle))
+        mb.add_gunsight_lead(target_pos=(0.0, 0.0, 2400.0), lead_pos=(180.0, 0.0, 2390.0))
+        snap = read_sensor_snapshot(_StrictSensorSession(mb.mem, mb.mod_mem), radar_obj_addr=robj, build_id=build)
+        assert snap is not None
+        self.assertEqual(len(snap.contacts), 1)
+        self.assertTrue(snap.contacts[0].is_locked)
+        self.assertAlmostEqual(snap.contacts[0].distance_m, 2400.0, delta=0.5)
+        self.assertAlmostEqual(snap.contacts[0].speed_mps or 0.0, 150.0, delta=0.5)
+        self.assertAlmostEqual(snap.contacts[0].aspect_deg or 0.0, 90.0, delta=0.5)  # it crosses ahead
+        self.assertGreater((snap.lead_unit_xyz or (0.0, 0.0, 0.0))[0], 0.05)
+        self.assertFalse(snap.gimbal_tracking)
+
+
+class SupercruiseTests(unittest.TestCase):
+    def test_far_ships_are_kept_apart_with_their_direction(self) -> None:
+        build = 'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae'
+        mb = _MemoryBuilder(KNOWN_SENSOR_RECIPES_BY_BUILD[build])
+        robj, buckets, _targ, _n = mb.build_sensor_system()
+        far, _ent, _xf = mb.add_dynamic_ship(buckets, 3, dist_m=5.0e9, pos=(3.0e9, 0.0, -4.0e9), vel=(1.8e9, 0.0, 0.0), standing=UNIDENTIFIED)
+        near, _ent, _xf = mb.add_dynamic_ship(buckets, 5, dist_m=2400.0, pos=(0.0, 0.0, 2400.0), vel=(0.0, 0.0, 0.0))
+        snap = read_sensor_snapshot(_StrictSensorSession(mb.mem, mb.mod_mem), radar_obj_addr=robj, build_id=build)
+        assert snap is not None
+        self.assertEqual([c.handle_obj for c in snap.contacts], [near])  # all that the rest of the mod sees
+        self.assertEqual([c.handle_obj for c in snap.far_contacts], [far])
+        self.assertAlmostEqual(snap.far_contacts[0].distance_m / 5.0e9, 1.0, places=3)
+        self.assertEqual([round(v, 3) for v in snap.far_contacts[0].unit_xyz or ()], [0.6, 0.0, -0.8])
+        self.assertEqual(contact_affiliations(RadarSnapshot(visible=True), snap), {near: 'neutral_orange', far: 'unresolved'})
+
+
+class FriendOrFoe(unittest.TestCase):
+    """The game keeps a number for how each ship stands towards us. The colour of a mark is only a guess, because marks fade."""
+
+    UNKNOWN = 3.4028234663852886e38
+
+    def look(self, build, standing, flags=0x81):
+        recipe = KNOWN_SENSOR_RECIPES_BY_BUILD[build]
+        mb = _MemoryBuilder(recipe)
+        robj, buckets, _t, _n = mb.build_sensor_system()
+        mb.add_dynamic_ship(buckets, 3, dist_m=2400.0, pos=(0.0, 0.0, 2400.0), vel=(0.0, 0.0, 0.0), standing=standing, flags=flags)
+        return read_sensor_snapshot(_StrictSensorSession(mb.mem, mb.mod_mem), radar_obj_addr=robj, build_id=build)
+
+    def test_read_for_ships_of_game_4502_only(self):
+        build = 'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae'
+        self.assertEqual(self.look(build, -100.0).contacts[0].standing, -100.0)
+        self.assertIsNone(self.look(build, -100.0, flags=0x10).contacts[0].standing)
+        self.assertIsNone(self.look(BUILD_ID, -100.0).contacts[0].standing)
+
+    def test_the_lines_the_game_draws(self):
+        for standing, said in ((-90.0, 'hostile_red'), (-89.0, 'neutral_orange'), (0.0, 'neutral_orange'), (27.1, 'ally_green'), (self.UNKNOWN, 'unresolved')):
+            with self.subTest(standing=standing):
+                self.assertEqual(affiliation_from_standing(standing), said)
+
+    def setUp(self):
+        self.red_since = {}
+
+    def fused(self, now, *ships):
+        """Each ship as the colour of its mark, its standing and whether its place was read. The marks are side by side."""
+        marks, contacts = [], []
+        for i, (colour, standing, placed) in enumerate(ships):
+            way = (0.1 * i, 0.0, 1.0)
+            if colour:
+                marks.append(RadarBlip(shape='cube', hollow=False, hardpoints=False, targeted=False, affiliation=colour, x=way[0], y=0.0, z=1.0,
+                                       rgba=(1.0, 0.0, 0.0, 1.0), distance_norm=1.0, clock=12, elevation='level'))
+            contacts.append(SensorContact(0x11110 + i * 16, 0x81, 4800.0 + i, False, True, standing=standing,
+                                          local_xyz_m=way if placed else None, unit_xyz=way if placed else None))
+        sensors = SensorSnapshot(1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, contacts=tuple(contacts))
+        out = enrich_radar_snapshot_with_sensors(RadarSnapshot(visible=True, blips=tuple(marks)), sensors, red_since=self.red_since, now=now)
+        listed = contact_affiliations(out, sensors)
+        return [b.affiliation for b in out.blips], [listed.get(c.handle_obj) for c in contacts]
+
+    def test_a_mark_that_passes_through_red_is_not_hostile(self):
+        # At the installation in Matet on 24 December 2026 a Viper was called hostile for one second.
+        self.assertEqual(self.fused(10.0, ('hostile_red', self.UNKNOWN, True)), (['neutral_orange'], ['unresolved']))
+        self.assertEqual(self.fused(14.0, ('hostile_red', 0.0, True)), (['neutral_orange'], ['neutral_orange']))
+
+    def test_a_mark_that_stays_red_or_blinks_red_is_hostile_whatever_the_number_says(self):
+        said = [self.fused(10.0 + t, (colour, 0.0, True))[0][0] for t, colour in (
+            (0, 'hostile_red'), (1, 'neutral_orange'), (1.5, 'hostile_red'), (2.5, 'neutral_orange'), (3.0, 'hostile_red'))]
+        self.assertEqual(said, ['neutral_orange'] * 4 + ['hostile_red'])
+        self.assertEqual(self.fused(60.0, ('hostile_red', 0.0, True))[0], ['neutral_orange'])  # red long ago says nothing about now
+
+    def test_a_red_mark_without_a_ship_has_to_stay_red_too(self):
+        lost = ('hostile_red', self.UNKNOWN, False)
+        self.assertEqual([self.fused(10.0 + t, lost)[0][0] for t in (0, 1, 2, 3)], ['neutral_orange'] * 3 + ['hostile_red'])
+
+    def test_a_hostile_ship_is_known_at_once(self):
+        self.assertEqual(self.fused(10.0, ('neutral_orange', -100.0, True)), (['hostile_red'], ['hostile_red']))
+
+    def test_the_red_mark_of_a_hostile_ship_without_a_place_is_not_taken_away(self):
+        self.assertEqual(self.fused(10.0, ('hostile_red', -100.0, False), (None, 0.0, True))[0], ['hostile_red'])
+
+    def test_everything_but_hostile_stays_as_the_colour_says(self):
+        for colour in ('armed_orange', 'wing_blue', 'ally_green', 'object_white', 'unresolved'):
+            for standing in (0.0, 27.1, self.UNKNOWN):
+                with self.subTest(colour=colour, standing=standing):
+                    self.assertEqual(self.fused(10.0, (colour, standing, True))[0], [colour])
+
+    def test_another_game_version_goes_by_the_colour_alone(self):
+        self.assertEqual(self.fused(10.0, ('hostile_red', None, True)), (['hostile_red'], ['hostile_red']))
+
+
+class AspectTests(unittest.TestCase):
+    def test_course_away_at_us_and_too_slow_to_tell(self) -> None:
+        for vel, expected in (((0.0, 0.0, 120.0), 0.0), ((0.0, 0.0, -120.0), 180.0), ((0.0, 0.0, 5.0), None)):
+            mb = _MemoryBuilder()
+            robj, buckets, _t, _n = mb.build_sensor_system(own_vel=(0.0, 0.0, 60.0))
+            mb.add_dynamic_ship(buckets, 3, dist_m=600.0, pos=(0.0, 0.0, 600.0), vel=vel)
+            snap = read_sensor_snapshot(_StrictSensorSession(mb.mem, mb.mod_mem), radar_obj_addr=robj, build_id=BUILD_ID)
+            assert snap is not None
+            aspect = snap.contacts[0].aspect_deg
+            if expected is None:
+                self.assertIsNone(aspect)
+            else:
+                self.assertAlmostEqual(aspect if aspect is not None else -1.0, expected, delta=0.1)
+
+
+class TargetSpeedTests(unittest.TestCase):
+    def test_the_target_is_handed_on_with_its_speed(self) -> None:
+        from native.radar_fusion import enrich_radar_snapshot_with_sensors
+        from native.radar_models import RadarSnapshot
+        from native.sensor_bridge import SensorContact, SensorSnapshot
+
+        def contact(handle, locked, speed):
+            return SensorContact(handle_obj=handle, flags=0x81, distance_m=600.0, is_locked=locked, is_dynamic=True, speed_mps=speed)
+
+        for locked, expected in ((True, (0x52, 101.0)), (False, (0, None))):
+            sensors = SensorSnapshot(sensor_addr=1, own_pos=(0.0, 0.0, 0.0), own_vel=(0.0, 0.0, 70.0), own_speed_mps=70.0,
+                                     contacts=(contact(0x51, False, 30.0), contact(0x52, locked, 101.0)))
+            got = enrich_radar_snapshot_with_sensors(RadarSnapshot(visible=True), sensors)
+            self.assertEqual((got.targeted_handle, got.targeted_speed_mps), expected)
+            self.assertEqual(got.own_speed_mps, 70.0)
+
+
+class GunFollowsTargetTests(unittest.TestCase):
+    def _look(self, target_deg: float, gun_deg: float, *, follows: bool, lead_deg: float | None = None):
+        def node(wid, deg, scale=0.0938, dist=600.0):
+            r = math.radians(deg)
+            return GunsightNode(wid, True, True, (0, 0), (scale, 1.0), dist, (math.sin(r), 0.0, math.cos(r)), abs(deg))
+        nodes = [node(0, target_deg, 0.375), node(19, 0.0, 0.1875), node(100, gun_deg)]
+        if lead_deg is not None:
+            nodes.append(node(101, lead_deg, dist=560.0))
+        if follows:
+            nodes.append(node(104, gun_deg))
+        r = math.radians(target_deg)
+        return classify_gunsight_nodes(
+            tuple(nodes), target_unit_xyz=(math.sin(r), 0.0, math.cos(r)), target_distance_m=600.0)
+
+    def test_states_recorded_in_a_training_fight(self) -> None:
+        # 00:41:06: 25 degrees off the nose with the gun turned onto the ship. These shots hit.
+        far = self._look(25.0, 28.5, follows=True, lead_deg=28.0)
+        self.assertTrue(far.gimbal_tracking and far.gimbal_locked and far.gimbal_seen)
+        self.assertFalse(self._look(1.0, 0.3, follows=False).gimbal_locked)
+        self.assertAlmostEqual(far.gimbal_miss_m or 0.0, 5.2, delta=0.1)
+        # Two guns at rest sway near the nose, close together but never on the same line.
+        resting = self._look(9.0, 0.3, follows=False, lead_deg=0.6)
+        self.assertFalse(resting.gimbal_tracking)
+        # At the end of a pass the gun is still locked on, however far it trails the ship.
+        self.assertTrue(self._look(62.0, 11.1, follows=True).gimbal_tracking)
+        # The ship crosses fast and the gun trails its aim point by 8 degrees, 84 m at 600 m.
+        late = self._look(17.5, 12.9, follows=True, lead_deg=20.9)
+        self.assertTrue(late.gimbal_tracking)
+        self.assertAlmostEqual(late.gimbal_miss_m or 0.0, 83.8, delta=0.5)
+        # 00:42:22: 12 degrees off, but the gun points straight ahead. 42 rounds, no hit.
+        idle = self._look(11.9, 0.1, follows=False, lead_deg=16.0)
+        self.assertFalse(idle.gimbal_tracking)
+        self.assertTrue(idle.gimbal_seen)
+
+    def test_a_gun_at_rest_is_known_when_the_target_is_near_the_nose(self) -> None:
+        # 2026-12-25 at 3.2 km: target 5.7 degrees off the nose, lead marker 8.2, gun 0.4. It counted as unreadable, and so the
+        # lock tone played for a gun that did not follow. 15 rounds missed.
+        for target, gun, lead in ((5.7, 0.4, 8.2), (4.8, 0.4, 7.2), (2.6, 1.0, 5.5), (5.0, 0.4, None)):
+            with self.subTest(target=target, lead=lead):
+                rest = self._look(target, gun, follows=False, lead_deg=lead)
+                self.assertTrue(rest.gimbal_seen)
+                self.assertFalse(rest.gimbal_tracking or rest.gimbal_locked)
+                if lead is None:
+                    self.assertIsNone(rest.lead_unit_xyz)  # a laser has no lead marker, and its sight is none
+
+    def test_no_gun_reticle_is_unknown_not_idle(self) -> None:
+        empty = classify_gunsight_nodes((), target_unit_xyz=(0.0, 0.0, 1.0), target_distance_m=600.0)
+        self.assertFalse(empty.gimbal_seen)
 
 
 class SensorBridgeRetryAndNegativeCacheTests(unittest.TestCase):

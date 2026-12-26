@@ -13,6 +13,8 @@ import re
 from typing import Any, Mapping
 
 from .accessibility import AccessibilityEngine, FOCUS, GUI_FOCUS, INFO
+from .approach_speed import TOO_FAST_S
+from .docking_reasons import docking_denied_reason
 from .i18n import format_credits, format_tons, is_korean, pick, plural_en, position_text, t
 from .protocol import SpeechMessage
 from .state_catalog import (
@@ -140,6 +142,12 @@ def _format_scalar_unit(num_str: str, unit: str | None) -> str:
     return f'{num_str} {unit}'
 
 
+def _must_slow_down(nav_target: Any) -> bool:
+    """Whether the ship will overshoot. It is above the drop speed for the whole trip, so that alone says nothing."""
+    seconds = getattr(nav_target, 'eta_seconds', None)
+    return bool(getattr(nav_target, 'speed_too_fast', False)) and seconds is not None and seconds <= TOO_FAST_S
+
+
 def _is_reverse_speed(raw_speed: Any, throttle_desired: Any) -> bool:
     if isinstance(raw_speed, str):
         s = raw_speed.strip()
@@ -264,23 +272,26 @@ def dashboard_help_text() -> str:
     return pick(
         '대시보드 도움말. 좌우 화살표, 범주 이동. 위아래 화살표, 항목 이동. '
         '엔터 또는 스페이스, 상세 읽기 또는 함선 제어 항목 전환 실행. '
-        '대시보드 밖 비행 중 즉시 읽기: 왼쪽 Alt+S 속도, 왼쪽 Alt+D 성계 안 목표 거리와 도달 시간, '
-        '왼쪽 Alt+H 보호막·선체·열, 왼쪽 Alt+V 한 줄 요약, 왼쪽 Alt+C 3D 나침반 비콘, '
+        '대시보드 밖 비행 중 즉시 읽기: 왼쪽 Alt+S 속도, 왼쪽 Alt+D 목적지 거리와 현재 속도 기준 시간 또는 다음 도약, '
+        '왼쪽 Alt+H 보호막·선체·열, 왼쪽 Alt+V 한 줄 요약, 왼쪽 Alt+C 3D 나침반 비콘, 왼쪽 Alt+Q 비콘을 표적과 목적지 사이에서 전환, '
         '왼쪽 Alt+G 목적지 각도, 왼쪽 Alt+R 다음 성계 도약 준비, 왼쪽 Alt+M 함선 컴퓨터 메시지, '
         '왼쪽 Alt+O 목표·튜토리얼 안내, 왼쪽 Alt+P 행성 자세·고도, 왼쪽 Alt+A 수평 유도음, '
-        '왼쪽 Alt+L 수동 도킹 패드 정렬, 왼쪽 Alt+T 전투 표적·무기 상태, 왼쪽 Alt+B 3D 레이더 주변 현황, '
+        '왼쪽 Alt+L 수동 도킹 패드 정렬, 왼쪽 Alt+T 표적·무기 상태, 왼쪽 Alt+B 3D 레이더 주변 현황, '
         '왼쪽 Alt+F 가까운 항성·연료 보충 상태, 왼쪽 Alt+E 적대 표적 방향·거리. '
+        '내비게이션 상세 정보 창에서는 왼쪽 Alt+아래/위 화살표로 다음/이전 줄을 읽습니다. '
         '바로 읽기: F 연료, S 보호막, H 선체와 열, P 전력 배분, G 함선 시스템 상태, '
         'T 표적, N 항법과 FSD, L 위치와 도킹, C 화물, M 임무, W 경고, R 최근 통신, A 좌표. '
         'ESC 또는 슬래시로 닫습니다.',
         'Dashboard help. Left and Right arrows switch categories. Up and Down arrows move between items. '
         'Enter or Space reads details or triggers a ship control item. '
-        'In-flight quick-reads outside the dashboard: Left Alt+S speed, Left Alt+D in-system target distance and ETA, '
-        'Left Alt+H shields, hull, and heat, Left Alt+V one-line summary, Left Alt+C 3D compass beacon, '
+        'In-flight quick-reads outside the dashboard: Left Alt+S speed, Left Alt+D destination distance and seconds at current speed, or next jump, '
+        'Left Alt+H shields, hull, and heat, Left Alt+V one-line summary, Left Alt+C 3D compass beacon, Left Alt+Q beacon between target and destination, '
         'Left Alt+G destination angle, Left Alt+R next star system jump readiness, Left Alt+M ship computer messages, '
         'Left Alt+O objectives and tutorial prompts, Left Alt+P planetary attitude and altitude, Left Alt+A horizon audio beacon, '
-        'Left Alt+L manual docking alignment, Left Alt+T combat target and weapons, Left Alt+B 3D radar summary, '
+        'Left Alt+L manual docking alignment, Left Alt+T target and weapons, Left Alt+B 3D radar summary, '
         'Left Alt+F nearest star and fuel-scoop status, Left Alt+E hostile contact bearing and distance. '
+        'In the Navigation list Details pop-up, Left Alt+Down and Left Alt+Up read the next and previous line. '
+        'On the Fire Groups tab they read a summary of your groups, and on the page of a mission they read the mission. '
         'Dashboard quick-read keys: F fuel, S shields, H hull and heat, P power distribution, G ship systems, '
         'T target, N navigation and FSD, L location and docking, C cargo, M missions, W warnings, '
         'R recent comms, A coordinates. Press Escape or slash to close.',
@@ -887,7 +898,8 @@ class ShipDashboard:
                 thr_desired = getattr(self._hud_snapshot, 'throttle_desired', None)
                 spd = format_speed_value(raw_speed, throttle_desired=thr_desired)
                 in_sc = _flag_true('flight.supercruise')
-                thr = format_throttle_value(thr_desired, supercruise=in_sc)
+                thr = format_throttle_value(
+                    thr_desired, supercruise=in_sc, top=getattr(self._hud_snapshot, 'throttle_top', None))
                 is_reverse = _is_reverse_speed(raw_speed, thr_desired)
                 spd_label = (spd if is_reverse else t('속도 {spd}', 'Speed {spd}', spd=spd)) if spd else None
                 hud_bits = [b for b in (spd_label, thr) if b]
@@ -1092,6 +1104,13 @@ class ShipDashboard:
                 by_id.get('vehicle.shields_up'),
                 bool_labels=(pick('켜짐', 'up'), pick('꺼짐', 'down')),
             )
+            shields_entry = by_id.get('vehicle.shields_up')
+            if self._entry_current(shields_entry) and state_entry_value(shields_entry) is False:
+                # While the shields are down, the percent is how far their restart has got, not their strength.
+                restarting = any(ch in '123456789' for ch in shield_val) and '%' in shield_val
+                shield_line = t('꺼짐, 재가동 중, {val}', 'down, restarting, {val}', val=shield_val) if restarting else shields_up_txt
+            else:
+                shield_line = t('{up} (연속 잔량 {val})', '{up} (strength {val})', up=shields_up_txt, val=shield_val)
             overheat_txt = self._status_text(
                 by_id.get('warning.overheating'),
                 bool_labels=(pick('발생', 'active'), pick('없음', 'none')),
@@ -1101,7 +1120,7 @@ class ShipDashboard:
                 DashboardItem(
                     'ship.shields',
                     pick('보호막', 'Shields'),
-                    t('{up} (연속 잔량 {val})', '{up} (strength {val})', up=shields_up_txt, val=shield_val),
+                    shield_line,
                 ),
                 DashboardItem(
                     'ship.hull',
@@ -1179,8 +1198,8 @@ class ShipDashboard:
             if pad_e and pad_e.status in {'current', 'last_known'} and pad_e.value is not None:
                 dock_text += t(', {pad}번 패드', ', pad {pad}', pad=pad_e.value)
             denied_e = by_id.get('docking.denied_reason')
-            if denied_e and denied_e.status in {'current', 'last_known'} and denied_e.value:
-                dock_text += t(', 사유 {reason}', ', reason {reason}', reason=denied_e.value)
+            if denied_e and denied_e.status in {'current', 'last_known'} and (reason := docking_denied_reason(denied_e.value)):
+                dock_text += t(', 사유 {reason}', ', reason {reason}', reason=reason)
             ship_state = self._ship_state_snapshot()
             ship_assist = getattr(ship_state, 'assist', None) if ship_state is not None else None
             has_native_alt = (
@@ -1221,7 +1240,7 @@ class ShipDashboard:
                 if nav_t is not None and getattr(nav_t, 'has_locked_target', False):
                     if getattr(nav_t, 'safe_disengage_ready', False):
                         dest_text = f"{dest_text}, {pick('안전 해제 가능', 'Safe disengage ready')}"
-                    elif getattr(nav_t, 'speed_too_fast', False):
+                    elif _must_slow_down(nav_t):
                         dest_text = f"{dest_text}, {pick('감속 필요', 'Slow down')}"
             elif nav_t is not None and getattr(nav_t, 'has_locked_target', False):
                 from native.ship_state import format_nav_distance
@@ -1232,7 +1251,7 @@ class ShipDashboard:
                     dest_text = t('{dest}, 거리 {dist}', '{dest}, distance {dist}', dest=dest_text, dist=dist_str)
                 if getattr(nav_t, 'safe_disengage_ready', False):
                     dest_text = f"{dest_text}, {pick('안전 해제 가능', 'Safe disengage ready')}"
-                elif getattr(nav_t, 'speed_too_fast', False):
+                elif _must_slow_down(nav_t):
                     dest_text = f"{dest_text}, {pick('감속 필요', 'Slow down')}"
             nav_items = [
                 DashboardItem('nav.destination', pick('목적지', 'Destination'), dest_text),
@@ -1379,9 +1398,16 @@ class ShipDashboard:
             cargo_detail = None
             if cargo_snap and isinstance(cargo_snap.get('Inventory'), list):
                 inv = [i for i in cargo_snap['Inventory'] if isinstance(i, dict) and i.get('Count', 0) > 0]
-                if inv:
+                if cargo_snap.get('ListUnread') and cargo_snap.get('Count', 0) > 0:
+                    cargo_text = t(  # there is cargo, but what it is could not be read
+                        '{mass} / 최대 {cap}, 화물 목록을 지금 읽을 수 없음',
+                        "{mass} / {cap} max, the list can't be read right now",
+                        mass=mass,
+                        cap=cap,
+                    )
+                elif inv:
                     cargo_detail = ', '.join(
-                        f"{i.get('Name_Localised') or i.get('Name', '?')} {format_tons(i['Count'])}"
+                        f"{self.engine.cargo_names.name(i)} {format_tons(i['Count'])}"
                         + (pick(' (도난)', ' (stolen)') if i.get('Stolen') else '')
                         for i in inv[:10]
                     )

@@ -49,7 +49,7 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
                 self.snaps = []
                 self.duck_scales = []
             def set_enabled(self, v): self.enabled = bool(v)
-            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False):
+            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False, aim_cone_deg=None):
                 self.combat_states.append((pursuit, yield_to_crosshair))
             def set_duck_scale(self, s): self.duck_scales.append(s)
             def update_compass(self, snap, **_kw): self.snaps.append(snap)
@@ -220,11 +220,13 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
             def status(self): return {'chimes': self.chimes}
 
         class _FakeRouter:
+            leading_around = False
             def evaluate(self, *_a, **_kw):
                 return SimpleNamespace(
                     colliders=(),
                     path_just_cleared=True,
                     beacon_duck_scale=1.0,
+                    planet_stage=None,
                     detour_active=False,
                     detour_kind=None,
                     detour_entered=False,
@@ -266,6 +268,20 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
         rt_nav = _DummyEnh()
         rt_nav._evaluate_enhanced_beacon(compass_snap=SimpleNamespace(active=True, source='compass', in_front=True, off_axis_deg=10.0), enqueue_speech=False)
         self.assertEqual(rt_nav.collider_soundscape.chimes, 1)
+
+        # Spoken angles stay for places, and go for a ship on radar even with hardpoints in.
+        for source, is_ship, spoken in (
+            ('compass', False, True), ('radar_target', False, True),
+            ('radar_target', True, False), ('radar_contact', False, False),
+        ):
+            with self.subTest(source=source, is_ship=is_ship):
+                asked = []
+                rt = _DummyEnh()
+                rt.spatial_beacon.enabled = True
+                rt.turn_countdown = SimpleNamespace(update=lambda _snap, **kw: asked.append(kw['say_directions']))
+                rt._radar_combat_flags = lambda: (False, False, is_ship, False)
+                rt._evaluate_enhanced_beacon(compass_snap=SimpleNamespace(active=True, source=source, in_front=True, off_axis_deg=80.0))
+                self.assertEqual(asked, [spoken])
 
     def test_issue123_defence_system_fallback_tactical_dashboard_and_hostile_hud_upgrade(self):
         # 1. Tactical monitor falls back to ShipStateHub DefenceSystem when HUD shield/hull text is None or non-numeric
@@ -350,7 +366,7 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
         ship_snap = ShipStateSnapshot(
             captured_mono=time.monotonic(),
             defence=ShipDefenceView(hull_ratio=0.88, shield_ratio=0.72, shields_up=True),
-            heat=ShipHeatView(heat_ratio=0.42),
+            heat=ShipHeatView(heat_ratio=0.63),
         )
         dash = ShipDashboard(eng, ship_state_snapshot_getter=lambda: ship_snap)
         dash.set_hud_snapshot(SimpleNamespace(shield_text='Recharging', hull_text=None, heat_text=None))

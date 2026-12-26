@@ -22,6 +22,7 @@ from native.scaleform.dom import (
     _read_text_ref,
 )
 from native.scaleform.focus_format import _clean_text_token
+from native.scaleform.hud.turn_zone import read_turn_limits, read_turn_zone
 from native.scaleform.hud._fast_root import (
     _batch_fields,
     _batch_refs,
@@ -289,6 +290,7 @@ def read_hud_telemetry(
     found_gauge = False
     speed_text: str | None = None
     throttle_desired: float | None = None
+    throttle_top: float | None = None
     heat_text: str | None = None
     shield_text: str | None = None
     hull_text: str | None = None
@@ -314,17 +316,20 @@ def read_hud_telemetry(
     target_module_name: str | None = None
     target_module_health: str | None = None
     legal_plate_text: str | None = None
+    speed_bars: int | None = None
+    turn_zone: tuple[int, int] | None = None
+    turn_limits: tuple[float, float] | None = None
     packet_end = None
     failed = False
 
     def _read_gauge_root(graph: DiscoveryPacket, root: dict) -> None:
-        nonlocal speed_text, throttle_desired, heat_text, shield_text, hull_text
+        nonlocal speed_text, throttle_desired, throttle_top, heat_text, shield_text, hull_text
         nonlocal target_panel_name, target_panel_type, target_panel_dist
         nonlocal cruise_name, cruise_dist, cruise_speed, cruise_align, location_name
         nonlocal heat_warning, hull_warning, fsd_cooldown_hud
         nonlocal docking_info_text, docking_speed_text, docking_speed_correct, docking_speed_too_fast
         nonlocal target_shield_state, target_shield_pct, target_hull_text, target_info_lines
-        nonlocal target_module_name, target_module_health, legal_plate_text
+        nonlocal target_module_name, target_module_health, legal_plate_text, speed_bars, turn_zone, turn_limits
 
         crefs = _batch_refs(graph, root, ('_content', 'content'), cache, single_fn=_read_reference_fast)
         content = crefs.get('_content') or crefs.get('content')
@@ -361,6 +366,12 @@ def read_hud_telemetry(
                 desired = _read_number_field(graph, spd_sub, '_desired', cache)
                 if desired is not None and -1.05 <= desired <= 1.05:
                     throttle_desired = round(desired, 4)
+                    top = _read_number_field(graph, spd_sub, '_maxSpeed', cache)
+                    if top is not None and 0.05 <= top <= 1.05:
+                        throttle_top = round(top, 4)
+                if topic == 'all':  # the topic polled in a fight
+                    speed_bars, turn_zone = read_turn_zone(graph, spd_sub, cache)
+                    turn_limits = read_turn_limits(graph, spd_sub, cache)
 
         if need_heat:
             heat_sub = content_refs.get('heat')
@@ -443,6 +454,12 @@ def read_hud_telemetry(
                 target_module_health,
                 legal_plate_text,
             ) = _read_target_combat_details(graph, content, cache, content_refs=content_refs)
+
+            if _shown_material(graph, content_refs.get('targetPanel'), cache) is not None:
+                # A chunk or a material has no hull, pilot or modules. What stands there is left from the last ship.
+                target_shield_state = target_shield_pct = target_hull_text = None
+                target_module_name = target_module_health = None
+                target_info_lines = type(target_info_lines)()
 
         if need_distance:
             cr_sub = content_refs.get('cruisePanel')
@@ -618,12 +635,14 @@ def read_hud_telemetry(
     return HudTelemetrySnapshot(
         speed_text=speed_text,
         throttle_desired=throttle_desired,
+        throttle_top=throttle_top,
         heat_text=heat_text,
         shield_text=shield_text,
         hull_text=hull_text,
         target_name=best_name,
         target_type=target_panel_type if target_panel_type != best_name else None,
         target_distance=best_distance,
+        cruise_name=cruise_name,
         cruise_distance=cruise_dist,
         cruise_speed=cruise_speed,
         cruise_alignment=cruise_align,
@@ -642,10 +661,21 @@ def read_hud_telemetry(
         target_module_name=target_module_name,
         target_module_health=target_module_health,
         legal_plate_text=legal_plate_text,
+        speed_bars=speed_bars,
+        turn_zone=turn_zone,
+        turn_limits=turn_limits,
         validated=True,
         elapsed_ms=packet_end.get('elapsed_ms', 0),
         request_count=io.count,
     )
+
+
+def _shown_material(graph: DiscoveryPacket, tgt_sub: Any, cache: UISessionCache | None) -> dict | None:
+    """The part of the target panel for chunks and materials, while it shows."""
+    if tgt_sub is None or tgt_sub.get('own_visible') is False:
+        return None
+    mat_sub = _read_reference_fast(graph, tgt_sub, 'infoContainerMaterial', cache)
+    return mat_sub if mat_sub is not None and mat_sub.get('own_visible') is not False else None
 
 
 def _read_target_panel_summary(
@@ -664,17 +694,18 @@ def _read_target_panel_summary(
     ship_nm = _read_text_ref(graph, tgt_sub, 'shipName', cache)
     type_nm = _read_text_ref(graph, tgt_sub, 'typeName', cache)
     mat_name: str | None = None
-    mat_sub = _read_reference_fast(graph, tgt_sub, 'infoContainerMaterial', cache)
-    if mat_sub is not None and mat_sub.get('own_visible') is not False:
+    mat_sub = _shown_material(graph, tgt_sub, cache)
+    if mat_sub is not None:
         mat_name = _read_text_ref(graph, mat_sub, 'itemHeaderText', cache)
         if mat_name is None and mat_sub.get('display') in graph.nodes:
             mat_node = _display_node_with_name(graph, mat_sub['display'], path=[])
-            for fname, raw in _collect_named_texts(graph, mat_node, max_nodes=16):
-                if fname == 'itemHeaderText':
-                    cleaned = _clean_text_token(raw)
-                    if cleaned:
-                        mat_name = cleaned
-                        break
+            headers = [_clean_text_token(raw) for fname, raw in _collect_named_texts(graph, mat_node, max_nodes=32) if fname == 'itemHeaderText']
+            headers = [h for h in headers if h]
+            if any('%' in h for h in headers):  # a mining fragment: what it is, and the share of each mineral
+                shares = [h.replace('(', '').replace(')', '') for h in reversed(headers)]  # the display draws the last one first
+                mat_name = ', '.join(p for p in (ship_nm, *shares) if p)
+            elif headers:
+                mat_name = headers[0]
     if mat_name:
         return mat_name, (ship_nm or type_nm), dist
     info_line = _read_first_line_text_ref(graph, tgt_sub, 'info', cache)

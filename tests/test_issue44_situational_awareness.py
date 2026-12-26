@@ -151,7 +151,7 @@ class SupercruiseApproachTests(unittest.TestCase):
     def test_hud_summary_omits_closing_eta_while_receding(self):
         snap = HudTelemetrySnapshot(target_name='Coelho Station', target_distance='2.75Mm',
                                     speed_text='408km/s', throttle_desired=0.75, validated=True)
-        for lang, eta_tok, rec_tok in (('ko', '도달', '멀어지는 중'), ('en', 'ETA', 'receding')):
+        for lang, eta_tok, rec_tok in (('ko', '현재 속도로', '멀어지는 중'), ('en', 'at current speed', 'receding')):
             with self.subTest(lang=lang), use_language(lang):
                 closing = format_hud_telemetry(snap, 'summary', supercruise=True)
                 self.assertIn(eta_tok, closing)

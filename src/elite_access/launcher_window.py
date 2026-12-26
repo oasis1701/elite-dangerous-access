@@ -19,6 +19,7 @@ from typing import Any, Callable, Sequence
 import wx
 
 from . import i18n
+from .companion import start_companion
 from .launcher_controller import (
     LauncherController,
     LauncherSnapshot,
@@ -783,6 +784,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        start_companion(args.project.resolve())
         app = wx.App(False)
         controller = LauncherController(args.project.resolve(), install_root=args.install_root)
         frame = LauncherFrame(controller, auto_start=True, update_result_file=args.update_result_file)

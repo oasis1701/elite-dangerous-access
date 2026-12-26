@@ -1461,8 +1461,8 @@ class ProductWorkerTests(unittest.TestCase):
         w.record = lambda src, kind, payload: recorded.append((src, kind, payload))
 
         for lang, expected_mode, expected_alt, expected_hdg in (
-            ('ko', '궤도 크루즈', '고도 1.48Mm', '방위 195도'),
-            ('en', 'Orbital cruise', 'Altitude 1.48Mm', 'Heading 195 degrees'),
+            ('ko', '궤도 크루즈', '고도 1.48메가미터', '방위 195도'),
+            ('en', 'orbital cruise', 'Altitude 1.48 megameters', 'heading 195 degrees'),
         ):
             with self.subTest(lang=lang), use_language(lang):
                 delivered.clear()
@@ -2902,6 +2902,7 @@ class ProductWorkerTests(unittest.TestCase):
                     self.worker.docking_beacon = orig_docking_beacon
                     self.assertTrue(self.worker.pause())
 
+    @patch('elite_access.runtime.dashboard_tactical_sync.STEER_TO_JUMPS', True)  # the line belongs to the steering
     def test_escape_align_holds_across_transient_status_invalidation_gap_ko_en(self):
         from elite_access.accessibility import AccessibilityEngine
         from elite_access.ui import UIProvider

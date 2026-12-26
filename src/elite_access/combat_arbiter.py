@@ -32,6 +32,13 @@ FIXED_CONE_EXIT_DEG = 5.0
 
 RANGE_ENTER_FALLBACK_M = 3000.0
 RANGE_EXIT_FALLBACK_M = 3800.0
+# The game calls a multi-cannon in range out to 4 km, but its shots take 1.5 s to cover 2.4 km and
+# a turning ship is gone by then. For guns with slow shots, "in range" means close enough to hit.
+# In a recorded fight, shots fired from about 1.4 km inwards took hull off a Sidewinder.
+# This is only for fixed guns, and for gimballed ones when the game's own lock cannot be read.
+SLOW_SHOT_ENTER_M = 1500.0
+SLOW_SHOT_EXIT_M = 1700.0
+_SLOW_SHOT_WEAPONS = ('cannon', 'fragment', 'plasmaaccelerator')
 
 _WEAPON_IN_RANGE_CODES = frozenset({3, 14, 19, 21, 23, 26})
 _WEAPON_OUT_OF_RANGE_CODE = 6
@@ -135,21 +142,6 @@ def format_bound_action(
     return None
 
 
-def format_bound_pair(
-    bindings: Mapping[str, Any] | None,
-    first_action: str,
-    second_action: str,
-    *,
-    context: str = 'ship',
-) -> str | None:
-    """Format a pair of bound actions (e.g. Roll Left / Roll Right) if both are confirmed."""
-    k1 = format_bound_action(bindings, first_action, context=context)
-    k2 = format_bound_action(bindings, second_action, context=context)
-    if k1 and k2:
-        return f'{k1}, {k2}'
-    return k1 or k2
-
-
 def format_landing_gear_status(landing_gear: bool, bindings: Mapping[str, Any] | None = None) -> str:
     """Format bilingual landing gear status with dynamic active binding key when retracted."""
     if landing_gear:
@@ -158,28 +150,6 @@ def format_landing_gear_status(landing_gear: bool, bindings: Mapping[str, Any] |
     if gear_key:
         return t('랜딩 기어 미전개, {key} 키', 'Landing gear retracted, {key}', key=gear_key)
     return pick('랜딩 기어 미전개', 'Landing gear retracted')
-
-
-def format_roll_pitch_coaching(bindings: Mapping[str, Any] | None = None) -> str:
-    """Format normal-space Roll+Pitch maneuver coaching using active bindings when available."""
-    if bindings is not None:
-        roll_keys = format_bound_pair(bindings, 'RollLeftButton', 'RollRightButton')
-        pitch_keys = format_bound_pair(bindings, 'PitchUpButton', 'PitchDownButton')
-        if roll_keys and pitch_keys:
-            return t(
-                '큰 각도 선회: 롤({roll}) 후 피치({pitch})가 요보다 빠릅니다',
-                'Large turn: roll ({roll}) then pitch ({pitch}), faster than yaw',
-                roll=roll_keys,
-                pitch=pitch_keys,
-            )
-        return pick(
-            '큰 각도 선회: 롤 후 피치가 요보다 빠릅니다',
-            'Large turn: roll then pitch, faster than yaw',
-        )
-    return pick(
-        '큰 각도 선회: 롤(쉼표, 마침표) 후 피치(I, K)가 요보다 빠릅니다',
-        'Large turn: roll with comma or period then pitch with I or K, faster than yaw',
-    )
 
 
 def format_precision_speed_warning(bindings: Mapping[str, Any] | None = None) -> str:
@@ -230,6 +200,23 @@ def parse_distance_meters(raw_text: Any) -> float | None:
     return None
 
 
+def hit_strength(ranges: Sequence[tuple[float, float]] | None, distance_m: float | None) -> float | None:
+    """Share of full damage that the best gun of the fire group does at this distance, or None when it is not known.
+
+    ``ranges`` holds the maximum range and the full damage distance of each gun, read from the game. The game itself takes the damage
+    down in a straight line between the two.
+    """
+    if not ranges or distance_m is None:
+        return None
+
+    def share(far: float, full: float) -> float:
+        if distance_m >= far:
+            return 0.0
+        return 1.0 if distance_m <= full else (far - distance_m) / (far - full)
+
+    return max(share(far, full) for far, full in ranges)
+
+
 def evaluate_combat_range(
     combat_snap: Any = None,
     *,
@@ -239,8 +226,34 @@ def evaluate_combat_range(
     """Determine whether the locked target is within weapon firing range.
 
     Returns ``(in_range, reason, distance_m)``. Fails closed (``False``) when
-    neither weapon HUD status codes nor target distance confirm range.
+    neither weapon HUD status codes nor target distance confirm range. When every weapon in the
+    fire group has slow shots, the target must also be close enough for them to land.
     """
+    in_range, reason, dist_m = _evaluate_game_range(
+        combat_snap, target_distance_text=target_distance_text, was_in_range=was_in_range,
+    )
+    if in_range and _only_slow_shots(combat_snap):
+        limit = SLOW_SHOT_EXIT_M if was_in_range else SLOW_SHOT_ENTER_M
+        if dist_m is None or dist_m > limit:
+            return (False, 'too_far_for_slow_shots', dist_m)
+    return (in_range, reason, dist_m)
+
+
+def _only_slow_shots(combat_snap: Any) -> bool:
+    names = [
+        _normalize_weapon_token(str(getattr(wp, 'name', None) or ''))
+        for wp in (getattr(combat_snap, 'hardpoints', None) or ())
+    ]
+    return bool(names) and all(any(tok in name for tok in _SLOW_SHOT_WEAPONS) for name in names)
+
+
+def _evaluate_game_range(
+    combat_snap: Any,
+    *,
+    target_distance_text: str | None,
+    was_in_range: bool,
+) -> tuple[bool, str, float | None]:
+    """Range as the game's weapon display gives it, or from the distance alone without one."""
     dist_m = parse_distance_meters(target_distance_text)
 
     if combat_snap is not None:
@@ -449,6 +462,7 @@ def evaluate_beacon_mode(
     radar_has_armed: bool = False,
     radar_target_is_ship: bool = False,
     in_range: bool = False,
+    charging_to_leave: bool = False,
 ) -> BeaconModeDecision:
     """Deterministic Navigation-vs-Combat arbiter enforcing strict safety invariants."""
     # --- Hard Navigation Locks (NEVER enter combat mode) ---
@@ -469,6 +483,18 @@ def evaluate_beacon_mode(
             allow_compass_align=False,
             allow_crosshair=False,
             allow_hostile_soundscape=False,
+            suppress_nav_whispers=False,
+        )
+
+    # A charging drive means the ship is leaving the fight, even with a hostile ship still targeted. The
+    # pilot then needs the spoken directions and the nose help towards the destination.
+    if charging_to_leave and not hardpoints and compass_active and compass_source in ('compass', 'location_pointer'):
+        return BeaconModeDecision(
+            mode='navigation',
+            reason='charging_to_leave',
+            allow_compass_align=True,
+            allow_crosshair=False,
+            allow_hostile_soundscape=bool(radar_has_hostile),
             suppress_nav_whispers=False,
         )
 

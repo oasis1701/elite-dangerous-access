@@ -472,6 +472,9 @@ class RadarReadoutsTests(unittest.TestCase):
             def reset(self) -> None:
                 pass
 
+            def on_flight_mode_event(self, event: str) -> None:
+                pass
+
         class _NullEngine:
             last_rejection = None
 
@@ -485,7 +488,9 @@ class RadarReadoutsTests(unittest.TestCase):
             def consume_official(self, event, item):
                 return []
 
-        class _FakePollWorker(PollLoopMixin):
+        from elite_access.runtime.glide_start import GlideStartMixin
+
+        class _FakePollWorker(PollLoopMixin, GlideStartMixin):
             def __init__(self) -> None:
                 self.stop = threading.Event()
                 self.state = {'product_running': True}
@@ -547,6 +552,9 @@ class RadarReadoutsTests(unittest.TestCase):
             def _reset_enhanced_beacon_state(self, **kwargs) -> None:
                 pass
 
+            def _note_scanned_pilot(self, ev_kind, event) -> None:
+                pass
+
             def _drain_queue(self, q) -> None:
                 while not q.empty():
                     q.get_nowait()
@@ -576,6 +584,9 @@ class RadarReadoutsTests(unittest.TestCase):
                 pass
 
             def _poll_docking_monitor(self, **kwargs) -> None:
+                pass
+
+            def _poll_fss_speech(self, **kwargs) -> None:
                 pass
 
             def _poll_combat_survival_monitor(self, **kwargs) -> None:

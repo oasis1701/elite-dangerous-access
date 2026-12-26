@@ -20,6 +20,7 @@ import time
 from typing import Any
 
 from .i18n import pick, t
+from .scanner_echoes import REPEAT_SECONDS, ScannerEchoes
 
 
 _CONTACT_NOISE_RE = re.compile(
@@ -490,6 +491,7 @@ class ShipComputerMonitor:
         self._prev_missile_alarm = 0
         self._last_spoken_by_key: dict[str, tuple[str, float]] = {}
         self._last_spoken_raw: dict[str, float] = {}
+        self._scanner_echoes = ScannerEchoes()
         # Structured live faults: mod_key_casefold -> (original_mod_name, fault_kind)
         self._runtime_faults: dict[str, tuple[str, str]] = {}
         self._history: deque[str] = deque(maxlen=max(4, int(history_limit)))
@@ -587,6 +589,7 @@ class ShipComputerMonitor:
         *,
         snapshot: Any = None,
         now_mono: float | None = None,
+        unread: bool = False,
     ) -> str:
         """Format live objectives, headlocked tutorial prompt, and Training checklist (Left Alt + O)."""
         objs = self._active_objectives
@@ -622,6 +625,8 @@ class ShipComputerMonitor:
             ))
         if cinfo:
             parts.append(cinfo)
+        if not parts and unread:
+            return pick('목표를 지금 읽을 수 없습니다', "Objectives can't be read right now")
         if not parts:
             return pick(
                 '현재 진행 중인 목표나 튜토리얼 안내가 없습니다',
@@ -643,7 +648,7 @@ class ShipComputerMonitor:
         items = list(self._history)
         return tuple(items[-max(1, int(limit)):])
 
-    def format_recent_summary(self, *, limit: int = 4) -> str:
+    def format_recent_summary(self, *, limit: int = 4, unread: bool = False) -> str:
         parts: list[str] = []
         faults = self.runtime_module_faults()
         if faults:
@@ -659,6 +664,8 @@ class ShipComputerMonitor:
                 'Recent ship messages: {msgs}',
                 msgs=' / '.join(reversed(msgs)),
             ))
+        if not parts and unread:
+            return pick('함선 컴퓨터 메시지를 지금 읽을 수 없습니다', "Ship computer messages can't be read right now")
         if not parts:
             return pick(
                 '최근 함선 컴퓨터 메시지나 실시간 모듈 이상이 없습니다',
@@ -729,12 +736,16 @@ class ShipComputerMonitor:
         raw_key = clean_ship_computer_text(raw_text)
         raw_norm = raw_key.lower() if raw_key else None
         if not bypass_cooldown:
+            raw_wait, wait = max(12.0, self._repeat_cooldown_s), self._repeat_cooldown_s
+            if getattr(self, '_scanner_open_now', False):
+                # Each try to zoom in the FSS can fail with the same words, and each failure matters.
+                raw_wait, wait = REPEAT_SECONDS, min(wait, REPEAT_SECONDS)
             if raw_norm is not None:
                 prev_raw_ts = self._last_spoken_raw.get(raw_norm)
-                if prev_raw_ts is not None and (now - prev_raw_ts) < max(12.0, self._repeat_cooldown_s):
+                if prev_raw_ts is not None and (now - prev_raw_ts) < raw_wait:
                     return False
             prev = self._last_spoken_by_key.get(key)
-            if prev is not None and prev[0] == text and (now - prev[1]) < self._repeat_cooldown_s:
+            if prev is not None and prev[0] == text and (now - prev[1]) < wait:
                 return False
 
         self._last_spoken_by_key[key] = (text, now)
@@ -775,12 +786,14 @@ class ShipComputerMonitor:
         suppress_impact_speech: bool = False,
         suppress_flight_alarms: bool = False,
         nearby_ship_confirmed: bool = False,
+        scanner_open: bool = False,
         now_mono: float | None = None,
     ) -> list[tuple[str, int, str]]:
         """Process one verified ``ShipComputerSnapshot`` and return ``(text, priority, key)`` alerts."""
         if snapshot is None:
             return []
         self._suppress_impact_speech_now = bool(suppress_impact_speech)
+        self._scanner_open_now = bool(scanner_open)
         flight_alarms_suppressed = bool(docked or suppress_flight_alarms)
         self._flight_alarms_suppressed_now = flight_alarms_suppressed
         self._using_custom_clock = now_mono is not None
@@ -826,6 +839,8 @@ class ShipComputerMonitor:
                 if key in ('sc:proximity', 'sc:impact'):
                     saw_prox_or_impact_text = True
                 self._apply_fault_op(fault_op)
+                if self._scanner_echoes.is_echo(clean_ship_computer_text(raw), now):
+                    continue
                 self._emit(
                     alerts, msg_text, prio, key, now,
                     raw_text=raw,
@@ -847,12 +862,14 @@ class ShipComputerMonitor:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
                     self._apply_fault_op(tr[3])
-                    self._emit(
+                    spoken = self._emit(
                         alerts, tr[0], max(tr[1], 65), tr[2], now,
                         raw_text=mid_raw,
                         prox_state=prox_state,
                         proximity_audio_active=proximity_audio_active,
                     )
+                    if spoken and scanner_open:
+                        self._scanner_echoes.note(mid_raw, now)
         else:
             self._last_middle_text = None
 
@@ -869,12 +886,14 @@ class ShipComputerMonitor:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
                     self._apply_fault_op(tr[3])
-                    self._emit(
+                    spoken = self._emit(
                         alerts, tr[0], max(tr[1], 65), tr[2], now,
                         raw_text=right_raw,
                         prox_state=prox_state,
                         proximity_audio_active=proximity_audio_active,
                     )
+                    if spoken and scanner_open:
+                        self._scanner_echoes.note(right_raw, now)
         else:
             self._last_right_text = None
 

@@ -330,6 +330,7 @@ class ManualDockingMonitor:
         landing_gear: bool = False,
         pad_number: int | None = None,
         bindings: Any = None,
+        unread: bool = False,
     ) -> str:
         """Format on-demand ``Left Alt + L`` manual docking status readout (bilingual KO/EN)."""
         valid_pad = pad_number if isinstance(pad_number, int) and pad_number > 0 else None
@@ -370,7 +371,11 @@ class ManualDockingMonitor:
 
         # Pad alignment hologram inactive
         parts = []
-        if valid_pad is not None:
+        if unread:
+            if valid_pad is not None:
+                parts.append(t('배정 패드 {pad}', 'Assigned pad {pad}', pad=valid_pad))
+            parts.append(pick('착륙 패드 정렬을 지금 읽을 수 없음', "Landing pad alignment can't be read right now"))
+        elif valid_pad is not None:
             parts.append(t('배정 패드 {pad}, 정렬 대기', 'Assigned pad {pad}, alignment inactive', pad=valid_pad))
         else:
             parts.append(pick('착륙 패드 정렬 비활성', 'Landing pad alignment inactive'))

@@ -140,6 +140,39 @@ class _FakePJA:
 
 
 class PostJumpArrivalRegressionTests(unittest.TestCase):
+    def test_only_a_blue_compass_is_an_escape_vector(self):
+        """Near Orna on 2026-12-25 the mod said "escape vector" while the compass was on the station behind the star."""
+        from unittest.mock import Mock
+
+        from elite_access.ui import UIProvider
+
+        for colour, real in ((1, False), (3, False), (2, True), (4, True)):
+            with self.subTest(colour=colour):
+                state = {
+                    'context.vehicle': 'ship', 'navigation.gui_focus': 0, 'flight.supercruise': False, 'flight.fsd_jump': False,
+                    'flight.fsd_charging': True, 'vehicle.docked': False, 'vehicle.landed': False, 'warning.danger': True,
+                }
+                w = _make_sync_worker(state_map=state, pja=None, in_game=True)
+                w._near_body_for_escape = True
+                w.provider = Mock(spec=UIProvider, _compass_streaming=False)
+                w.provider.in_text_input.return_value = False
+                w._hud_monitor_active = w._sc_monitor_active = False
+                w._flight_hud_samples = w._ship_computer_samples = Mock()
+                w.provider.latest_docking_snapshot.return_value = None
+                w._resolve_live_compass_snapshot = lambda _s, colour=colour, **_kw: SimpleNamespace(active=True, prev_dir=colour)
+                seen = {}
+                w._sync_dashboard_assists_and_monitors = lambda seen=seen, **kw: seen.update(kw)
+                w._sync_dashboard_context()
+                self.assertEqual(seen['want_escape_align'], real)
+                self.assertEqual(seen['want_escape_probe'], not real)  # it keeps looking from the start of the charge
+                w._escape_align_active = real
+                w._resolve_live_compass_snapshot = lambda _s, **_kw: None  # one missed reading
+                w._sync_dashboard_context()
+                self.assertEqual(seen['want_escape_align'], real)
+                w._compass_blue_at = time.monotonic() - 10.0
+                w._sync_dashboard_context()
+                self.assertFalse(seen['want_escape_align'])
+
     def test_pending_arrival_survives_transient_flags_zero_and_blocks_escape_align_race(self):
         state = {
             'context.vehicle': None,
@@ -222,8 +255,8 @@ class PostJumpArrivalRegressionTests(unittest.TestCase):
         cases = (
             (
                 True, True,
-                '항성 앞 도착, 자동 감속 후 3D 우회 비콘을 켭니다',
-                'Arrived at star, auto-dethrottling and enabling 3D detour beacon',
+                '항성 앞 도착, 스로틀 0',
+                'Arrived at star, throttle zero',
             ),
             (
                 True, False,

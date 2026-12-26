@@ -1,15 +1,11 @@
-"""Soft pure-sine simple stereo-panning artificial horizon audio beacon.
+"""Horizon sounds near a planet: a tone while the ship is upside down, and a chime when it is level.
 
-User-selected UX (2026-11-29 KST):
-- 1A Guidance panning: sound pans toward the roll direction needed to return to level
-  (banked right -> roll left -> panned left; banked left -> roll right -> panned right).
-  In the inverted zone (|roll| > 90 deg), full-strength panning points along the shortest
-  roll back to upright while a gentle 4.2 Hz sine tremolo unmistakably signals inversion.
-- Pitch-to-pitch: smooth frequency bend of a pure 330 Hz sine wave (higher when nose
-  above target pitch, lower when nose below target pitch).
-- 2A Level fadeout + confirmation chime: when both roll and pitch settle within +-3 deg
-  (hysteresis exit > 5 deg), plays a soft two-tone chime once and fades smoothly to silence
-  so level flight causes zero listening fatigue.
+- The tone plays only while the ship is upside down. It comes from the side to roll towards, wobbles at
+  4.2 Hz and keeps one note. It starts and stops with the spoken "Ship inverted" and "Upright recovered".
+- The level chime plays once when roll and pitch settle within 3 degrees after the ship was tilted by
+  more than 5. While the compass beacon guides, it would be mistaken for the beacon's own chime, so
+  then it plays only once after the ship was upside down, when the wings are nearly level again.
+- A separate chime says that the ground below is flat enough to land on.
 - Uses Synthizer ScalarPannedSource (simple stereo L/R panner) and shares ref-counted
   process-global Synthizer initialization with SpatialCompassBeacon.
 """
@@ -20,6 +16,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .attitude_monitor import INVERTED_ENTER_DEG, INVERTED_EXIT_DEG
 from .spatial_beacon import (
     SAMPLE_RATE,
     _encode_wav_mono,
@@ -30,7 +27,7 @@ from .spatial_beacon import (
 HORIZON_BASE_HZ = 330
 LEVEL_ENTER_DEG = 3.0
 LEVEL_EXIT_DEG = 5.0
-INVERTED_DEG = 90.0
+UPRIGHT_DEG = 10.0  # our own choice: wings this close to level count as upright again
 HORIZON_MAX_GAIN = 0.36
 HORIZON_CHIME_GAIN = 0.58
 STALE_TIMEOUT_NS = 2_500_000_000
@@ -299,6 +296,9 @@ class HorizonAudioBeacon:
         self._last_sample_ns: int | None = None
         self._has_been_tilted = False
         self._is_level = False
+        self._inverted = False
+        self._righting = False  # was upside down and is not upright yet
+        self._beacon_guiding = False
         self._pending_chime = False
         self._pending_terrain_chime = False
         self._phase_t0 = time.monotonic()
@@ -371,7 +371,7 @@ class HorizonAudioBeacon:
             return False
         if self._cur_gain > 0.0 or self._pending_chime or self._pending_terrain_chime:
             return True
-        return self._enabled and self._orbital_active and self._context_allows_locked()
+        return self._enabled and self._orbital_active and self._inverted and self._context_allows_locked()
 
     def _context_allows_locked(self) -> bool:
         return (
@@ -422,6 +422,11 @@ class HorizonAudioBeacon:
             if clamped != self._target_pitch_deg:
                 self._target_pitch_deg = clamped
                 self._cond.notify_all()
+
+    def set_beacon_guiding(self, guiding: bool) -> None:
+        """Tell whether the compass beacon is pointing the way right now."""
+        with self._cond:
+            self._beacon_guiding = bool(guiding)
 
     def update_context(
         self,
@@ -483,6 +488,8 @@ class HorizonAudioBeacon:
                 self._roll_deg = None
                 self._is_level = False
                 self._has_been_tilted = False
+                self._inverted = False
+                self._righting = False
                 self._pending_chime = False
                 self._cond.notify_all()
                 return
@@ -502,6 +509,15 @@ class HorizonAudioBeacon:
             pitch_err = abs((self._pitch_deg or 0.0) - self._target_pitch_deg) if self._pitch_deg is not None else 0.0
             roll_err = abs(self._roll_deg) if self._roll_deg is not None else 0.0
 
+            chime = False
+            if self._roll_deg is not None:
+                self._inverted = roll_err > INVERTED_EXIT_DEG if self._inverted else roll_err >= INVERTED_ENTER_DEG
+                if self._inverted:
+                    self._righting = True
+                elif self._righting and roll_err <= UPRIGHT_DEG:
+                    self._righting = False
+                    chime = self._beacon_guiding
+
             if self._is_level:
                 if roll_err > self._level_exit_deg or pitch_err > self._level_exit_deg:
                     self._is_level = False
@@ -509,10 +525,12 @@ class HorizonAudioBeacon:
             else:
                 if roll_err > self._level_enter_deg or pitch_err > self._level_enter_deg:
                     self._has_been_tilted = True
-                elif roll_err <= self._level_enter_deg and pitch_err <= self._level_enter_deg:
+                elif not self._inverted and roll_err <= self._level_enter_deg and pitch_err <= self._level_enter_deg:
                     self._is_level = True
-                    if self._has_been_tilted and self._enabled and self._context_allows_locked():
-                        self._pending_chime = True
+                    if self._has_been_tilted and not self._beacon_guiding:
+                        chime = True
+            if chime and self._enabled and self._context_allows_locked():
+                self._pending_chime = True
             if self._enabled and self._context_allows_locked():
                 self._ensure_thread_locked()
             self._cond.notify_all()
@@ -533,19 +551,12 @@ class HorizonAudioBeacon:
             self._pending_chime = False
             fire_chime = True
 
-        pan = compute_roll_guidance_pan(self._roll_deg, level_enter_deg=self._level_enter_deg)
-        pitch_bend = compute_pitch_guidance_bend(self._pitch_deg, target_pitch_deg=self._target_pitch_deg)
+        if not self._inverted:
+            return self._cur_pan, 0.0, 1.0, fire_chime
 
-        if self._is_level:
-            return 0.0, 0.0, 1.0, fire_chime
-
-        gain = HORIZON_MAX_GAIN
-        if self._roll_deg is not None and abs(self._roll_deg) > INVERTED_DEG:
-            # Soft breathing sine tremolo unmistakably distinguishes inverted from upright.
-            elapsed = time.monotonic() - self._phase_t0
-            mod = 0.22 + 0.78 * (0.5 * (1.0 + math.sin(2.0 * math.pi * INVERTED_TREMOLO_HZ * elapsed)))
-            gain *= mod
-        return pan, gain, pitch_bend, fire_chime
+        elapsed = time.monotonic() - self._phase_t0
+        wobble = 0.22 + 0.78 * (0.5 * (1.0 + math.sin(2.0 * math.pi * INVERTED_TREMOLO_HZ * elapsed)))
+        return compute_roll_guidance_pan(self._roll_deg), HORIZON_MAX_GAIN * wobble, 1.0, fire_chime
 
     def step_once(self, *, now_ns: int | None = None) -> None:
         ts = time.monotonic_ns() if now_ns is None else int(now_ns)
@@ -560,6 +571,8 @@ class HorizonAudioBeacon:
                 )
             if need_init:
                 self._ensure_backend()
+                if now_ns is None:
+                    ts = time.monotonic_ns()  # opening the output takes time, and newer samples must not count as invalid
             with self._lock:
                 backend = self._backend
                 if backend is None or self._closed or self._backend_error is not None:
@@ -618,7 +631,8 @@ class HorizonAudioBeacon:
                 'enabled': self._enabled,
                 'orbital_active': self._orbital_active,
                 'is_level': self._is_level,
-                'inverted': bool(self._roll_deg is not None and abs(self._roll_deg) > INVERTED_DEG),
+                'inverted': self._inverted,
+                'beacon_guiding': self._beacon_guiding,
                 'pitch_deg': self._pitch_deg,
                 'roll_deg': self._roll_deg,
                 'target_pitch_deg': self._target_pitch_deg,

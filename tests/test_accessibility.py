@@ -468,11 +468,17 @@ class AccessibilityTests(unittest.TestCase):
                 self.assertEqual([m.text for m in _st(flight_flags, 1)], [internal])
                 self.assertEqual([m.text for m in _st(flight_flags, 0)], [no_panel])
 
-    def test_docking_denied_speaks_raw_official_reason_in_ko_and_en(self):
+    def test_docking_denied_speaks_plain_reason_in_ko_and_en(self):
         msgs_ko = self.engine.consume(self.obs("journal", {
             "timestamp": self.now.isoformat(), "event": "DockingDenied", "Reason": "Distance",
         }, "DockingDenied"))
-        self.assertEqual([m.text for m in msgs_ko], ["도킹 거부, Distance"])
+        self.assertEqual([m.text for m in msgs_ko], ["도킹 거부, 거리가 너무 멂, 7.5km 이내로 접근"])
+
+        self.now += timedelta(seconds=1)
+        msgs_ko_fighter = self.engine.consume(self.obs("journal", {
+            "timestamp": self.now.isoformat(), "event": "DockingDenied", "Reason": "ActiveFighter",
+        }, "DockingDenied"))
+        self.assertEqual([m.text for m in msgs_ko_fighter], ["도킹 거부, 함재기 미회수"])
 
         self.now += timedelta(seconds=1)
         msgs_ko_none = self.engine.consume(self.obs("journal", {
@@ -485,7 +491,21 @@ class AccessibilityTests(unittest.TestCase):
             msgs_en = self.engine.consume(self.obs("journal", {
                 "timestamp": self.now.isoformat(), "event": "DockingDenied", "Reason": "NoSpace",
             }, "DockingDenied"))
-            self.assertEqual([m.text for m in msgs_en], ["Docking denied, NoSpace"])
+            self.assertEqual([m.text for m in msgs_en], ["Docking denied, no free landing pad"])
+
+            self.now += timedelta(seconds=1)
+            msgs_en_fighter = self.engine.consume(self.obs("journal", {
+                "timestamp": self.now.isoformat(), "event": "DockingDenied", "Reason": "ActiveFighter",
+            }, "DockingDenied"))
+            self.assertEqual([m.text for m in msgs_en_fighter], ["Docking denied, your fighter is still deployed"])
+
+            # An unlisted code is still spoken, and "NoReason" adds nothing.
+            for code, expected in (("BrandNewCode", "Docking denied, BrandNewCode"), ("NoReason", "Docking denied")):
+                self.now += timedelta(seconds=1)
+                msgs = self.engine.consume(self.obs("journal", {
+                    "timestamp": self.now.isoformat(), "event": "DockingDenied", "Reason": code,
+                }, "DockingDenied"))
+                self.assertEqual([m.text for m in msgs], [expected])
 
             self.now += timedelta(seconds=1)
             msgs_en_none = self.engine.consume(self.obs("journal", {

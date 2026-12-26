@@ -82,7 +82,7 @@ _CARGO_VEC_DATA_OFF = 0x3E0
 _CARGO_ITEM_STRIDE = 0x60
 _CARGO_ITEM_NAME_OFF = 0x18
 _CARGO_ITEM_STOLEN_OFF = 0x38
-_MAX_CARGO_CANISTERS = 512
+_MAX_CARGO_CANISTERS = 2000  # one entry for each ton, and as much as the hold itself may have
 _LOGGER = logging.getLogger(__name__)
 
 # Cosmetic / rig / external-FX slots excluded from player gameplay module list
@@ -349,6 +349,12 @@ class NativeLoadoutCargoReader:
         if cb_sp is None:
             return None
         cached_cb = self.pool_registry._slot_cache.get('CargoBayComponent')
+        if not player_ship_entity:
+            return None  # nobody knows yet which hold is ours
+        if cached_cb is not None and not cached_cb[2]:
+            # That is another ship's hold. Forget it, so that the next read looks for ours again.
+            self.pool_registry._slot_cache.pop('CargoBayComponent', None)
+            return None
         cb_slab = cached_cb[0] if cached_cb is not None else (cb_inst - cb_sp.instance_offset)
         cb_slot = mb + cb_sp.pool_rva + cb_sp.slab_offset
 

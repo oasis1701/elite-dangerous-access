@@ -119,7 +119,6 @@ class TestFlags2ProvenIntegration(unittest.TestCase):
         )
         texts2 = [m.text for m in fb2]
         self.assertIn('슈퍼크루즈 과충전 해제', texts2)
-        self.assertIn('슈퍼크루즈 어시스트 활성화', texts2)
         self.assertIn('오퍼레이션 모드 종료', texts2)
 
         nav_items2 = {item.id: item.value_text for item in self.dashboard._build_category_items('navigation')}
@@ -132,7 +131,6 @@ class TestFlags2ProvenIntegration(unittest.TestCase):
         )
         texts3 = [m.text for m in fb3]
         self.assertIn('성간 도약 충전 시작', texts3)
-        self.assertIn('슈퍼크루즈 어시스트 해제', texts3)
 
         # 5. Clear charge, then charge plain Supercruise without bit 19 -> preserves classic wording
         self._emit_status(flags=FLAG_IN_MAIN_SHIP, flags2=0)
@@ -230,7 +228,7 @@ class TestFlags2ProvenIntegration(unittest.TestCase):
                 flags2=FLAGS2_HYPERDRIVE | FLAGS2_SCA,
             )
             self.assertIn('Hyperspace jump charging', [m.text for m in fb2])
-            self.assertIn('Supercruise Assist active', [m.text for m in fb2])
+            self.assertNotIn('Supercruise Assist active', [m.text for m in fb2])  # runtime/assist_line.py says it
 
             eng_int, fb_int = self._emit_status(flags=FLAG_IN_MAIN_SHIP | FLAG_SUPERCRUISE | FLAG_INTERDICTED)
             self.assertTrue(any('interdicted' in m.text.lower() for m in eng_int))

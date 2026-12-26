@@ -84,9 +84,9 @@ Windows x64 포터블 릴리스에는 아래 두 개의 컴파일된 C++ 도우�
 
 ## 4. 동봉된 사운드스케이프 오디오 자산
 
-`src/elite_access/assets/soundscape/`의 `.wav` 오디오 파일 5종(`hazard_star_loop.wav`, `planet_body_loop.wav`, `normal_obstacle_loop.wav`, `collision_impact.wav`, `path_clear_chime.wav`)은 **elevenlabs.io**의 ElevenLabs Sound Effects(`eleven_text_to_sound_v3`)로 생성되었습니다.
+`src/elite_access/assets/soundscape/`의 `.wav` 오디오 파일 중 4종(`hazard_star_loop.wav`, `planet_body_loop.wav`, `normal_obstacle_loop.wav`, `collision_impact.wav`)은 **elevenlabs.io**의 ElevenLabs Sound Effects(`eleven_text_to_sound_v3`)로 생성되었습니다. 나머지 `path_clear_chime.wav`는 이 프로젝트에서 직접 합성했으며 저장소 자체 라이선스를 따릅니다.
 
-이 오디오 파일들은 저장소의 `GPL-3.0-or-later` 소스 코드 라이선스에서 제외되며, ElevenLabs의 비상업적 출처 표기 조건이 적용됩니다. 사용자는 언제든지 원하는 `.wav` 파일로 자유롭게 교체할 수 있습니다. 자세한 내용은 [src/elite_access/assets/soundscape/ATTRIBUTION.md](src/elite_access/assets/soundscape/ATTRIBUTION.md)를 참고하세요.
+이 4종의 오디오 파일은 저장소의 `GPL-3.0-or-later` 소스 코드 라이선스에서 제외되며, ElevenLabs의 비상업적 출처 표기 조건이 적용됩니다. 사용자는 언제든지 원하는 `.wav` 파일로 자유롭게 교체할 수 있습니다. 자세한 내용은 [src/elite_access/assets/soundscape/ATTRIBUTION.md](src/elite_access/assets/soundscape/ATTRIBUTION.md)를 참고하세요.
 
 ---
 

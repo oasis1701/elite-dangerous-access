@@ -23,6 +23,11 @@ from typing import Any, Callable
 _UNSET = object()
 
 
+# Switched off on 2026-12-24, because the fork's owner finds aiming part of the fun. Set them to True to have the
+# mod steer again. Steering onto a canister and to an escape vector near a planet is separate and still on.
+STEER_TO_JUMPS = False  # turns the ship to the star from any direction while a jump charges
+NOSE_HELP = False  # finishes lining up with the destination once the pilot lets go of the keys
+
 CAPTURE_CONE_DEG = 30.0
 PITCH_CAPTURE_DEG = 89.0
 YAW_CAPTURE_DEG = 30.0
@@ -49,8 +54,8 @@ ESCAPE_STALL_LIMIT = 8
 STALL_BACKOFF_S = 2.5
 
 DEFAULT_STEERING_KEYS: dict[str, str] = {
-    'pitch_up': 'Key_I',
-    'pitch_down': 'Key_K',
+    'pitch_up': 'Key_K',
+    'pitch_down': 'Key_I',
     'yaw_left': 'Key_A',
     'yaw_right': 'Key_D',
 }
@@ -209,8 +214,11 @@ class CompassAlignAssist:
         capture_cone_deg: float = CAPTURE_CONE_DEG,
         settle_deadzone_deg: float = SETTLE_DEADZONE_DEG,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
+        steer_to_jumps: bool = True,
+        nose_help: bool = True,
     ) -> None:
         self._key_sender = key_sender
+        self._steer_to_jumps, self._nose_help = steer_to_jumps, nose_help
         self._human_input_probe = human_input_probe
         self._on_escape_aligned = on_escape_aligned
         self._steering_keys = resolve_steering_keys(bindings)
@@ -225,6 +233,7 @@ class CompassAlignAssist:
 
         self._enabled = False
         self._escape_vector_mode = False
+        self._escape_is_jump = False
         self._escape_aligned_fired = False
         self._docked = False
         self._gui_focus: int | None = 0
@@ -280,9 +289,10 @@ class CompassAlignAssist:
             self._ensure_thread_locked()
             self._cond.notify_all()
 
-    def set_escape_vector_mode(self, active: bool) -> None:
-        """Enable or disable automatic 360-degree Escape Vector alignment during Supercruise FSD charging."""
+    def set_escape_vector_mode(self, active: bool, *, jump: bool = False) -> None:
+        """Enable or disable automatic 360-degree alignment while the FSD charges, for a jump or an Escape Vector."""
         with self._cond:
+            self._escape_is_jump = bool(jump)
             active_bool = bool(active)
             if active_bool == self._escape_vector_mode:
                 return
@@ -418,6 +428,8 @@ class CompassAlignAssist:
                 ):
                     self._escape_aligned_fired = True
                     aligned_cb = self._on_escape_aligned
+            elif not (is_scoop or (self._nose_help if not escape_mode else self._steer_to_jumps or not self._escape_is_jump)):
+                return None  # the pilot steers
             else:
                 stall_limit = ESCAPE_STALL_LIMIT if escape_mode else STALL_LIMIT
                 if self._prev_off_deg is not None:

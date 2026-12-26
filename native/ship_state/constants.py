@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import struct
+from typing import NamedTuple
 
 from elite_access.native_client import NativeReadError
 from native.build_profiles import resolve_cargo_bay_offsets, resolve_location_targeting_offsets
@@ -153,6 +154,8 @@ KNOWN_SHIP_COMPONENT_POOLS_BY_BUILD: dict[str, tuple[CobraComponentPoolSpec, ...
         CobraComponentPoolSpec('VesselAltitudeComponent', 0x60713C0, vtable_rva=0x53E0560),
         CobraComponentPoolSpec('TerrainLandingEvaluationComponent', 0x608A410, vtable_rva=0x5432F50),
         CobraComponentPoolSpec('ShipDockingOffencesComponent', 0x6070740, vtable_rva=0x53C8CC8),
+        CobraComponentPoolSpec('CruiseModeComponent', 0x606D630, vtable_rva=0x53F0D40),
+        CobraComponentPoolSpec('SpaceLocationComponent', 0x60A7000, vtable_rva=0x55F5900),
         # Player Cockpit entity components
         CobraComponentPoolSpec('ExternalToolsDataStore', 0x60730E0, vtable_rva=0x53EE170),
         CobraComponentPoolSpec('CockpitOrbitalHudComponent', 0x607F1D0, vtable_rva=0x54061D8),
@@ -221,6 +224,19 @@ _NIGHT_VISION_OFF = _SUB_OFF + 0x149
 _ENG_SPEED_RATIO_OFF = _SUB_OFF + 0x638
 _ENG_THROTTLE_RATIO_OFF = _SUB_OFF + 0x644
 _ENG_SPEED_MS_OFF = _SUB_OFF + 0x648
+# Top speed in m/s with the present engine power. Read live at four power settings on 2026-12-23, each time in
+# step with the gauge's top speed mark, which the engine keeps at +0x698 as a share of the top speed with full
+# engine power. Only known for this build.
+_ENG_TOP_MARK_OFF = 0x698
+_ENG_TOP_SPEED_OFF_BY_BUILD: dict[str, int] = {
+    'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': 0x750,
+}
+# How fast the ship turns. The first offset holds three shares of its top turning speeds, from -1 to 1, for pitch,
+# turn and roll. The second holds those top speeds in degrees per second, for pitch, roll and turn. They apply at the
+# best speed, so the throttle ratio above scales them. Compared with the ship's real turning on 2026-12-23.
+_ENG_TURNING_OFFS_BY_BUILD: dict[str, tuple[int, int]] = {
+    'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': (0xB20, 0x788),
+}
 _SPEED_OF_LIGHT_M_S = 299_792_458.0
 
 # Verified DefenceSystem (0x5FA7A20) & ShipPersonalisationComponent (0x5FAAF30) offsets
@@ -265,6 +281,10 @@ _INFO_BRIDGE_VT_BY_BUILD = {
     'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': 0x56A1730,
 }
 _INFO_CTRL_READ_SIZE = 0x1F0
+# The controller of the cockpit in use lies 0x1890 behind that cockpit's HUD, and the next cockpit 0x6170 further on.
+# A cockpit that is no longer in use keeps its last warnings, so anything farther away than this is not ours.
+# Seen in the owner's recordings of 4.5.0.2. The other builds take the first controller, as before.
+_INFO_NEAR_HUD_BY_BUILD = {'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': 0x3000}
 _INFO_BRIDGE_PTR_OFF = 0x158
 _INFO_BRIDGE_RES_PTR_OFF = 0x08
 _INFO_NAV_ALERT_OFF = 0x160
@@ -328,10 +348,73 @@ _HUD_SUBSPANS: tuple[tuple[int, int], ...] = (
     (_HUD_SAFE_DISENGAGE_OFF, 2),
     (_HUD_CRUISE_APPROACH_OFF, 2),
 )
+
+
+class CockpitHudLayout(NamedTuple):
+    """Where CockpitHUD keeps the link to the destination system, its texts and the drop values."""
+
+    lts_ptr: int = _HUD_LTS_PTR_OFF
+    # Name, system, distance and type token. None where these texts do not belong to the destination.
+    texts: tuple[int, int, int, int] | None = (
+        _HUD_TARGET_NAME_OFF, _HUD_TARGET_SYSTEM_OFF, _HUD_TARGET_DIST_STR_OFF, _HUD_TARGET_TYPE_TOKEN_OFF,
+    )
+    compass_mode: int | None = _HUD_COMPASS_MODE_OFF
+    dist_min: int = _HUD_CRUISE_DIST_MIN_OFF
+    dist_max: int = _HUD_CRUISE_DIST_MAX_OFF
+    speed_max: int = _HUD_CRUISE_SPEED_MAX_OFF
+    dist: int = _HUD_CRUISE_DIST_OFF
+    speed: int = _HUD_CRUISE_SPEED_OFF
+    aligned: int = _HUD_SAFE_DISENGAGE_OFF
+    approach: int = _HUD_CRUISE_APPROACH_OFF
+    # The game's own switches for near enough and slow enough to drop, where they are known.
+    near_enough: int | None = None
+    slow_enough: int | None = None
+    # Whether LocationTarget +0x184 holds the kind of destination.
+    target_kind: bool = True
+    read_size: int = _HUD_READ_SIZE
+    subspans: tuple[tuple[int, int], ...] = _HUD_SUBSPANS
+
+
+_HUD_LAYOUT_DEFAULT = CockpitHudLayout()
+_HUD_LAYOUT_BY_BUILD: dict[str, CockpitHudLayout] = {
+    # Compared with the drop display in every sample of two flights on 2026-12-23. The texts at +0xE10 name whatever
+    # is ahead of the ship, and +0x184 was 1 for a surface port and for a Coriolis, so neither is used.
+    'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': CockpitHudLayout(
+        lts_ptr=0x278,
+        texts=None,
+        compass_mode=None,
+        dist_min=0x1300,
+        dist_max=0x1320,
+        speed_max=0x1340,
+        dist=0x1380,
+        speed=0x13A0,
+        near_enough=0x13E0,
+        slow_enough=0x1400,
+        aligned=0x1420,
+        approach=0x1440,
+        target_kind=False,
+        read_size=0x1448,
+        subspans=((0x00, 8), (0x278, 8), (0x1300, 0x48), (0x1380, 0x28), (0x13E0, 2), (0x1400, 2), (0x1420, 2), (0x1440, 2)),
+    ),
+}
+
+
+def cockpit_hud_layout(build_id: str | None) -> CockpitHudLayout:
+    return _HUD_LAYOUT_BY_BUILD.get(str(build_id), _HUD_LAYOUT_DEFAULT)
+
 _INFO_CTRL_SUBSPANS: tuple[tuple[int, int], ...] = (
     (0x00, 8),
     (_INFO_BRIDGE_PTR_OFF, 0x78),
 )
+# The nearest star or planet in supercruise, found on 2026-12-24 in recorded flights past Sharur A 3 (build b1e9c86c).
+CRUISE_BODY_OFF, CRUISE_BODY_NAME_OFF, CRUISE_BODY_DISTANCE_OFF = 0x4E0, 0x4E8, 0x4F0  # the distance is to its centre
+CRUISE_READ_SIZE = 0x500
+PLACE_BODY_ID_OFF, PLACE_AXES_OFF, PLACE_READ_SIZE = 0x140, 0x150, 0x1C8  # the body that the ship's place is measured from
+BODY_ID_OFF, BODY_RADIUS_OFF = 0x18, 0x710  # the radius of a planet or moon
+STAR_RADIUS_OFF = 0x428  # a 32-bit number. For Matet it is the radius in the journal
+BODY_ID_SHIFT = 55  # below it is the number of the star system
+PLANET_BODY_VT_BY_BUILD = {'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': 0x55F77B8}  # moons too
+STAR_BODY_VT_BY_BUILD = {'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae': 0x55F7738}
 _COMPONENT_SUBSPANS: dict[str, tuple[int, tuple[tuple[int, int], ...]]] = {
     'VesselHeatComponent': (0x1A0, ((0x00, 0x40), (_HEAT_MGR_PTR_OFF, 8), (_HEAT_RATIO_OFF, 4))),
     'CargoBuckets': (0x300, ((0x00, 0x40), (_CARGO_CAP_OFF, 0x14))),
@@ -349,6 +432,8 @@ _COMPONENT_SUBSPANS: dict[str, tuple[int, tuple[tuple[int, int], ...]]] = {
         ((0x00, 0x40), (_DEFENCE_SHIELD_RATIO_OFF, 8), (_DEFENCE_SHIELD_MAX_MJ_OFF, 8), (_DEFENCE_ARCHETYPE_PTR_OFF, 0x20)),
     ),
     'ShipPersonalisationComponent': (_PERSONALISATION_READ_SIZE, ((0x00, 0x40), (_PERSONALISATION_SHIP_NAME_OFF, 0x20))),
+    'CruiseModeComponent': (CRUISE_READ_SIZE, ((0x00, 0x40), (CRUISE_BODY_OFF, 0x18))),
+    'SpaceLocationComponent': (PLACE_READ_SIZE, ((0x00, 0x40), (PLACE_BODY_ID_OFF, PLACE_READ_SIZE - PLACE_BODY_ID_OFF))),
     'LocationTargetingSystem': (0x420, ((0x00, 0x40), (_LTS_MAP_COUNT_OFF, 0x18), (_LTS_LOCKED_ID_OFF, 4))),
 }
 
@@ -506,6 +591,13 @@ def _component_subspan_for_build(
             lts_off.read_size,
             ((0x00, 0x40), (lts_off.map_count_off, 0x18), (lts_off.locked_id_off, 4)),
         )
+    if comp_name == 'EngineSystem' and build_id in _ENG_TOP_SPEED_OFF_BY_BUILD:
+        top_off = _ENG_TOP_SPEED_OFF_BY_BUILD[build_id]
+        turning = _ENG_TURNING_OFFS_BY_BUILD.get(build_id, ())
+        return (
+            max((top_off + 8, *(off + 16 for off in turning))),
+            (*_COMPONENT_SUBSPANS[comp_name][1], (top_off, 4), *((off, 12) for off in turning)),
+        )
     return _COMPONENT_SUBSPANS.get(comp_name)
 
 
@@ -546,9 +638,10 @@ def _prefetch_ship_components(
         c_hud = comp_slot_cache.get('CockpitHUD')
         if hud_vt is not None and c_hud is not None and c_hud[0] == cd_slab:
             h_off = c_hud[1]
-            for off, sz in _HUD_SUBSPANS:
-                w1_reqs.append((cd_slab + h_off + off, sz, cd_owner, cd_slab, h_off + _HUD_READ_SIZE + 0x200))
-            w1_meta.append(('CockpitHUD', cd_slab, h_off, _HUD_READ_SIZE, _HUD_SUBSPANS, mb + hud_vt, False))
+            layout = cockpit_hud_layout(build_id)
+            for off, sz in layout.subspans:
+                w1_reqs.append((cd_slab + h_off + off, sz, cd_owner, cd_slab, h_off + layout.read_size + 0x200))
+            w1_meta.append(('CockpitHUD', cd_slab, h_off, layout.read_size, layout.subspans, mb + hud_vt, False))
         info_vt = _COCKPIT_INFO_CTRL_VT_BY_BUILD.get(str(build_id))
         c_info = comp_slot_cache.get('CockpitInfoPanelController')
         if info_vt is not None and c_info is not None and c_info[0] == cd_slab:

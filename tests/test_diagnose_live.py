@@ -76,7 +76,7 @@ def _make_real_ship_snapshot() -> ShipStateSnapshot:
     )
     return ShipStateSnapshot(
         status=status,
-        engine=ShipEngineView(speed_m_s=0.0, throttle_ratio=0.5),
+        engine=ShipEngineView(speed_m_s=150.0, throttle_ratio=0.5),
         physics=ShipPhysicsView(
             ship_pos=(0.0, 0.0, 0.0),
             ship_right=(1.0, 0.0, 0.0),

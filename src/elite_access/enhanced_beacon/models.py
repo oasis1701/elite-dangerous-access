@@ -12,7 +12,7 @@ MAX_COLLIDER_EMITTERS = 4
 SOUNDSCAPE_RADIUS = 1.0
 COLLIDER_MAX_GAIN = 0.72
 IMPACT_MAX_GAIN = 1.0
-PATH_CLEAR_CHIME_GAIN = 0.96
+PATH_CLEAR_CHIME_GAIN = 0.88
 MIN_BEACON_DUCK_SCALE = 0.58
 STALE_COLLIDER_TIMEOUT_NS = 2_500_000_000
 IMPACT_COOLDOWN_S = 0.9
@@ -144,21 +144,13 @@ def ship_local_linear_velocity(ship_physics: Any | None) -> tuple[float, float, 
     return (_dot3(vel, right), _dot3(vel, fwd), _dot3(vel, up))
 
 
-def ship_angular_speed_deg_s(ship_physics: Any | None) -> float | None:
-    """Return 1-hop ``ShipPhysicsView.angular_velocity`` magnitude in deg/s."""
-    if ship_physics is None:
-        return None
-    ang = getattr(ship_physics, 'angular_velocity', None)
-    if not (isinstance(ang, tuple) and len(ang) == 3 and all(_is_finite_number(x) for x in ang)):
-        return None
-    rad_s = math.sqrt(ang[0] * ang[0] + ang[1] * ang[1] + ang[2] * ang[2])
-    if not math.isfinite(rad_s):
-        return None
-    deg_s = math.degrees(rad_s)
-    # Guard against hyperspace/FSD transition physics spikes (observed up to 13,398 deg/s)
-    if not math.isfinite(deg_s) or deg_s > 360.0:
-        return None
-    return deg_s
+def ship_angular_speed_deg_s(ship_engine: Any | None) -> float | None:
+    """How fast the ship is turning, from its engine, or None if this game version doesn't tell.
+
+    The ship body has an angular velocity too, but that copy stays unchanged for minutes, so it must not be used.
+    """
+    turning = getattr(ship_engine, 'turning_deg_s', None)
+    return float(turning) if _is_finite_number(turning) and 0.0 <= turning <= 360.0 else None
 
 
 @dataclass(frozen=True)
@@ -212,6 +204,7 @@ class GuidedBeaconSolution:
     nav_distance_m: float | None = None
     nav_eta_s: float | None = None
     telemetry_source: str = 'hud'
+    planet_stage: str | None = None  # see planet_guide: around, gate, descend or direct
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -230,6 +223,7 @@ class GuidedBeaconSolution:
             'nav_distance_m': round(self.nav_distance_m, 1) if self.nav_distance_m is not None else None,
             'nav_eta_s': round(self.nav_eta_s, 1) if self.nav_eta_s is not None else None,
             'telemetry_source': self.telemetry_source,
+            'planet_stage': self.planet_stage,
         }
 
 
@@ -247,6 +241,7 @@ def _clone_compass_snapshot(base_snap: Any, vec: tuple[float, float, float], *, 
             elevation_deg=el,
             off_axis_deg=off,
             aligned=aligned,
+            scoop_path_error=None,
         )
     from native.scaleform.models import CompassSnapshot
     return CompassSnapshot(

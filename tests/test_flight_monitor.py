@@ -84,7 +84,6 @@ class FlightMonitorTests(unittest.TestCase):
         }
         txt = format_route_readiness(
             system_name='Matet',
-            destination='Dromi',
             fuel_main=1.7,
             fuel_capacity=2.0,
             supercruise=False,
@@ -97,7 +96,7 @@ class FlightMonitorTests(unittest.TestCase):
         )
         self.assertIn('현재 성계 Matet', txt)
         self.assertIn('연료 85%', txt)
-        self.assertIn('다음 도약 Dromi (K형, 연료 보충 가능), 남은 2회', txt)
+        self.assertIn('Orna까지 경로, 2회, 다음 도약 Dromi, K형, 연료 보충 가능', txt)
         self.assertIn('FSD 도약 가능', txt)
 
         self.assertEqual(FLIGHT_HOTKEY_MAP.get('r'), 'route_status')
@@ -118,7 +117,6 @@ class FlightMonitorTests(unittest.TestCase):
         # Off-route: current system not in NavRoute must NOT falsely claim route[1] ('Dromi') is next hop.
         off_txt = format_route_readiness(
             system_name='Sol',
-            destination=None,
             fuel_main=1.5,
             fuel_capacity=2.0,
             supercruise=False,
@@ -137,7 +135,6 @@ class FlightMonitorTests(unittest.TestCase):
         # Unknown current system must also NOT falsely claim route[1] as next hop.
         unk_txt = format_route_readiness(
             system_name=None,
-            destination=None,
             fuel_main=1.5,
             fuel_capacity=2.0,
             supercruise=False,
@@ -155,7 +152,6 @@ class FlightMonitorTests(unittest.TestCase):
         # Final system in route should not append '설정된 경로 없음'.
         final_txt = format_route_readiness(
             system_name='Orna',
-            destination=None,
             fuel_main=1.5,
             fuel_capacity=2.0,
             supercruise=False,
@@ -319,19 +315,19 @@ class FlightMonitorTests(unittest.TestCase):
             HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='10.0Ls', speed_text='1.00c', throttle_desired=1.0, validated=True),
             supercruise=True, docked=False, now_mono=3.0,
         )
-        self.assertEqual([t for t, _, _ in a_prep], ['도달 약 10초, 7초에서 감속 준비'])
+        self.assertEqual([t for t, _, _ in a_prep], ['감속하세요, 현재 속도로 10초'])
 
         a_seven = mon.update(
             HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='7.0Ls', speed_text='1.00c', throttle_desired=1.0, validated=True),
             supercruise=True, docked=False, now_mono=4.0,
         )
-        self.assertEqual([t for t, _, _ in a_seven], ['도달 7초, 지금 스로틀을 75%로 줄이세요'])
+        self.assertEqual([t for t, _, _ in a_seven], [])
 
         a_over = mon.update(
             HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='4.5Ls', speed_text='1.00c', throttle_desired=1.0, validated=True),
             supercruise=True, docked=False, now_mono=5.0,
         )
-        self.assertEqual([t for t, _, _ in a_over], ['접근 과속 주의, 스로틀을 더 줄이세요'])
+        self.assertEqual([t for t, _, _ in a_over], ['접근 과속, 현재 속도로 4초'])
 
         a_near = mon.update(
             HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='900km', speed_text='500km/s', throttle_desired=0.75, validated=True),
@@ -363,18 +359,18 @@ class FlightMonitorTests(unittest.TestCase):
             HudTelemetrySnapshot(target_name='Mawson Dock', cruise_distance='5.3Ls', speed_text='1.00c', throttle_desired=1.0, validated=True),
             supercruise=True, docked=False, now_mono=2.0,
         )
-        self.assertEqual([t for t, _, _ in a_53], ['도달 7초, 지금 스로틀을 75%로 줄이세요'])
+        self.assertEqual([t for t, _, _ in a_53], ['감속하세요, 현재 속도로 5초'])
 
         for bad_star in ('BH', 'AEBE', 'MS'):
             txt = format_route_readiness(
-                system_name='Matet', destination=None, fuel_main=2.0, fuel_capacity=2.0,
+                system_name='Matet', fuel_main=2.0, fuel_capacity=2.0,
                 supercruise=False, docked=False, mass_locked=False, fsd_cooldown=False, fsd_charging=False,
                 nav_route={'Route': [{'StarSystem': 'Matet'}, {'StarSystem': 'Sag A', 'StarClass': bad_star}]},
                 scoopable_classes=frozenset({'K', 'G', 'B', 'F', 'O', 'A', 'M'}),
             )
             self.assertIn('연료 보충 불가', txt, msg=f'{bad_star} must not be scoopable')
         giant_txt = format_route_readiness(
-            system_name='Matet', destination=None, fuel_main=2.0, fuel_capacity=2.0,
+            system_name='Matet', fuel_main=2.0, fuel_capacity=2.0,
             supercruise=False, docked=False, mass_locked=False, fsd_cooldown=False, fsd_charging=False,
             nav_route={'Route': [{'StarSystem': 'Matet'}, {'StarSystem': 'Betel', 'StarClass': 'K_OrangeGiant'}]},
             scoopable_classes=frozenset({'K', 'G', 'B', 'F', 'O', 'A', 'M'}),
@@ -450,13 +446,13 @@ class FlightMonitorTests(unittest.TestCase):
                 ],
             }
             txt = format_route_readiness(
-                system_name='Matet', destination='Dromi', fuel_main=1.7, fuel_capacity=2.0,
+                system_name='Matet', fuel_main=1.7, fuel_capacity=2.0,
                 supercruise=False, docked=False, mass_locked=False, fsd_cooldown=False, fsd_charging=False,
                 nav_route=nav, scoopable_classes=SCOOPABLE_STAR_CLASSES,
             )
             self.assertIn('Current system Matet', txt)
             self.assertIn('Fuel 85%', txt)
-            self.assertIn('Next jump Dromi (class K, scoopable), 2 jumps remaining', txt)
+            self.assertIn('Route to Orna, 2 jumps, next jump Dromi, class K, scoopable', txt)
             self.assertIn('FSD ready', txt)
 
             mon = FlightStateMonitor(cooldown_s=8.0)
@@ -468,13 +464,13 @@ class FlightMonitorTests(unittest.TestCase):
                 HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='10.0Ls', speed_text='1.00c', throttle_desired=1.0, validated=True),
                 supercruise=True, docked=False, now_mono=2.0,
             )
-            self.assertEqual([t for t, _, _ in a_prep], ['ETA about 10 seconds, prepare to throttle down at 7 seconds'])
+            self.assertEqual([t for t, _, _ in a_prep], ['Slow down, 10 seconds at current speed'])
 
             a_7 = mon.update(
                 HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='7.0Ls', speed_text='1.00c', throttle_desired=1.0, validated=True),
                 supercruise=True, docked=False, now_mono=3.0,
             )
-            self.assertEqual([t for t, _, _ in a_7], ['ETA 7 seconds, set throttle to 75% now'])
+            self.assertEqual([t for t, _, _ in a_7], [])
 
             a_near = mon.update(
                 HudTelemetrySnapshot(target_name='Coelho Station', cruise_distance='900km', speed_text='500km/s', throttle_desired=0.75, validated=True),
@@ -687,12 +683,12 @@ class FlightMonitorTests(unittest.TestCase):
                     in_front=True, aligned=False, label_text=label_12, now_mono=30.1,
                 ))
 
-    def test_maneuver_roll_pitch_and_low_speed_precision_coaching_ko_en(self):
+    def test_low_speed_precision_coaching_ko_en(self):
         from native.scaleform.models import CompassSnapshot
 
-        for lang, turn_needle, speed_needle in (
-            ('ko', '큰 각도 선회', 'Shift+1 25퍼센트로 감속'),
-            ('en', 'Large turn: roll with comma or period', 'press Shift+1 for 25% throttle'),
+        for lang, speed_needle in (
+            ('ko', 'Shift+1 25퍼센트로 감속'),
+            ('en', 'press Shift+1 for 25% throttle'),
         ):
             with self.subTest(lang=lang), use_language(lang):
                 mon = FlightStateMonitor()
@@ -712,27 +708,9 @@ class FlightMonitorTests(unittest.TestCase):
                     aligned=False, validated=True,
                 )
 
-                # Brief lateral sweep (< 1.5s) does NOT trigger coaching
-                self.assertEqual(mon.evaluate_maneuver_coaching(wide_lat, now_mono=1.0), [])
-                self.assertEqual(mon.evaluate_maneuver_coaching(wide_lat, now_mono=2.2), [])
-                self.assertEqual(mon.evaluate_maneuver_coaching(center, now_mono=2.4), [])
-
-                # Sustained >= 1.5s large lateral offset fires Roll+Pitch coaching once, then respects >= 20s cooldown
-                self.assertEqual(mon.evaluate_maneuver_coaching(wide_lat, now_mono=5.0), [])
-                self.assertEqual(mon.evaluate_maneuver_coaching(wide_lat, now_mono=6.0), [])
-                c1 = mon.evaluate_maneuver_coaching(wide_lat, now_mono=6.6)
-                self.assertEqual(len(c1), 1)
-                self.assertIn(turn_needle, c1[0][0])
-                self.assertEqual(c1[0][2], 'flight:maneuver_roll_pitch')
-
-                # Inside 20s cooldown -> suppressed even if target is behind
-                self.assertEqual(mon.evaluate_maneuver_coaching(behind, now_mono=15.0), [])
-                self.assertEqual(mon.evaluate_maneuver_coaching(behind, now_mono=20.0), [])
-
-                # After 20s cooldown + >= 1.5s hold behind -> fires again
-                c2 = mon.evaluate_maneuver_coaching(behind, now_mono=27.0)
-                self.assertEqual(len(c2), 1)
-                self.assertIn(turn_needle, c2[0][0])
+                # A target far to the side or behind brings no flying advice
+                for now, snap in enumerate((wide_lat, wide_lat, wide_lat, behind, behind, behind), start=1):
+                    self.assertEqual(mon.evaluate_maneuver_coaching(snap, now_mono=now * 2.0), [])
 
                 # Open space high speed (prox_active=False, waypoint_active=False) -> NO warning
                 self.assertEqual(

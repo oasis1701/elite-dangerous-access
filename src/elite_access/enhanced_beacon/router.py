@@ -18,7 +18,6 @@ from .models import (
     _is_finite_number,
     _norm3,
     parse_speed_lookahead_scale,
-    ship_local_linear_velocity,
 )
 
 
@@ -43,6 +42,25 @@ class EnhancedBeaconRouter:
         self._last_compass_key: tuple[str, str] | None = None
         self._star_latched: bool = False
 
+    @property
+    def leading_around(self) -> bool:
+        """Whether a way around a star or planet is under way, also while the end of it is not certain yet."""
+        return self._detour_active
+
+    @property
+    def leading_around_star(self) -> bool:
+        return self._detour_active and self._detour_kind == 'hazard_star'
+
+    def forget_way(self) -> None:
+        """End a way around without a "path clear", because nobody knows whether it is."""
+        self._detour_active = False
+        self._detour_kind = self._clear_since_mono = self._side_bias = self._smoothed_vec = None
+
+    def release_planet(self, star: bool = False) -> None:
+        """Forget a way around a planet or star without a "path clear", because the planet guide takes over."""
+        if self._detour_kind == 'planet_body' or (star and self._detour_kind == 'hazard_star'):
+            self.forget_way()
+
     def _extract_supercruise_colliders(
         self,
         radar_snap: Any,
@@ -58,6 +76,8 @@ class EnhancedBeaconRouter:
         obscured_armed: bool,
         dest_vec: tuple[float, float, float] | None,
         now_mono: float,
+        planet_guided: Any = None,  # the planet or star on the scanner that the planet guide decides about
+        guide_leads: bool = False,  # it leads away from or around it, for a hot ship too
     ) -> list[ColliderPoint]:
         if radar_snap is None or not getattr(radar_snap, 'visible', False):
             self._prev_primary_dist = None
@@ -150,7 +170,8 @@ class EnhancedBeaconRouter:
                 if (
                     is_hazard
                     or is_arrival_star
-                    or (hot_now and sp is primary)
+                    # A ship can be hot beside a planet too, for example after an emergency stop
+                    or (hot_now and sp is primary and not body_is_planet)
                     or (safe_scooping and sp is primary and not body_is_planet)
                 )
                 else 'planet_body'
@@ -164,6 +185,9 @@ class EnhancedBeaconRouter:
             if ang_rad_deg < 6.0 and (is_hazard or primary_emergency):
                 ang_rad_deg = 6.0
 
+            if sp is planet_guided and (kind == 'planet_body' or guide_leads):
+                self._star_latched = False
+                continue  # the planet guide decides about this one
             # If landing on this planet and target is in front, do not treat destination planet as repulsive.
             if kind == 'planet_body' and suppress_planet_body and not obscured_armed and not impact:
                 if dest_vec is None or _dot3(dest_vec, pos_unit) > 0.35:
@@ -252,6 +276,7 @@ class EnhancedBeaconRouter:
         overheating: bool,
         scooping: bool,
         now_mono: float,
+        body_is_planet: bool = False,
     ) -> list[ColliderPoint]:
         out: list[ColliderPoint] = []
         if collision_snap is not None:
@@ -326,7 +351,8 @@ class EnhancedBeaconRouter:
                     escape_hint_unit=esc_hint,
                 ))
 
-        if (overheating or scooping) and radar_snap is not None and getattr(radar_snap, 'visible', False):
+        # Next to a planet the ship is hot from the fall out of supercruise, and the scanner's ball is the planet.
+        if (overheating or scooping) and not body_is_planet and radar_snap is not None and getattr(radar_snap, 'visible', False):
             sc_hot = self._extract_supercruise_colliders(
                 radar_snap,
                 lookahead_scale=1.0,
@@ -368,6 +394,8 @@ class EnhancedBeaconRouter:
         scooping: bool = False,
         heat_pct: float | None = None,
         obscured_armed: bool = False,
+        planet_guided: Any = None,  # the planet or star on the scanner that the planet guide decides about
+        guide_leads: bool = False,  # it leads away from or around it, for a hot ship too
         now_mono: float | None = None,
     ) -> GuidedBeaconSolution:
         """Compute live 3D collider soundscape points and speed/TTC-scaled safe guide vector."""
@@ -383,7 +411,9 @@ class EnhancedBeaconRouter:
             speed_ms_fallback=speed_ms,
             speed_ms_native=eff_native_speed,
         )
-        local_vel = ship_local_linear_velocity(ship_physics) if not supercruise else None
+        # The ship body's own velocity drifts away from the ship for minutes at a time (measured 2026-12-23),
+        # so the way the ship is moving comes from the sensor system. Without it the plain speed is used.
+        local_vel = getattr(radar_snap, 'own_local_velocity_mps', None) if not supercruise else None
         has_native_tele = bool(eff_native_speed is not None or ship_physics is not None or nav_target is not None)
         safe_disengage_now = bool(supercruise and nav_target is not None and getattr(nav_target, 'safe_disengage_ready', False))
         speed_too_fast_now = bool(supercruise and nav_target is not None and getattr(nav_target, 'speed_too_fast', False))
@@ -391,15 +421,9 @@ class EnhancedBeaconRouter:
         raw_nav_eta = getattr(nav_target, 'eta_seconds', None) if nav_target is not None else None
         nav_dist_now = float(raw_nav_dist) if _is_finite_number(raw_nav_dist) else None
         nav_eta_now = float(raw_nav_eta) if _is_finite_number(raw_nav_eta) else None
-        suppress_planet_now = bool(
-            landing_approach
-            or (
-                supercruise
-                and nav_target is not None
-                and getattr(nav_target, 'distance_in_range', False)
-                and not impact
-            )
-        )
+        # Being within drop range does not silence a planet. The beacon would say "Path clear" with the planet
+        # still ahead, and the older star and planet warning would start to speak instead.
+        suppress_planet_now = bool(landing_approach)
 
         has_dest = bool(compass_snap is not None and getattr(compass_snap, 'active', False))
         dest_vec: tuple[float, float, float] | None = None
@@ -432,6 +456,8 @@ class EnhancedBeaconRouter:
                 obscured_armed=obscured_armed,
                 dest_vec=dest_vec,
                 now_mono=now,
+                planet_guided=planet_guided,
+                guide_leads=guide_leads,
             )
         else:
             self._star_latched = False
@@ -444,16 +470,21 @@ class EnhancedBeaconRouter:
                 overheating=overheating,
                 scooping=scooping,
                 now_mono=now,
+                body_is_planet=body_is_planet,
             )
         self._prev_eval_mono = now
 
-        max_threat = max((c.threat for c in colliders), default=0.0)
+        # Planets make no sound of their own, so the beacon need not make room for them.
+        max_threat = max((c.threat for c in colliders if c.kind != 'planet_body'), default=0.0)
         if max_threat <= 0.05:
             duck_scale = 1.0
         else:
             duck_scale = max(MIN_BEACON_DUCK_SCALE, min(1.0, 1.0 - 0.42 * (max_threat ** 0.72)))
 
         primary_pos = colliders[0].position_unit if colliders else None
+        # In normal space the beacon always stays on the target or the destination (decided by the fork's owner, 2026-12-24).
+        # An obstacle has its own hum and spoken warning. Only stars and planets are led around.
+        led_around = [c for c in colliders if c.kind != 'normal_obstacle']
 
         base_goal = dest_vec if dest_vec is not None else (0.0, 1.0, 0.0)
         safe_scooping = is_safe_fuel_scooping(
@@ -469,9 +500,9 @@ class EnhancedBeaconRouter:
             or (scooping and not safe_scooping)
             or (not safe_scooping and _is_finite_number(heat_pct) and float(heat_pct) >= 65.0)
         )
-        has_left_col = any(c.position_unit[0] < -0.18 for c in colliders)
-        has_right_col = any(c.position_unit[0] > 0.18 for c in colliders)
-        straddling_pair = (len(colliders) >= 2 and has_left_col and has_right_col)
+        has_left_col = any(c.position_unit[0] < -0.18 for c in led_around)
+        has_right_col = any(c.position_unit[0] > 0.18 for c in led_around)
+        straddling_pair = (len(led_around) >= 2 and has_left_col and has_right_col)
         thermal_escape_active = False
         repulse_x = 0.0
         repulse_y = 0.0
@@ -480,7 +511,7 @@ class EnhancedBeaconRouter:
         dominant_kind: str | None = None
         dominant_weight = 0.0
 
-        for c_idx, c in enumerate(colliders):
+        for c_idx, c in enumerate(led_around):
             if safe_scooping and c.kind == 'hazard_star':
                 continue
             obs = c.position_unit
@@ -612,7 +643,7 @@ class EnhancedBeaconRouter:
             for _pass in range(2):
                 adj_x, adj_y, adj_z = raw_guided
                 pushed = False
-                for c in colliders:
+                for c in led_around:
                     obs = c.position_unit
                     if c.kind == 'hazard_star' and not straddling_pair:
                         if thermal_escape_active:
@@ -639,11 +670,11 @@ class EnhancedBeaconRouter:
                         adj_x += (tx / tlen) * push_w
                         ty_dir = (ty / tlen) if thermal_escape_active else max(-0.15, (ty / tlen))
                         adj_y += ty_dir * push_w
-                        adj_z += (tz / tlen) * push_w + (0.45 * pen_c if len(colliders) >= 2 else 0.0)
+                        adj_z += (tz / tlen) * push_w + (0.45 * pen_c if len(led_around) >= 2 else 0.0)
                         pushed = True
                 if not pushed:
                     break
-                if base_goal[1] > 0.25 and len(colliders) >= 2 and adj_y < 0.35:
+                if base_goal[1] > 0.25 and len(led_around) >= 2 and adj_y < 0.35:
                     adj_y = 0.35
                 raw_guided = _norm3((adj_x, adj_y, adj_z))
         else:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from ..compass_align_assist import CompassAlignAssist
+from ..compass_align_assist import NOSE_HELP, STEER_TO_JUMPS, CompassAlignAssist
 from ..docking_monitor import DockingAudioBeacon
 from ..horizon_beacon import HorizonAudioBeacon
 from ..i18n import pick
@@ -87,10 +87,12 @@ class DashboardTacticalSyncMixin:
                     )
                     self.compass_align = CompassAlignAssist(
                         key_sender=self._send_align_key,
-                        human_input_probe=self._human_input_probe,
+                        human_input_probe=self._steering_probe,
                         on_escape_aligned=self._on_escape_aligned,
                         bindings=self.bindings,
                         clock_ns=align_clock,
+                        steer_to_jumps=STEER_TO_JUMPS,
+                        nose_help=NOSE_HELP,
                     )
                 else:
                     self.compass_align.set_bindings(self.bindings)
@@ -121,12 +123,14 @@ class DashboardTacticalSyncMixin:
                 entry_held_for_star = bool(not preserve_esc_entry and (detour_entry or star_entry))
                 if entry_held_for_star:
                     self.compass_align.update_compass(None)
-                self.compass_align.set_escape_vector_mode(True)
+                self.compass_align.set_escape_vector_mode(True, jump=self._escape_align_is_jump)
                 self.provider.set_compass_streaming(True, callback=self._on_compass_sample)
-                if not entry_held_for_star:
+                if not entry_held_for_star and (STEER_TO_JUMPS or not self._escape_align_is_jump):
                     align_msg = (
                         pick('도약 목표 자동 정렬 중', 'Auto-aligning to jump target')
                         if self._escape_align_is_jump
+                        else pick('비콘: 탈출 벡터', 'Beacon on escape vector')
+                        if self.spatial_beacon is not None and self.spatial_beacon.enabled
                         else pick('탈출 벡터 자동 정렬 중', 'Auto-aligning to escape vector')
                     )
                     self.deliver([self.engine.make_message(
@@ -190,6 +194,11 @@ class DashboardTacticalSyncMixin:
                     self._last_valid_near_planet_mono = 0.0
                     self._last_orbital_body_name = None
                     self._drain_queue(self._orbital_samples)
+        if getattr(self, '_was_near_planet', False) and not near_planet_now and not want_orbital_monitor:
+            # The planet can go out of range while a panel is open, when the monitor above is already off.
+            self.attitude_monitor.reset()
+            self.planetary_monitor.reset()
+        self._was_near_planet = bool(near_planet_now)
         if want_orbital_monitor and self._horizon_beacon_enabled and not horizon_err:
             if self.horizon_beacon is None:
                 self.horizon_beacon = HorizonAudioBeacon()
@@ -263,6 +272,10 @@ class DashboardTacticalSyncMixin:
                 active=flight_repeat_active,
                 axis_vks=axis_vks,
             )
+
+        sync_fss = getattr(self, '_sync_fss', None)
+        if callable(sync_fss):
+            sync_fss(gui_focus=gui_focus, in_game=in_game_now, dash_open=dash_open, foreground=beacons_fg)
 
         # Pure-RPM manual docking pad alignment monitor & audio beacon
         want_docking_monitor = (

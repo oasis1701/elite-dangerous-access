@@ -148,6 +148,7 @@ def read_ship_computer_hud(
     alarm_text: str | None = None
     flight_alarm_text: str | None = None
     generic_message: str | None = None
+    drive_prompt: str | None = None
     life_support_visible = False
     life_support_time: str | None = None
     life_support_label: str | None = None
@@ -167,7 +168,7 @@ def read_ship_computer_hud(
 
     def _read_info_panel_root(graph: DiscoveryPacket, root: dict) -> None:
         nonlocal log_last_index, log_num_added, log_any_visible
-        nonlocal middle_notif, right_notif, alarm_text, flight_alarm_text, generic_message
+        nonlocal middle_notif, right_notif, alarm_text, flight_alarm_text, generic_message, drive_prompt
         nonlocal life_support_visible, life_support_time, life_support_label, danger_visible
         nonlocal nav_alarm_state, prox_alarm_state, missile_alarm_state, flight_alarm_state
         nonlocal alarm_active, flight_alarm_active, objectives
@@ -212,7 +213,7 @@ def read_ship_computer_hud(
             graph,
             content,
             ('dangerIndicator', 'lifeSupportAlarm', 'middleNotification',
-             'rightNotification', 'notificationPanelStack', 'logPanel'),
+             'rightNotification', 'notificationPanelStack', 'logPanel', 'hyperspaceTimer'),
             cache,
             single_fn=_read_reference_fast,
         )
@@ -233,6 +234,11 @@ def read_ship_computer_hud(
                     _pick_first_text(ls_texts, 'timeAlert', 'time')
                     or next((_clean_hud_text(v) for _n, v in ls_texts if ':' in (v or '')), None)
                 )
+
+        # The jump and Supercruise Assist prompt. The game hides the whole part when there is none.
+        timer_ref = sub_refs.get('hyperspaceTimer')
+        if timer_ref is not None and timer_ref.get('own_visible') is not False:
+            drive_prompt = _read_text_ref(graph, timer_ref, 'label', cache)
 
         # Active NotificationQueue banners (strictly gated on vis + _showingMessage).
         middle_notif = _read_notification_queue_text(
@@ -509,6 +515,7 @@ def read_ship_computer_hud(
         alarm_text=alarm_text,
         flight_alarm_text=flight_alarm_text,
         generic_message=generic_message,
+        drive_prompt=drive_prompt,
         life_support_visible=life_support_visible,
         life_support_time=life_support_time,
         life_support_label=life_support_label,

@@ -49,9 +49,20 @@ def format_speed_value(speed_text: str | None, *, throttle_desired: float | None
     return s
 
 
-def format_throttle_value(desired: float | None, *, supercruise: bool = False) -> str | None:
+def format_throttle_value(
+    desired: float | None, *, supercruise: bool = False, top: float | None = None,
+) -> str | None:
+    """Word the lever position.
+
+    The gauge keeps the lever as a share of the top speed with full engine power, so a lever fully
+    forward reads 0.73 at even power. ``top`` is the present top speed on that scale, and dividing by
+    it gives the lever's own travel. Four lever steps recorded on 2026-12-23 came out at exactly 25,
+    50, 75 and 100 percent. Reverse and supercruise use another scale and keep the gauge's number.
+    """
     if desired is None or not math.isfinite(desired) or not (-1.05 <= desired <= 1.05):
         return None
+    if not supercruise and desired > 0 and top is not None and math.isfinite(top) and top > 0:
+        desired = min(1.0, desired / top)
     pct = round(abs(desired) * 100)
     if pct == 0:
         return _pick('스로틀 0%', 'Throttle 0%')
@@ -106,6 +117,18 @@ def _format_supercruise_eta(eta_seconds: float | None) -> str | None:
     if rem_m:
         return f'about {_plural_en(hours, "hour")} {_plural_en(rem_m, "minute")}'
     return f'about {_plural_en(hours, "hour")}'
+
+
+def format_time_at_current_speed(eta_seconds: float | None) -> str | None:
+    """Word the HUD's distance / speed figure, for example ``8 seconds at current speed``.
+
+    The ship slows all the way in, so on a good approach the figure stays near 7 seconds for a
+    minute. Calling it an ETA made it sound like an arrival time.
+    """
+    text = _format_supercruise_eta(eta_seconds)
+    if text is None:
+        return None
+    return _t('현재 속도로 {}', '{} at current speed', text.removeprefix('약 ').removeprefix('about '))
 
 
 def _format_target_combat_parts(
@@ -165,6 +188,20 @@ def _format_target_combat_parts(
     return parts
 
 
+def format_shield_value(shield_text: str | None, shields_up: bool | None = None) -> str | None:
+    """Word the shields. While they are down, the cockpit's percent is how far their restart has got.
+
+    They come on when it reaches 100 and then start at half strength, so the percent alone sounds like
+    nearly full shields when there are none.
+    """
+    if shields_up is not False:
+        return _t('보호막 {}', 'Shields {}', shield_text) if shield_text else None
+    m = re.search(r'[0-9]+(?:\.[0-9]+)?', shield_text or '')
+    if m is None or float(m.group()) <= 0.0:
+        return _pick('보호막 꺼짐', 'Shields down')
+    return _t('보호막 꺼짐, 재가동 중, {}', 'Shields down, restarting, {}', shield_text)
+
+
 def format_hud_telemetry(
     snapshot: HudTelemetrySnapshot | None,
     topic: str,
@@ -173,6 +210,7 @@ def format_hud_telemetry(
     docked: bool = False,
     supercruise: bool = False,
     receding: bool = False,
+    shields_up: bool | None = None,
 ) -> str:
     """Format a verified HudTelemetrySnapshot into concise bilingual NVDA flight telemetry.
 
@@ -193,7 +231,8 @@ def format_hud_telemetry(
         return _pick('비행 텔레메트리 확인 불가', 'Flight telemetry unavailable')
 
     speed_str = format_speed_value(snapshot.speed_text, throttle_desired=snapshot.throttle_desired)
-    throttle_str = format_throttle_value(snapshot.throttle_desired, supercruise=supercruise)
+    throttle_str = format_throttle_value(
+        snapshot.throttle_desired, supercruise=supercruise, top=snapshot.throttle_top)
     target_name = snapshot.target_name or destination_fallback
     target_dist = format_distance_value(snapshot.target_distance)
     eta_str: str | None = None
@@ -202,7 +241,7 @@ def format_hud_telemetry(
         try:
             from elite_access.flight_monitor import compute_supercruise_eta_seconds
             eta_s = compute_supercruise_eta_seconds(snapshot.target_distance, snapshot.speed_text)
-            eta_str = _format_supercruise_eta(eta_s)
+            eta_str = format_time_at_current_speed(eta_s)
         except Exception:
             eta_str = None
     receding_str = _pick('멀어지는 중', 'receding') if (supercruise and receding) else None
@@ -238,7 +277,7 @@ def format_hud_telemetry(
             else:
                 parts.append(_t('표적 거리 {}', 'Target distance {}', target_dist))
             if eta_str:
-                parts.append(_t('도달 {}', 'ETA {}', eta_str))
+                parts.append(eta_str)
             elif receding_str:
                 parts.append(receding_str)
             if snapshot.cruise_alignment:
@@ -250,8 +289,9 @@ def format_hud_telemetry(
 
     if topic == 'vitals':
         parts = []
-        if snapshot.shield_text:
-            parts.append(_t('보호막 {}', 'Shields {}', snapshot.shield_text))
+        shield_str = format_shield_value(snapshot.shield_text, shields_up)
+        if shield_str:
+            parts.append(shield_str)
         if snapshot.hull_text:
             parts.append(_t('선체 {}', 'Hull {}', snapshot.hull_text))
         if snapshot.heat_text:
@@ -267,7 +307,7 @@ def format_hud_telemetry(
         if target_dist:
             parts.append(f'{target_name} {target_dist}' if target_name else _t('거리 {}', 'distance {}', target_dist))
             if eta_str:
-                parts.append(_t('도달 {}', 'ETA {}', eta_str))
+                parts.append(eta_str)
             elif receding_str:
                 parts.append(receding_str)
         elif target_name:
@@ -286,8 +326,9 @@ def format_hud_telemetry(
             parts.append(speed_str if is_reversing_speed else _t('속도 {}', 'Speed {}', speed_str))
         if docked and (snapshot.speed_text in {'0', '0.0', None}):
             parts.append(_pick('도킹 중', 'Docked'))
-        if snapshot.shield_text:
-            parts.append(_t('보호막 {}', 'Shields {}', snapshot.shield_text))
+        shield_str = format_shield_value(snapshot.shield_text, shields_up)
+        if shield_str:
+            parts.append(shield_str)
         if snapshot.hull_text:
             parts.append(_t('선체 {}', 'Hull {}', snapshot.hull_text))
         if snapshot.heat_text:

@@ -14,6 +14,7 @@ from elite_access.enhanced_beacon import (
     ColliderSoundscapeEngine,
     EnhancedBeaconRouter,
     MIN_BEACON_DUCK_SCALE,
+    PATH_CLEAR_CHIME_GAIN,
     TurnCountdownMonitor,
     format_turn_directive,
     load_soundscape_wav_bytes,
@@ -28,7 +29,7 @@ from elite_access.spatial_beacon import SpatialCompassBeacon
 from native.collision_bridge import CollisionSpatialSnapshot
 from native.radar_bridge import RadarSnapshot, RadarSphere, compute_star_escape_vector
 from native.scaleform.models import CompassSnapshot
-from native.ship_state.views import ShipNavTargetView, ShipPhysicsView
+from native.ship_state.views import ShipEngineView, ShipNavTargetView, ShipPhysicsView, ShipStateSnapshot
 
 
 def _sphere(x: float, y: float, z: float, radius: float, *, is_hazard: bool = False) -> RadarSphere:
@@ -125,6 +126,17 @@ class SoundscapeAssetsTests(unittest.TestCase):
                 with wave.open(io.BytesIO(data), 'rb') as wf:
                     self.assertEqual(wf.getnchannels(), 1)
                     self.assertEqual(wf.getframerate(), 44100)
+
+    def test_path_clear_chime_is_smooth_and_not_louder_than_other_cues(self):
+        import array
+
+        with wave.open(str(ASSETS_DIR / 'path_clear_chime.wav'), 'rb') as wf:
+            samples = [s / 32768.0 for s in array.array('h', wf.readframes(wf.getnframes()))]
+        # Noise and clipped peaks make neighbouring samples jump; a clean chime never does.
+        self.assertLess(max(abs(b - a) for a, b in zip(samples, samples[1:])), 0.2)
+        self.assertLess(max(abs(s) for s in samples), 0.95)
+        self.assertLess(max(abs(s) for s in samples[:20] + samples[-20:]), 0.05)
+        self.assertLess(PATH_CLEAR_CHIME_GAIN, 0.9)
 
 
 class SpeedLookaheadAndRouterTests(unittest.TestCase):
@@ -409,10 +421,30 @@ class SpeedLookaheadAndRouterTests(unittest.TestCase):
         self.assertEqual(len(sol.colliders), 1)
         self.assertEqual(sol.colliders[0].kind, 'normal_obstacle')
         self.assertLess(sol.colliders[0].position_unit[0], -0.25)  # Obstacle sound on LEFT!
-        self.assertTrue(sol.detour_active)
-        self.assertGreater(sol.guided_vector[0], 0.25)  # Guide beacon steers RIGHT away from wall!
+        self.assertFalse(sol.detour_active)
+        self.assertEqual(sol.guided_vector, (0.0, 1.0, 0.0))  # the beacon stays on the destination
         self.assertLess(sol.beacon_duck_scale, 0.65)
         self.assertGreaterEqual(sol.beacon_duck_scale, MIN_BEACON_DUCK_SCALE)
+
+    def test_something_near_never_moves_the_beacon_in_normal_space(self):
+        # Heard on 2026-12-24 in a ring: "Obstacle detour, Turn right 21 degrees, up 36 degrees" with the station straight
+        # ahead. The game had only said that something is near, so the direction was made up.
+        dest = CompassSnapshot(
+            active=True, in_front=True, prev_dir=1,
+            vector=(0.0, 1.0, 0.0), azimuth_deg=0.0, elevation_deg=0.0,
+            off_axis_deg=0.0, aligned=True, validated=True,
+        )
+        router = EnhancedBeaconRouter()
+        for step, (impact, near) in enumerate(((0, 1), (0, 2), (1, 2), (2, 2), (0, 0), (0, 0), (0, 0))):
+            col = CollisionSpatialSnapshot(
+                ship_position=(0.0, 0.0, 0.0), ship_right=(1.0, 0.0, 0.0), ship_up=(0.0, 1.0, 0.0),
+                ship_forward=(0.0, 0.0, 1.0), impact_state=impact, proximity_state=near,
+            )
+            sol = router.evaluate(dest, collision_snap=col, supercruise=False, speed_text='221 m/s', now_mono=40.0 + step)
+            with self.subTest(impact=impact, near=near):
+                self.assertEqual(bool(sol.colliders), bool(impact or near))  # the hum stays
+                self.assertFalse(sol.detour_active or sol.detour_entered or sol.path_just_cleared)
+                self.assertIs(sol.guided_snapshot, dest)
 
 
 class SoundscapeEngineAndDuckingTests(unittest.TestCase):
@@ -782,7 +814,8 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
             collision_snap=col,
             supercruise=False,
             speed_ms_native=220.0,
-            ship_physics=phys_closing,
+            radar_snap=RadarSnapshot(visible=True, own_local_velocity_mps=(0.0, 220.0, 0.0)),
+            ship_physics=phys_receding,  # the ship body's own velocity can be left over and is not used
             now_mono=10.0,
         )
         sol_recede = EnhancedBeaconRouter().evaluate(
@@ -790,23 +823,48 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
             collision_snap=col,
             supercruise=False,
             speed_ms_native=220.0,
-            ship_physics=phys_receding,
+            radar_snap=RadarSnapshot(visible=True, own_local_velocity_mps=(0.0, -220.0, 0.0)),
+            ship_physics=phys_closing,
             now_mono=10.0,
         )
         self.assertEqual(sol_close.telemetry_source, 'ship_state_hub')
         self.assertGreater(sol_close.colliders[0].threat, sol_recede.colliders[0].threat)
 
-    def test_angular_velocity_suppresses_premature_settle_during_slow_turn(self):
-        phys_turning = ShipPhysicsView(
-            ship_pos=(0.0, 0.0, 0.0),
-            ship_right=(1.0, 0.0, 0.0),
-            ship_up=(0.0, 1.0, 0.0),
-            ship_forward=(0.0, 0.0, 1.0),
-            linear_velocity=(0.0, 0.0, 0.0),
-            angular_velocity=(0.0, 0.20, 0.0),  # ~11.46 deg/s
-            speed_m_s=0.0,
+    def test_a_speed_left_over_in_the_ship_body_is_not_used(self):
+        # Seen live on 2026-12-23: the body kept 114.6 m/s while the gauge and the engine said 73.
+        body = ShipPhysicsView(
+            ship_pos=(0.0, 0.0, 0.0), ship_right=(1.0, 0.0, 0.0), ship_up=(0.0, 1.0, 0.0),
+            ship_forward=(0.0, 0.0, 1.0), linear_velocity=(0.0, 0.0, 114.6), angular_velocity=(0.0, 0.0, 0.0),
+            speed_m_s=114.6,
         )
-        ang_dps = ship_angular_speed_deg_s(phys_turning)
+        for speed in (73.2, 0.0):
+            snap = ShipStateSnapshot(engine=ShipEngineView(speed_m_s=speed), physics=body)
+            self.assertEqual(snap.best_speed_m_s, speed)
+        self.assertEqual(ShipStateSnapshot(physics=body).best_speed_m_s, 114.6)
+
+    def test_no_spoken_angles_for_a_targeted_ship_but_detours_stay(self):
+        def snap(off):
+            return CompassSnapshot(active=True, in_front=off < 90, azimuth_deg=float(off), elevation_deg=0.0,
+                                   off_axis_deg=float(off), aligned=False, validated=True)
+
+        def fly(**kw):
+            mon, said, now = TurnCountdownMonitor(step_cooldown_s=0.35, settle_delay_s=0.35), [], 10.0
+            for off in (125, 100, 80, 62, 58, 44, 44, 44, 44):
+                now += 0.5
+                said.append(mon.update(snap(off), now_mono=now, **kw))
+            return mon, [c for c in said if c], now
+
+        self.assertTrue(fly()[1])
+        mon, said, now = fly(say_directions=False)
+        self.assertEqual(said, [])
+        # Back on a place to fly to: turning is spoken again, with nothing left over from the fight
+        self.assertIsNone(mon.update(snap(44), now_mono=now + 0.5))
+        self.assertEqual(mon.update(snap(28), now_mono=now + 1.0)[2], 'beacon:countdown:30')
+        cue = mon.update(snap(28), detour_active=True, detour_entered=True, say_directions=False, now_mono=now + 1.5)
+        self.assertEqual(cue[2], 'beacon:detour_enter')
+
+    def test_angular_velocity_suppresses_premature_settle_during_slow_turn(self):
+        ang_dps = ship_angular_speed_deg_s(ShipEngineView(speed_m_s=0.0, turning_deg_s=11.46))
         self.assertIsNotNone(ang_dps)
         self.assertGreater(ang_dps, 10.0)
 
@@ -820,6 +878,24 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
         # Once rotation stops (0 deg/s) and settle_delay elapses, settle readout fires cleanly!
         cue = mon.update(s1, angular_speed_deg_s=0.0, now_mono=11.05)
         self.assertIsNotNone(cue)
+        self.assertEqual(cue[2], 'beacon:turn_settle')
+
+    def test_final_angle_is_spoken_although_the_ship_body_still_turns(self):
+        """The ship body's copy stays unchanged for minutes. While it said "turning", the angle after a stop was never spoken."""
+        stale_body = ShipPhysicsView(
+            ship_pos=(0.0, 0.0, 0.0), ship_right=(1.0, 0.0, 0.0), ship_up=(0.0, 1.0, 0.0), ship_forward=(0.0, 0.0, 1.0),
+            linear_velocity=(0.0, 0.0, 0.0), angular_velocity=(0.0, 0.30, 0.0), speed_m_s=0.0)
+        self.assertIsNone(ship_angular_speed_deg_s(stale_body))
+        stopped = ship_angular_speed_deg_s(ShipEngineView(speed_m_s=0.0, turning_deg_s=0.0))
+        self.assertEqual(stopped, 0.0)
+        mon = TurnCountdownMonitor(step_cooldown_s=0.35, settle_delay_s=0.35)
+
+        def ahead(angle):
+            return CompassSnapshot(active=True, in_front=True, vector=(0.5, 0.8, 0.0), azimuth_deg=angle, elevation_deg=0.0,
+                                   off_axis_deg=angle, aligned=False, validated=True)
+        self.assertIsNone(mon.update(ahead(40.0), angular_speed_deg_s=20.0, now_mono=10.0))
+        self.assertIsNone(mon.update(ahead(35.0), angular_speed_deg_s=20.0, now_mono=10.1))
+        cue = mon.update(ahead(35.0), angular_speed_deg_s=stopped, now_mono=10.6)
         self.assertEqual(cue[2], 'beacon:turn_settle')
 
     def test_nav_target_safe_disengage_and_bilingual_directive(self):
@@ -885,16 +961,7 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
         self.assertGreater(scale_sc, 1.2)
 
         # Hyperspace angular velocity spike (>360 deg/s) returns None instead of blocking settle
-        phys_spike = ShipPhysicsView(
-            ship_pos=(0.0, 0.0, 0.0),
-            ship_right=(1.0, 0.0, 0.0),
-            ship_up=(0.0, 1.0, 0.0),
-            ship_forward=(0.0, 0.0, 1.0),
-            linear_velocity=(0.0, 0.0, 0.0),
-            angular_velocity=(233.8, 0.0, 0.0),
-            speed_m_s=0.0,
-        )
-        self.assertIsNone(ship_angular_speed_deg_s(phys_spike))
+        self.assertIsNone(ship_angular_speed_deg_s(ShipEngineView(speed_m_s=0.0, turning_deg_s=13398.0)))
 
     def test_radar_contact_directive_preserves_lock_hint_and_callback_safety_and_wav_guards(self):
         import queue
@@ -1163,16 +1230,16 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
             aligned=False, validated=True, source='cargo_scoop', scoop_in_range=True, target_name='Canister',
         )
         with use_language('ko'):
-            loc_ko = format_turn_directive(loc_detour, detour_active=True, detour_kind='planet_body', concise=True)
-            scoop_ko = format_turn_directive(scoop_detour, detour_active=True, detour_kind='normal_obstacle', concise=True)
+            loc_ko = format_turn_directive(loc_detour, detour_active=True, detour_kind='planet_body', concise=True, announce=True)
+            scoop_ko = format_turn_directive(scoop_detour, detour_active=True, detour_kind='normal_obstacle')
             self.assertIn('행성 우회', loc_ko)
             self.assertIn('오른쪽으로 30도', loc_ko)
             self.assertIn('장애물 우회', scoop_ko)
             self.assertIn('왼쪽으로 30도', scoop_ko)
         with use_language('en'):
-            loc_en = format_turn_directive(loc_detour, detour_active=True, detour_kind='planet_body', concise=True)
-            scoop_en = format_turn_directive(scoop_detour, detour_active=True, detour_kind='normal_obstacle', concise=True)
-            self.assertIn('Planet detour', loc_en)
+            loc_en = format_turn_directive(loc_detour, detour_active=True, detour_kind='planet_body', concise=True, announce=True)
+            scoop_en = format_turn_directive(scoop_detour, detour_active=True, detour_kind='normal_obstacle')
+            self.assertTrue(loc_en.startswith('Beacon guiding you around the planet, '), loc_en)
             self.assertIn('right 30 degrees', loc_en)
             self.assertIn('Obstacle detour', scoop_en)
             self.assertIn('left 30 degrees', scoop_en)
@@ -1415,6 +1482,7 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
                 rt._handle_compass_angle_hotkey()
                 self.assertEqual(len(delivered), 1)
                 self.assertIn('오른쪽으로 10도', delivered[0])
+                self.assertNotIn('Escape Vector', delivered[0])  # Left Alt + D names the destination.
                 self.assertNotIn('항성 우회', delivered[0])
                 self.assertNotIn('왼쪽으로 60도', delivered[0])
 
@@ -1481,7 +1549,9 @@ class ShipStateHubEnhancedBeaconTests(unittest.TestCase):
             self.assertIn('Threat 1', cleaned_en)
 
         # Attitude heading chatter suppressed while 3D beacon actively tracks combat radar target
-        class _Host(FlightMonitorsMixin):
+        from elite_access.runtime.glide_start import GlideStartMixin
+
+        class _Host(FlightMonitorsMixin, GlideStartMixin):
             def __init__(self, cmp_source: str) -> None:
                 self.stop = threading.Event()
                 self.provider = None

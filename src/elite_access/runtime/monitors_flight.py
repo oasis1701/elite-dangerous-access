@@ -9,14 +9,37 @@ from ..fuel_estimate import format_fuel_runtime
 from ..horizon_beacon import HorizonAudioBeacon
 from ..i18n import pick
 from ..post_jump_avoidance import parse_heat_percent
+from ..planetary_monitor import CRITICAL
 from ..proximity_beacon import ProximityAudioBeacon
+from ..scoop_target_filter import REFERENCE_MAX_AGE_S, ScoopAlarmFilter, fresh_scoop_reference
 from ..ui import UIProvider
+from ..ui.fss_polling import FSS_GUI_FOCUS
+
+WARNING_FROM = 75  # our own choice: "Slow down" and everything more urgent
 
 
 class FlightMonitorsMixin:
     """Mixin polling ShipComputerMonitor, FlightStateMonitor, and AttitudeSpeechMonitor."""
 
+    def _flight_alarms_off(self) -> bool:
+        """Impact and proximity alarms count only in the ship, in flight, once the game has settled."""
+        return bool(
+            getattr(self, '_awaiting_cockpit_location', False)
+            or self._read_valid_state('context.vehicle') != 'ship'
+            or self._read_valid_state('vehicle.docked') is not False
+        )
+
+    def _without_canister_alarms(self, snap):
+        """The ship computer's snapshot without proximity and impact alarms about the canister being scooped."""
+        self._scoop_filter_computer = getattr(self, '_scoop_filter_computer', None) or ScoopAlarmFilter()
+        now = time.monotonic()
+        fresh = now - float(getattr(self, '_latest_collision_snap_mono', 0.0) or 0.0) <= REFERENCE_MAX_AGE_S
+        return self._scoop_filter_computer.apply(
+            snap, getattr(self, '_latest_collision_snap', None) if fresh else None,
+            fresh_scoop_reference(getattr(self, '_latest_scoop_reference', None), now), now)
+
     def _poll_ship_computer_monitor(self, *, suppress_speech: bool = False):
+        """``suppress_speech`` is for the keys that read the messages out. A warning is spoken all the same."""
         if self.engine is None or self._ship_computer_samples.empty():
             return
 
@@ -24,16 +47,9 @@ class FlightMonitorsMixin:
 
         docked_val = _val('vehicle.docked')
         docked_now = docked_val is True
-        vehicle_now = _val('context.vehicle')
-        awaiting_cockpit = bool(getattr(self, '_awaiting_cockpit_location', False))
         # Suppress transient/uninitialized flight impact & proximity alarms while docked,
         # during Main Menu -> Solo Play loading, or before post-LoadGame Location + Status settle.
-        suppress_flight_alarms = bool(
-            docked_now
-            or awaiting_cockpit
-            or vehicle_now != 'ship'
-            or docked_val is not False
-        )
+        suppress_flight_alarms = self._flight_alarms_off()
         supercruise_now = _val('flight.supercruise') is True
         gui_focus_now = _val('navigation.gui_focus')
         dash_open_now = bool(self.dashboard_gate is not None and self.dashboard_gate.is_open)
@@ -52,6 +68,7 @@ class FlightMonitorsMixin:
             and is_fg_now
         )
 
+        scoop_open = _val('controls.cargo_scoop') is True and not supercruise_now
         batched_alerts: list[tuple[str, int, str]] = []
         prox_before = self.ship_computer_monitor.proximity_active() or self.ship_computer_monitor.recent_impact()
         latest_prox_level = 0
@@ -63,6 +80,11 @@ class FlightMonitorsMixin:
                 break
             if snap is None:
                 continue
+            settle = getattr(self, 'alarm_settle', None)
+            if settle is not None:
+                snap = settle.apply(snap, time.monotonic())
+            if scoop_open:
+                snap = self._without_canister_alarms(snap)
             self._last_generic_hud_message = getattr(snap, 'generic_message', None)
             p_state = getattr(snap, 'proximity_alarm_state', None)
             latest_prox_level = int(p_state) if isinstance(p_state, int) and p_state > 0 else 0
@@ -116,16 +138,27 @@ class FlightMonitorsMixin:
                 suppress_impact_speech=suppress_bare_impact,
                 suppress_flight_alarms=suppress_flight_alarms,
                 nearby_ship_confirmed=nearby_ship_confirmed,
+                scanner_open=gui_focus_now == FSS_GUI_FOCUS,
             )
             if alerts:
                 if docking_comp_now:
                     alerts = [a for a in alerts if a[2] != 'sc:proximity']
+                if any(a[2] == 'sc:orbital_drop' for a in alerts) and self._descending_to_glide():
+                    alerts = [a for a in alerts if a[2] != 'sc:orbital_drop']
+                if gui_focus_now == FSS_GUI_FOCUS:
+                    alerts = [a for a in alerts if not self._only_names_found_signal(a[0])
+                              and not (a[2] == 'sc:right' and self._only_repeats_count(a[0]))]
+                    screen = [a[0] for a in alerts if a[2] == 'sc:middle']
+                    if screen and not suppress_speech:
+                        self._fss_screen_said = ' '.join(screen), time.monotonic()
                 batched_alerts.extend(alerts)
         prox_after = self.ship_computer_monitor.proximity_active() or self.ship_computer_monitor.recent_impact()
         if prox_after != prox_before:
             self._sync_dashboard_context()
 
-        if batched_alerts and not suppress_speech:
+        if suppress_speech:  # the monitor counts them as said from now on, so a dropped warning would never come
+            batched_alerts = [a for a in batched_alerts if a[1] >= WARNING_FROM]
+        if batched_alerts:
             # Merge multiple alerts from the same poll into one message sorted by priority descending
             # so a second priority>=80 alert never interrupts and silences a higher-priority alert.
             # Coalesce redundant heat/fuel_main items per individual alert BEFORE combining so
@@ -268,7 +301,9 @@ class FlightMonitorsMixin:
         self._cached_engine_target_name = eng_tgt
 
         latest_cmp = (
-            self._resolve_live_compass_snapshot(self.provider.latest_compass_snapshot(max_age_s=1.5))
+            self._resolve_live_compass_snapshot(
+                self.provider.latest_compass_snapshot(max_age_s=1.5), for_destination=True,
+            )
             if isinstance(self.provider, UIProvider)
             else None
         )
@@ -303,7 +338,11 @@ class FlightMonitorsMixin:
             supercruise_assist=(_val('flight.supercruise_assist') is True),
             proximity_active=prox_now,
             recent_impact=impact_now,
+            ship_targeted=(_val('target.locked') is True),
         )
+        if getattr(self, '_planet_guiding', False) and self._planet_stage in ('around', 'gate', 'away'):
+            # On the way around or away from a planet the distance may grow, and that is right.
+            alerts = [a for a in alerts if a[2] != 'flight:sc_receding']
         verbosity = getattr(self.controller, 'verbosity', 'normal') if self.controller is not None else 'normal'
         speed_ms = None
         raw_spd = getattr(latest, 'speed_text', None)
@@ -369,7 +408,9 @@ class FlightMonitorsMixin:
         docked_now = _val('vehicle.docked') is True
         landed_now = _val('vehicle.landed') is True
         supercruise_now = _val('flight.supercruise') is True
-        glide_now = _val('flight.glide_mode') is True
+        _left, glide_now, leaving = self._flight_mode()
+        if leaving:
+            supercruise_now = False
         mass_locked_val = _val('flight.mass_locked')
         mass_locked_now = mass_locked_val if isinstance(mass_locked_val, bool) else None
         landing_gear_now = _val('controls.landing_gear') is True
@@ -400,6 +441,14 @@ class FlightMonitorsMixin:
         )
         verbosity = getattr(self.controller, 'verbosity', 'normal') if self.controller is not None else 'normal'
 
+        # Once docking is granted, only the docking guidance speaks. A pilot who docks by hand still hears the
+        # warnings about hitting the ground, and a docking computer needs none.
+        docking_computer = bool(getattr(self, '_docking_computer_active', False))
+        docking_now = docking_computer or bool(getattr(self, '_docking_granted_active', False))
+        guided_stage = self._planet_stage if getattr(self, '_planet_guiding', False) else None
+        destination_in_view = getattr(self, '_planet_stage', None) not in (None, 'around', 'away')
+        planet_id = getattr(self, '_planet_here_id', None)
+        destination_here = planet_id is not None and planet_id == getattr(self, '_status_dest_body_id', None)
         latest_by_key: dict[str, tuple[str, int, str]] = {}
         planet_alerts: list[tuple[str, int, str]] = []
         fire_terrain_chime = False
@@ -415,7 +464,7 @@ class FlightMonitorsMixin:
                 or (
                     raw_cmp is not None
                     and getattr(raw_cmp, 'active', False)
-                    and getattr(raw_cmp, 'source', None) in ('radar_target', 'radar_contact')
+                    and getattr(raw_cmp, 'source', None) in ('radar_target', 'radar_contact', 'tracked')
                 )
             )
         )
@@ -425,10 +474,12 @@ class FlightMonitorsMixin:
             except Exception:
                 break
             processed_any_sample = True
-            alerts = self.attitude_monitor.update(
-                snap, docked=docked_now, landed=landed_now, verbosity=verbosity,
-            )
-            if not beacon_combat_tracking:
+            # The fork's owner wants nose, roll and heading quiet near planets (2026-12-23). Left Alt+P reads
+            # them. 'quiet' leaves only the lines about the ship being upside down and upright again.
+            add_scanner = getattr(self, '_with_scanner_attitude', None)
+            seen = add_scanner(snap, supercruise_now) if callable(add_scanner) else snap
+            alerts = self.attitude_monitor.update(seen, docked=docked_now, landed=landed_now, verbosity='quiet')
+            if not beacon_combat_tracking and not docking_now:
                 for text, prio, key in alerts:
                     latest_by_key[key] = (text, prio, key)
             cue_res = self.planetary_monitor.update(
@@ -444,10 +495,13 @@ class FlightMonitorsMixin:
                 landing_gear=landing_gear_now,
                 hud_snap=hud_snap,
                 compass_snap=compass_snap,
+                guided_stage=guided_stage,
+                destination_in_view=destination_in_view,
+                destination_here=destination_here,
                 verbosity=verbosity,
             )
             self._orbital_hold_level = cue_res.hold_level
-            if cue_res.terrain_ready_chime:
+            if cue_res.terrain_ready_chime and not docking_now:
                 fire_terrain_chime = True
             for text, prio, key in cue_res.alerts:
                 latest_by_key[key] = (text, prio, key)
@@ -467,6 +521,9 @@ class FlightMonitorsMixin:
                 landing_gear=landing_gear_now,
                 hud_snap=hud_snap,
                 compass_snap=compass_snap,
+                guided_stage=guided_stage,
+                destination_in_view=destination_in_view,
+                destination_here=destination_here,
                 verbosity=verbosity,
             )
             self._orbital_hold_level = cue_res.hold_level
@@ -474,6 +531,22 @@ class FlightMonitorsMixin:
                 latest_by_key[key] = (text, prio, key)
                 planet_alerts.append((text, prio, key))
 
+        if leaving and not glide_now:
+            # For a moment nobody knows whether a glide begins, so only the ground itself may speak.
+            latest_by_key = {k: v for k, v in latest_by_key.items() if k in ('planet:pull_up', 'planet:gravity')}
+        if not getattr(self, '_glide_confirmed', True):
+            latest_by_key.pop('planet:glide_complete', None)
+            latest_by_key.pop('planet:glide_early_end', None)
+        feedback = getattr(self.controller, '_ship_feedback', None)
+        line = getattr(self.planetary_monitor, 'lines_m', {}).get('OC')
+        if feedback is not None and line is not None and body_name:
+            feedback.orbital_line = (body_name, line)
+        if docking_now:
+            latest_by_key = {
+                k: v for k, v in latest_by_key.items() if v[1] >= CRITICAL and not docking_computer
+            }
+        if guided_stage is not None:
+            self._orbital_hold_level = False  # the guide decides when to go down
         if self._orbital_hold_level != prev_hold_level and self.compass_align is not None:
             self.compass_align.update_context(orbital_hold_level=self._orbital_hold_level)
 

@@ -2,9 +2,7 @@
 
 Clean-room original synthesis for every combat audio slot:
 - ``crosshair_sine_1khz``: exact-period 1 kHz sine loop for continuous firing-cone lock
-- ``crosshair_pulse_up``: crisp rising two-note interval (1000 -> 1335 Hz, P4 up) for ABOVE (+el)
-- ``crosshair_pulse_level``: crisp single flat 1 kHz note for LEVEL (|el| <= 6 deg)
-- ``crosshair_pulse_down``: crisp falling two-note interval (1000 -> 749 Hz, P4 down) for BELOW (-el)
+- ``lock_tail_note``: lower note that joins the lock tone while the player is on the target's tail
 - ``hostile_radar_loop``: low-register ~240 Hz pulse loop for Layer 3 3D hostiles
 - ``lock_acquired`` / ``lock_lost``: target lock state transitions
 - ``hit_confirm``: short 38 ms hit-marker tick
@@ -16,24 +14,20 @@ into a directory pointed to by ``sound_dir`` or ``ELITE_ACCESS_COMBAT_SFX_DIR``.
 """
 from __future__ import annotations
 
-import io
 import math
 import os
 from pathlib import Path
-import struct
 from typing import Callable, Mapping
-import wave
 
 from .spatial_beacon import SAMPLE_RATE, _encode_wav_mono
 
 
 CROSSHAIR_BASE_HZ = 1000
+LOCK_TAIL_HZ = 667
 
 SOUND_KEYS: tuple[str, ...] = (
     'crosshair_sine_1khz',
-    'crosshair_pulse_up',
-    'crosshair_pulse_level',
-    'crosshair_pulse_down',
+    'lock_tail_note',
     'hostile_radar_loop',
     'lock_acquired',
     'lock_lost',
@@ -51,61 +45,10 @@ def synth_crosshair_sine_1khz(*, sample_rate: int = SAMPLE_RATE) -> bytes:
     return _encode_wav_mono(samples, sample_rate=sample_rate, peak_target=0.68)
 
 
-def _render_step_pulse_samples(
-    notes: tuple[tuple[float, float, float], ...],
-    *,
-    warm_harmonic: float = 0.0,
-    sample_rate: int = SAMPLE_RATE,
-) -> list[float]:
-    """Render raw normalized samples for a crisp, zero-click musical step pulse."""
-    total_dur = max(s + d for s, _f, d in notes)
-    n = int(sample_rate * total_dur)
-    samples = [0.0] * n
-    two_pi = 2.0 * math.pi
-    for start_t, freq, ndur in notes:
-        s0 = int(start_t * sample_rate)
-        sn = int(ndur * sample_rate)
-        att = max(1, int(0.004 * sample_rate))
-        rel = max(1, int(0.010 * sample_rate))
-        for j in range(sn):
-            idx = s0 + j
-            if idx >= n:
-                break
-            t = j / sample_rate
-            env = 1.0
-            if j < att:
-                env = 0.5 * (1.0 - math.cos(math.pi * j / att))
-            elif j > sn - rel:
-                env = 0.5 * (1.0 - math.cos(math.pi * (sn - j) / rel))
-            v = (1.0 - warm_harmonic) * math.sin(two_pi * freq * t) + warm_harmonic * math.sin(two_pi * (freq * 2.0) * t)
-            samples[idx] += v * env
-    return samples
-
-
-def _synth_step_pulse(
-    notes: tuple[tuple[float, float, float], ...],
-    *,
-    warm_harmonic: float = 0.0,
-    sample_rate: int = SAMPLE_RATE,
-) -> bytes:
-    """Synthesize a crisp, zero-click musical step pulse from ``(start_s, freq_hz, dur_s)`` tuples."""
-    samples = _render_step_pulse_samples(notes, warm_harmonic=warm_harmonic, sample_rate=sample_rate)
-    return _encode_wav_mono(samples, sample_rate=sample_rate, peak_target=0.68)
-
-
-def synth_crosshair_pulse_up(*, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """Synthesize a crisp rising two-note interval (1000 -> 1335 Hz, perfect 4th up) for ABOVE."""
-    return _synth_step_pulse(((0.0, 1000.0, 0.040), (0.044, 1334.84, 0.044)), warm_harmonic=0.0, sample_rate=sample_rate)
-
-
-def synth_crosshair_pulse_level(*, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """Synthesize a crisp single flat 1 kHz pulse signaling elevation LEVEL."""
-    return _synth_step_pulse(((0.0, 1000.0, 0.068),), warm_harmonic=0.0, sample_rate=sample_rate)
-
-
-def synth_crosshair_pulse_down(*, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """Synthesize a crisp falling two-note interval (1000 -> 749 Hz, perfect 4th down) for BELOW."""
-    return _synth_step_pulse(((0.0, 1000.0, 0.040), (0.044, 749.15, 0.044)), warm_harmonic=0.12, sample_rate=sample_rate)
+def synth_lock_tail_note(*, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Synthesize a seamless 1.0s sine at 667 Hz, a fifth below the lock tone."""
+    step = 2.0 * math.pi * LOCK_TAIL_HZ / sample_rate  # a whole number of cycles, so the loop has no seam
+    return _encode_wav_mono([math.sin(step * i) for i in range(sample_rate)], sample_rate=sample_rate, peak_target=0.68)
 
 
 def synth_hostile_radar_loop(*, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -263,9 +206,7 @@ def synth_target_destroyed(*, sample_rate: int = SAMPLE_RATE) -> bytes:
 
 SYNTH_TABLE: Mapping[str, Callable[..., bytes]] = {
     'crosshair_sine_1khz': synth_crosshair_sine_1khz,
-    'crosshair_pulse_up': synth_crosshair_pulse_up,
-    'crosshair_pulse_level': synth_crosshair_pulse_level,
-    'crosshair_pulse_down': synth_crosshair_pulse_down,
+    'lock_tail_note': synth_lock_tail_note,
     'hostile_radar_loop': synth_hostile_radar_loop,
     'lock_acquired': synth_lock_acquired,
     'lock_lost': synth_lock_lost,
@@ -303,85 +244,3 @@ class CombatSoundBank:
 
     def all_wavs(self) -> dict[str, bytes]:
         return {k: self.get_wav(k) for k in SOUND_KEYS}
-
-
-def synth_crosshair_demo_stereo_wav(
-    *,
-    state_fn: Callable[..., object],
-    sample_rate: int = SAMPLE_RATE,
-) -> bytes:
-    """Synthesize an 8.0s stereo demo WAV (Candidate B two-note intervals):
-    Left+Above (1000->1335 Hz) -> Level-Left (flat 1 kHz) -> Center Solid Lock -> Right+Below (1000->749 Hz)."""
-    dur = 8.0
-    n = int(sample_rate * dur)
-    two_pi = 2.0 * math.pi
-    pulses = {
-        'up': _render_step_pulse_samples(((0.0, 1000.0, 0.040), (0.044, 1334.84, 0.044)), warm_harmonic=0.0, sample_rate=sample_rate),
-        'level': _render_step_pulse_samples(((0.0, 1000.0, 0.068),), warm_harmonic=0.0, sample_rate=sample_rate),
-        'down': _render_step_pulse_samples(((0.0, 1000.0, 0.040), (0.044, 749.15, 0.044)), warm_harmonic=0.12, sample_rate=sample_rate),
-    }
-
-    left_buf = [0.0] * n
-    right_buf = [0.0] * n
-    solid_phase = 0.0
-    pulse_accum = 1.0
-
-    for i in range(n):
-        t = i / sample_rate
-        if t < 2.0:
-            st = state_fn(
-                azimuth_deg=-40.0, elevation_deg=30.0, off_axis_deg=50.0,
-                in_front=True, in_range=True, cone_enter_deg=10.0, cone_exit_deg=13.0,
-            )
-        elif t < 3.6:
-            frac = (t - 2.0) / 1.6
-            az = -25.0 + 13.0 * frac
-            st = state_fn(
-                azimuth_deg=az, elevation_deg=0.0, off_axis_deg=abs(az),
-                in_front=True, in_range=True, cone_enter_deg=10.0, cone_exit_deg=13.0,
-            )
-        elif t < 5.6:
-            st = state_fn(
-                azimuth_deg=0.0, elevation_deg=0.0, off_axis_deg=2.0,
-                in_front=True, in_range=True, cone_enter_deg=10.0, cone_exit_deg=13.0,
-            )
-        else:
-            st = state_fn(
-                azimuth_deg=35.0, elevation_deg=-30.0, off_axis_deg=46.0,
-                in_front=True, in_range=True, cone_enter_deg=10.0, cone_exit_deg=13.0,
-            )
-
-        if st.phase == 'lock':
-            solid_phase += two_pi * CROSSHAIR_BASE_HZ / sample_rate
-            sig = math.sin(solid_phase) * st.gain
-            left_buf[i] += sig * 0.7071
-            right_buf[i] += sig * 0.7071
-            pulse_accum = 1.0
-        elif st.phase == 'crosshair':
-            pulse_accum += st.pulse_hz / sample_rate
-            if pulse_accum >= 1.0:
-                pulse_accum -= 1.0
-                wav_p = pulses[st.elevation_zone]
-                pan = max(-1.0, min(1.0, st.pan))
-                ang = (pan + 1.0) * (math.pi * 0.25)
-                lg = st.gain * math.cos(ang)
-                rg = st.gain * math.sin(ang)
-                end_j = min(len(wav_p), n - i)
-                for j in range(end_j):
-                    s = wav_p[j]
-                    left_buf[i + j] += s * lg
-                    right_buf[i + j] += s * rg
-
-    buf = io.BytesIO()
-    with wave.open(buf, 'wb') as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        pcm = bytearray(n * 4)
-        pack_into = struct.pack_into
-        for i in range(n):
-            lv = max(-1.0, min(1.0, left_buf[i]))
-            rv = max(-1.0, min(1.0, right_buf[i]))
-            pack_into('<2h', pcm, i * 4, int(lv * 32767), int(rv * 32767))
-        wf.writeframes(bytes(pcm))
-    return bytes(buf.getvalue())

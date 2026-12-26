@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..i18n import format_degrees, pick, t
+from ..spatial_beacon import SUPERCRUISE_ALIGN_ENTER_DEG
 from .models import _is_finite_number
 
 _RE_THREAT_TOKEN = re.compile(r'\$USS_ThreatLevel:#threatLevel=([^;]+);', re.IGNORECASE)
@@ -59,9 +60,33 @@ def _detour_prefix(detour_kind: str | None) -> str:
         return pick('항성 우회', 'Star detour')
     if detour_kind == 'planet_body':
         return pick('행성 우회', 'Planet detour')
+    if detour_kind == 'planet_around':
+        return pick('우회 경로', 'Way around')
+    if detour_kind == 'planet_away':
+        return pick('벗어나는 경로', 'Way out')
+    if detour_kind == 'planet_gate':
+        return pick('하강 준비', 'Before the descent')
     if detour_kind == 'normal_obstacle':
         return pick('장애물 우회', 'Obstacle detour')
     return pick('안전 우회', 'Detour')
+
+
+def _beacon_leads(detour_kind: str | None, has_goal: bool) -> str:
+    """What the beacon does now, for the line that announces a way around. Without a goal there is nothing on the other side."""
+    if not has_goal and detour_kind == 'hazard_star':
+        return pick('비콘이 항성에서 멀어지도록 안내', 'Beacon guiding you away from the star')
+    if not has_goal and detour_kind == 'planet_body':
+        return pick('비콘이 행성에서 멀어지도록 안내', 'Beacon guiding you away from the planet')
+    if detour_kind == 'hazard_star':
+        return pick('비콘이 항성 우회 안내', 'Beacon guiding you around the star')
+    if detour_kind == 'planet_body':
+        return pick('비콘이 행성 우회 안내', 'Beacon guiding you around the planet')
+    return pick('비콘이 우회 안내', 'Beacon guiding you around it')
+
+
+def _within_precise(snapshot: Any) -> bool:
+    off = getattr(snapshot, 'off_axis_deg', None)
+    return _is_finite_number(off) and float(off) <= SUPERCRUISE_ALIGN_ENTER_DEG
 
 
 def format_turn_directive(
@@ -74,14 +99,22 @@ def format_turn_directive(
     jump_ready: bool = False,
     safe_disengage_ready: bool = False,
     lock_key_hint: str | None = None,
+    announce: bool = False,
+    has_goal: bool = True,
+    precise: bool = False,
 ) -> str:
-    """Format an action-oriented KO/EN turn directive aligned with 3D guide beacon polarity."""
+    """Format an action-oriented KO/EN turn directive aligned with 3D guide beacon polarity.
+
+    ``precise`` says that the beacon uses its narrow supercruise limits, so "Aligned ahead" waits for them too.
+    """
     clean_dest = clean_beacon_destination_name(destination_name)
     src = getattr(snapshot, 'source', 'compass') if snapshot is not None else 'compass'
+    if src in ('tracked', 'no_scanner') and not getattr(snapshot, 'active', False):
+        return pick('스캐너 정보 없음', 'No scanner reading')
     if (
         snapshot is not None
         and not detour_active
-        and src in ('cargo_scoop', 'location_pointer', 'radar_target', 'radar_contact')
+        and src in ('cargo_scoop', 'location_pointer', 'radar_target', 'radar_contact', 'tracked')
     ):
         from native.scaleform.hud.compass_math import format_compass_direction
 
@@ -93,7 +126,10 @@ def format_turn_directive(
         )
 
     prefix_parts: list[str] = []
-    if detour_active:
+    if detour_active and announce:
+        prefix_parts.append(_beacon_leads(detour_kind, has_goal))
+    elif detour_active and not concise:
+        # The way around is announced once, so the short turn lines need not repeat it.
         prefix_parts.append(_detour_prefix(detour_kind))
     elif not concise and clean_dest:
         prefix_parts.append(str(clean_dest))
@@ -103,7 +139,7 @@ def format_turn_directive(
         no_dest = pick('선택된 목적지 없음', 'No destination selected')
         return f'{prefix}{no_dest}' if prefix else no_dest
 
-    if getattr(snapshot, 'aligned', False) and not detour_active:
+    if getattr(snapshot, 'aligned', False) and not detour_active and (not precise or _within_precise(snapshot)):
         if safe_disengage_ready:
             return f'{prefix}{pick("정면 정렬, 안전 해제 가능", "Aligned ahead, safe disengage ready")}'
         if jump_ready:
@@ -119,18 +155,19 @@ def format_turn_directive(
     in_front = bool(getattr(snapshot, 'in_front', True))
 
     el_abs = int(round(abs(el)))
-    if el >= 5.0:
+    least = 2.0 if precise and not detour_active else 5.0  # outside 4 degrees one of the two is always above 2
+    if el >= least:
         v_part = t('위로 {deg}', 'up {deg}', deg=format_degrees(el_abs))
-    elif el <= -5.0:
+    elif el <= -least:
         v_part = t('아래로 {deg}', 'down {deg}', deg=format_degrees(el_abs))
     else:
         v_part = None
 
     if in_front:
         az_abs = int(round(abs(az)))
-        if az >= 5.0:
+        if az >= least:
             h_part = t('오른쪽으로 {deg}', 'right {deg}', deg=format_degrees(az_abs))
-        elif az <= -5.0:
+        elif az <= -least:
             h_part = t('왼쪽으로 {deg}', 'left {deg}', deg=format_degrees(az_abs))
         else:
             h_part = None
@@ -141,6 +178,11 @@ def format_turn_directive(
             core = t('{h} 회전', 'Turn {h}', h=h_part)
         elif v_part:
             core = t('{v} 회전', 'Pitch {v}', v=v_part)
+        elif detour_active and detour_kind in ('planet_around', 'planet_gate', 'planet_away'):
+            where = _detour_prefix(detour_kind)
+            return pick(f'{where} 방향 유지', f'Hold course, {where.lower()}')
+        elif detour_active and announce:
+            core = pick('방향 유지', 'hold course')
         elif detour_active:
             return pick(
                 f'{_detour_prefix(detour_kind)} 방향 유지',
@@ -254,8 +296,14 @@ class TurnCountdownMonitor:
         aligned_suppress_deg: float = 9.0,
         angular_speed_deg_s: float | None = None,
         now_mono: float | None = None,
+        say_directions: bool = True,
+        has_goal: bool = True,
+        precise: bool = False,
     ) -> tuple[str, int, str] | None:
-        """Process one guided compass tick; return optional ``(text, priority, key)``."""
+        """Process one guided compass tick; return optional ``(text, priority, key)``.
+
+        ``say_directions=False`` keeps the angles unspoken; detours and a cleared path are still spoken.
+        """
         now = time.monotonic() if now_mono is None else float(now_mono)
         if snapshot is None or not getattr(snapshot, 'active', False):
             if path_just_cleared:
@@ -272,7 +320,7 @@ class TurnCountdownMonitor:
         el = float(raw_el) if _is_finite_number(raw_el) else 0.0
         off = float(raw_off) if _is_finite_number(raw_off) else 0.0
         in_front = bool(getattr(snapshot, 'in_front', True))
-        aligned = bool(getattr(snapshot, 'aligned', False)) and not detour_active
+        aligned = bool(getattr(snapshot, 'aligned', False)) and not detour_active and (not precise or _within_precise(snapshot))
 
         # High-value state transitions fire even in quiet verbosity.
         if path_just_cleared:
@@ -304,6 +352,8 @@ class TurnCountdownMonitor:
                 detour_active=True,
                 detour_kind=detour_kind,
                 concise=True,
+                announce=True,
+                has_goal=has_goal,
             )
             return (text, 66, 'beacon:detour_enter')
 
@@ -323,6 +373,12 @@ class TurnCountdownMonitor:
         if verbosity == 'quiet':
             return None
 
+        if not say_directions:
+            self._moving = False
+            self._last_step_bucket = None
+            self._anchor_off = self._milestone_ref_off = off
+            return None
+
         if aligned or off <= aligned_suppress_deg:
             self._moving = False
             self._last_step_bucket = None
@@ -338,7 +394,7 @@ class TurnCountdownMonitor:
             self._last_move_mono = now
             self._anchor_off = off
         elif _is_finite_number(angular_speed_deg_s) and float(angular_speed_deg_s) >= 6.0:
-            # 1-hop ShipPhysicsComponent confirms active ship rotation during slow deliberate turns
+            # The engine says that the ship is still turning, however slowly
             self._moving = True
             self._last_move_mono = now
 
@@ -351,7 +407,16 @@ class TurnCountdownMonitor:
                 self._milestone_ref_off = off
                 self._last_step_spoke_mono = now
                 self._last_settled_off = float(milestone)
-                text = self._format_step_callout(milestone, az=az, el=el, in_front=in_front)
+                spoken_deg = milestone
+                if (
+                    getattr(snapshot, 'source', None) == 'cargo_scoop'
+                    and not detour_active
+                    and not getattr(snapshot, 'scoop_out_of_cone', False)
+                ):  # the scoop panel's doubled scale, not a detour or a radar direction
+                    from native.scaleform.hud.compass_math import cargo_scoop_true_deg
+
+                    spoken_deg = round(cargo_scoop_true_deg(milestone))
+                text = self._format_step_callout(spoken_deg, az=az, el=el, in_front=in_front)
                 return (text, 46, f'beacon:countdown:{milestone}')
 
         # 2. Settled exact-angle turn directive once steering pauses

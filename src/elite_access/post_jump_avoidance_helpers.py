@@ -50,7 +50,7 @@ _HEAVY_SHIPS = frozenset({
 DEFAULT_AVOIDANCE_KEYS: dict[str, tuple[str, tuple[str, ...]]] = {
     'stop_speed': ('Key_X', ()),
     'cruise_speed': ('Key_F3', ()),
-    'pitch_up': ('Key_I', ()),
+    'pitch_up': ('Key_K', ()),
     'roll_right': ('Key_Period', ()),
 }
 
@@ -155,8 +155,8 @@ def format_post_jump_arrival_lead(
     """Return localized FSDJump arrival guidance matching the active post-jump mode."""
     if post_jump_avoidance_enabled and seamless_post_jump_beacon:
         return pick(
-            '항성 앞 도착, 자동 감속 후 3D 우회 비콘을 켭니다',
-            'Arrived at star, auto-dethrottling and enabling 3D detour beacon',
+            '항성 앞 도착, 스로틀 0',
+            'Arrived at star, throttle zero',
         )
     if post_jump_avoidance_enabled:
         return pick(

@@ -395,7 +395,7 @@ class CombatSurvivalMonitorTests(unittest.TestCase):
             missile_locked=True,
         )
         ko_summary = self.mon.format_combat_summary(combat, hud)
-        self.assertIn('표적 Anaconda', ko_summary)
+        self.assertTrue(ko_summary.startswith('Anaconda, '), ko_summary)
         self.assertIn('1.8km', ko_summary)
         self.assertIn('WANTED', ko_summary)
         self.assertIn('보호막 42%', ko_summary)
@@ -409,7 +409,7 @@ class CombatSurvivalMonitorTests(unittest.TestCase):
 
         with use_language('en'):
             en_summary = self.mon.format_combat_summary(combat, hud)
-            self.assertIn('Target Anaconda', en_summary)
+            self.assertTrue(en_summary.startswith('Anaconda, '), en_summary)
             self.assertIn('Shields 42%', en_summary)
             self.assertIn('Hull 78%', en_summary)
             self.assertIn('Subsystem Power Plant 60%', en_summary)

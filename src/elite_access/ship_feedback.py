@@ -12,7 +12,9 @@ from typing import Any, Mapping
 
 from .accessibility import AccessibilityEngine, FOCUS, INFO, WARNING
 from .dashboard import SCOOPABLE_STAR_CLASSES, find_module_issues, format_module_label
+from .exploration_speech import ExplorationSpeech
 from .i18n import format_credits, format_tons, pick, plural_en, t
+from .planetary_monitor import line_height_text
 from .post_jump_avoidance_helpers import format_post_jump_arrival_lead
 from .protocol import Observation, SpeechMessage
 from .state_catalog import state_entry_value
@@ -30,7 +32,7 @@ _NON_STATION_POI_RE = re.compile(
     r'\b[a-e]\s+ring\b',
     re.IGNORECASE,
 )
-_TARGET_HULL_MILESTONES: tuple[int, ...] = (75, 50, 25, 10)
+_TARGET_HULL_MILESTONES: tuple[int, ...] = (90, 80, 70, 60, 50, 40, 30, 20, 10)
 _TARGET_HEALTH_STEP_PCT: float = 25.0
 
 
@@ -71,7 +73,6 @@ class ShipOperationFeedback:
         ('flight.glide_mode', '글라이드 모드 진입', 'Glide engaged', '글라이드 모드 종료', 'Glide ended', 'ship:glide_mode', INFO),
         ('flight.scooping_fuel', '연료 스쿠핑 시작', 'Fuel scooping started', '연료 스쿠핑 종료', 'Fuel scooping ended', 'ship:fuel_scoop', INFO),
         ('flight.supercruise_overcharge', '슈퍼크루즈 과충전 활성화', 'Supercruise Overcharge active', '슈퍼크루즈 과충전 해제', 'Supercruise Overcharge disengaged', 'ship:sco', FOCUS),
-        ('flight.supercruise_assist', '슈퍼크루즈 어시스트 활성화', 'Supercruise Assist active', '슈퍼크루즈 어시스트 해제', 'Supercruise Assist disengaged', 'ship:sca', FOCUS),
         ('context.in_operation', '오퍼레이션 모드 진입', 'Operation mode entered', '오퍼레이션 모드 종료', 'Operation mode exited', 'ship:in_operation', INFO),
     )
 
@@ -137,7 +138,8 @@ class ShipOperationFeedback:
             ),
             WARNING, 'ship:npc_warning', True,
         ),
-        (('$STATION_docking_denied',), FOCUS, 'ship:station_notice', False),
+        # The bare '$STATION_docking_denied;' only repeats the DockingDenied event. Longer forms add a reason.
+        (('$STATION_docking_denied_',), FOCUS, 'ship:station_notice', False),
         (('$STATION_NoFireZone_entered', '$STATION_NoFireZone_exited'), INFO, 'ship:nofire_zone', False),
         (
             ('$Police_StartScan', '$Police_ArrivedAtInvestigation', '$Police_ThankYouPassedStopAndSearch'),
@@ -145,13 +147,14 @@ class ShipOperationFeedback:
         ),
     )
 
-    # Routine NPC/docking chatter suppressed in normal mode (keeps $STATION_docking_denied allowed).
+    # Routine NPC/docking chatter suppressed in normal mode.
     _RECEIVE_TEXT_SUPPRESS_PREFIXES: tuple[str, ...] = (
         '$COMMS_entered',
         '$STATION_docking_granted',
         '$STATION_docking_requested',
         '$STATION_docking_cancelled',
         '$STATION_docking_timeout',
+        '$STATION_docking_denied;',
         '$DockingChatter_',
         '$Commuter_',
     )
@@ -161,6 +164,7 @@ class ShipOperationFeedback:
 
     def __init__(self, engine: AccessibilityEngine) -> None:
         self.engine = engine
+        self.exploration = ExplorationSpeech(engine)
         self._seeded_status = False
         self._prev_bools: dict[str, bool] = {}
         self._prev_pips: tuple[float, float, float] | None = None
@@ -191,6 +195,8 @@ class ShipOperationFeedback:
         self._heat_damage_count = 0
         self._last_uss_drop: tuple[str | None, str | None] | None = None
         self._last_destination_drop: str | None = None
+        self._dropped_out = False  # out of supercruise since the last SupercruiseExit
+        self._supercruise_entry_ts: str | None = None
         self._after_star_emergency_exit = False
         self._slot_modules: dict[str, dict[str, Any]] = {}
         self._prev_module_issues: set[str] = set()
@@ -278,6 +284,13 @@ class ShipOperationFeedback:
         if btype == 'Planet' and not in_glide and not in_planetary_descent:
             return True
         return False
+
+    def _orbital_line_text(self, body: str) -> str:
+        """The height of the game's OC mark, if the altimeter of this very planet has been read."""
+        planet, metres = getattr(self, 'orbital_line', None) or (None, None)
+        if metres is None or not isinstance(planet, str) or planet.casefold() != body.strip().casefold():
+            return ''
+        return f', {line_height_text(metres)}'
 
     def _current_fuel_percent(self) -> int | None:
         fuel_e = self.engine.read_state('fuel.main')
@@ -478,7 +491,7 @@ class ShipOperationFeedback:
         return messages
 
     def _on_journal(self, event: str | None, data: Mapping[str, Any], *, verbosity: str) -> list[SpeechMessage]:
-        messages: list[SpeechMessage] = []
+        messages = self.exploration.on_journal(event, data, verbosity=verbosity)
         if event == 'LoadGame':
             self._post_interdiction_escape_armed = False
             self._after_star_emergency_exit = False
@@ -896,7 +909,7 @@ class ShipOperationFeedback:
                         elif shield > self._target_shield_last_spoken + 10.0:
                             self._target_shield_last_spoken = shield
 
-                    # Hull tracking (initial reveal vs milestone crossings 75/50/25/10%)
+                    # Hull tracking (initial reveal vs every 10%)
                     if hull is not None:
                         if not self._target_hull_seen:
                             self._target_hull_seen = True
@@ -1056,6 +1069,7 @@ class ShipOperationFeedback:
             drop_type = data.get('Type_Localised') or data.get('Type')
             self._last_destination_drop = drop_type.strip() if isinstance(drop_type, str) else ''
         elif event == 'SupercruiseEntry':
+            self._dropped_out, self._supercruise_entry_ts = False, data.get('timestamp')
             self._last_uss_drop = None
             self._last_destination_drop = None
             self._post_interdiction_escape_armed = False
@@ -1085,6 +1099,7 @@ class ShipOperationFeedback:
                     WARNING, 'ship:star_escape_supercruise:hot', scope='journal_event',
                 ))
         elif event == 'SupercruiseExit':
+            self._dropped_out = True
             body = data.get('Body')
             body_name = body.strip() if isinstance(body, str) and body.strip() else None
             btype = data.get('BodyType')
@@ -1135,6 +1150,13 @@ class ShipOperationFeedback:
                     )
                 )
                 messages.append(self.engine.make_message(text, FOCUS, 'ship:supercruise_exit_detail', scope='journal_event'))
+            elif btype == 'Star' and destination_drop and destination_drop != body_name:
+                # A locked drop beside the star, such as the Nav Beacon, is a normal arrival.
+                self._after_star_emergency_exit = False
+                if verbosity != 'quiet' and not destination_drop.startswith('$'):
+                    messages.append(self.engine.make_message(
+                        t('{place} 도착', 'Arrived at {place}', place=destination_drop),
+                        FOCUS, 'ship:supercruise_exit_detail', scope='journal_event'))
             elif btype == 'Star':
                 self._after_star_emergency_exit = True
                 text = (
@@ -1187,6 +1209,7 @@ class ShipOperationFeedback:
             else:
                 self._after_star_emergency_exit = False
         elif event == 'FSDJump':
+            self._dropped_out = False
             self._after_star_emergency_exit = False
             self._last_destination_drop = None
             self._post_interdiction_escape_armed = False
@@ -1255,15 +1278,19 @@ class ShipOperationFeedback:
                 ))
         elif event == 'NavRouteClear':
             messages.append(self.engine.make_message(
-                pick('항로가 해제되었습니다', 'Route cleared'),
+                pick('설정된 항로가 해제되었습니다', 'Plotted route cleared'),
                 INFO, 'ship:nav_route_cleared', scope='journal_event',
             ))
         elif event == 'ApproachBody' and verbosity != 'quiet':
             body = data.get('Body')
-            if isinstance(body, str) and body.strip():
+            # The game names the planet again in the second of a drop to normal space, and when the ship enters
+            # supercruise low over it. The first is no orbital cruise at all, and the second not at its line.
+            started_low = data.get('timestamp') is not None and data.get('timestamp') == self._supercruise_entry_ts
+            if isinstance(body, str) and body.strip() and not self._dropped_out:
                 messages.append(self.engine.make_message(
-                    t('{body} 궤도 진입', 'Approaching {body} orbit', body=body.strip()),
-                    INFO, 'ship:approach_body', scope='journal_event',
+                    t('{body} 궤도 크루즈 진입{line}', 'Entering orbital cruise, {body}{line}', body=body.strip(),
+                      line='' if started_low else self._orbital_line_text(body)),
+                    FOCUS, 'ship:approach_body', scope='journal_event',
                 ))
         elif event == 'LeaveBody':
             self._clear_settlement_arm()
@@ -1271,8 +1298,8 @@ class ShipOperationFeedback:
                 body = data.get('Body')
                 if isinstance(body, str) and body.strip():
                     messages.append(self.engine.make_message(
-                        t('{body} 궤도 이탈', 'Leaving {body} orbit', body=body.strip()),
-                        INFO, 'ship:leave_body', scope='journal_event',
+                        t('궤도 크루즈 이탈{line}', 'Leaving orbital cruise{line}', line=self._orbital_line_text(body)),
+                        FOCUS, 'ship:leave_body', scope='journal_event',
                     ))
         elif event == 'ApproachSettlement':
             ts = str(data.get('timestamp') or '')

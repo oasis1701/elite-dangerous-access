@@ -58,6 +58,32 @@ class MessagesMixin:
             self._current_message = msg
             return [msg] if self.message_is_current(msg) else []
 
+    def current_details_text(self) -> str | None:
+        """Return the facts and description of the External Panel's open Details pop-up.
+
+        Any key press, Left Alt included, drops the live snapshot until the next read, so the last
+        announced focus stands in for it. That history is cleared when the panel closes.
+        """
+        from native.scaleform.labels import POPUP_LABELS
+        with self._lock:
+            snap = self._current_snapshot or self._prev_announced
+            if (snap is None or self._paused_for_dashboard
+                    or getattr(snap, 'root_class', None) != 'CockpitExternalPanelApp'
+                    or getattr(snap, 'popup_label', None) != POPUP_LABELS['InfoPopup']):
+                return None
+            return getattr(snap, 'description', None)
+
+    def current_reader_lines(self) -> str | tuple[str, ...] | None:
+        """What Left Alt and the arrows read here: the open Details text, the Fire Groups summary or a mission."""
+        details = self.current_details_text()
+        if details:
+            return details
+        with self._lock:
+            snap = self._current_snapshot or self._prev_announced
+            if snap is None or self._paused_for_dashboard:
+                return None
+            return getattr(snap, 'reader_lines', None) or None
+
     def message_is_current(self, message: SpeechMessage) -> bool:
         with self._lock:
             self._sync_input_locked()

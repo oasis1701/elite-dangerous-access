@@ -267,6 +267,8 @@ def read_orbital_hud(
     altitude_ratio: float | None = None
     marker_low_text: str | None = None
     marker_high_text: str | None = None
+    marker_low_ratio: float | None = None
+    marker_high_ratio: float | None = None
     gravity_g: float | None = None
     landing_guide_shown = False
     landing_guide_state = 0
@@ -284,6 +286,7 @@ def read_orbital_hud(
         nonlocal active, pitch_deg, roll_deg, raw_rot_deg, heading_deg
         nonlocal pitch_sweet_min, pitch_sweet_max, pitch_danger_min, pitch_danger_max
         nonlocal altitude_text, altitude_ratio, marker_low_text, marker_high_text, gravity_g
+        nonlocal marker_low_ratio, marker_high_ratio
         nonlocal landing_guide_shown, landing_guide_state, suitable_terrain, landing_locked
         nonlocal pitch_lock_ratio, roll_lock_ratio, landing_feedback
         nonlocal rate_of_descent_shown, rate_of_descent_danger
@@ -370,14 +373,20 @@ def read_orbital_hud(
             alt_ref = root_refs.get('altimeter')
             if alt_ref is not None and alt_ref.get('own_visible') is not False:
                 alt_vals = _batch_fields(
-                    graph, alt_ref, (('_shown', 'boolean'), ('_altitude', 'number')), cache,
-                    single_fn=_read_field_fast, number_fn=_read_number_field,
+                    graph, alt_ref,
+                    (('_shown', 'boolean'), ('_altitude', 'number'),
+                     ('_minorIndicatorPosition0', 'number'), ('_minorIndicatorPosition1', 'number')),
+                    cache, single_fn=_read_field_fast, number_fn=_read_number_field,
                 )
                 alt_shown = (alt_vals.get('_shown') is not False)
                 if alt_shown:
                     alt_r = alt_vals.get('_altitude')
                     if isinstance(alt_r, (int, float)) and math.isfinite(alt_r):
-                        altitude_ratio = round(float(alt_r), 4)
+                        altitude_ratio = round(float(alt_r), 6)
+                    # Where the two marks sit on the same scale, for example OC and DRP in orbital cruise
+                    marker_low_ratio, marker_high_ratio = (
+                        round(float(v), 6) if isinstance(v, (int, float)) and math.isfinite(v) and 0.0 < v <= 1.0 else None
+                        for v in (alt_vals.get('_minorIndicatorPosition0'), alt_vals.get('_minorIndicatorPosition1')))
                     alt_refs = _batch_refs(
                         graph, alt_ref,
                         ('indicator', 'indicatorMinor0', 'indicatorMinor1', 'locationInfo'),
@@ -573,6 +582,8 @@ def read_orbital_hud(
         altitude_ratio=altitude_ratio,
         marker_low_text=marker_low_text,
         marker_high_text=marker_high_text,
+        marker_low_ratio=marker_low_ratio,
+        marker_high_ratio=marker_high_ratio,
         gravity_g=gravity_g,
         landing_guide_shown=landing_guide_shown,
         landing_guide_state=landing_guide_state,
@@ -597,35 +608,30 @@ def orbital_is_level(snap: OrbitalHudSnapshot | None, *, level_tol: float = 2.5)
 
 
 def format_pitch_korean(pitch_deg: float | None, *, level_tol: float = 2.5) -> str | None:
+    """Where the nose points against the horizon. A state, never an instruction."""
     if pitch_deg is None:
         return None
     if abs(pitch_deg) <= level_tol:
-        return _pick('기수 수평', 'Nose level')
-    deg_i = max(1, int(round(abs(pitch_deg))))
-    deg_txt = _format_degrees(deg_i)
-    return (
-        _t('기수 수평 위 {}', 'Nose {} above horizon', deg_txt)
-        if pitch_deg > 0
-        else _t('기수 수평 아래 {}', 'Nose {} below horizon', deg_txt)
-    )
+        return _pick('기수 수평', 'nose level')
+    deg = _format_degrees(max(1, int(round(abs(pitch_deg)))))
+    # "Up" and "down" are only for what to do with the stick, because they turn around when the ship is upside down.
+    if pitch_deg > 0:
+        return _t('기수 수평 위 {}', 'nose {} above the horizon', deg)
+    return _t('기수 수평 아래 {}', 'nose {} below the horizon', deg)
 
 
 def format_roll_korean(roll_deg: float | None, *, level_tol: float = 2.5) -> str | None:
+    """How the wings are tilted now. A state, so it names the low side and not the way to roll."""
     if roll_deg is None:
         return None
     if abs(roll_deg) <= level_tol:
-        return _pick('롤 수평', 'Roll level')
-    deg_i = max(1, int(round(abs(roll_deg))))
-    deg_txt = _format_degrees(deg_i)
-    if _is_korean():
-        side = '왼쪽으로' if roll_deg > 0.0 else '오른쪽으로'
-        if abs(roll_deg) > 90.0:
-            return f'기체 뒤집힘 {side} 롤 {deg_txt}'
-        return f'롤 {side} {deg_txt}'
-    side_en = 'left' if roll_deg > 0.0 else 'right'
-    if abs(roll_deg) > 90.0:
-        return f'Inverted, roll {side_en} {deg_txt}'
-    return f'Roll {side_en} {deg_txt}'
+        return _pick('날개 수평', 'wings level')
+    deg = _format_degrees(max(1, int(round(abs(roll_deg)))))
+    if roll_deg > 0.0:
+        tilt = _t('오른쪽으로 {} 기울어짐', 'tilted right {}', deg)
+    else:
+        tilt = _t('왼쪽으로 {} 기울어짐', 'tilted left {}', deg)
+    return _t('뒤집힘, {}', 'upside down, {}', tilt) if abs(roll_deg) > 90.0 else tilt
 
 
 def format_heading_korean(heading_deg: float | None) -> str | None:
@@ -636,15 +642,31 @@ def format_heading_korean(heading_deg: float | None) -> str | None:
         cardinal = {0: ' 북쪽', 90: ' 동쪽', 180: ' 남쪽', 270: ' 서쪽'}.get(hdg, '')
         return f'방위 {hdg}도{cardinal}'
     cardinal_en = {0: ' north', 90: ' east', 180: ' south', 270: ' west'}.get(hdg, '')
-    return f'Heading {_format_degrees(hdg)}{cardinal_en}'
+    return f'heading {_format_degrees(hdg)}{cardinal_en}'
+
+
+_ALTITUDE_UNITS: dict[str, tuple[str, str]] = {
+    'Mm': ('메가미터', 'megameters'),
+    'km': ('킬로미터', 'kilometers'),
+    'm': ('미터', 'meters'),
+}
+_ALTITUDE_RE = re.compile(r'^\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(Mm|km|m)\s*$')
 
 
 def _format_orbital_altitude_m(altitude_m: float) -> str:
     if altitude_m >= 1_000_000.0:
-        return _t('고도 {:.2f}Mm', 'Altitude {:.2f}Mm', altitude_m / 1_000_000.0)
+        return _spoken_altitude(f'{altitude_m / 1_000_000.0:.2f}Mm')
     if altitude_m >= 1000.0:
-        return _t('고도 {:.1f}km', 'Altitude {:.1f}km', altitude_m / 1000.0)
-    return _t('고도 {}m', 'Altitude {}m', int(round(altitude_m)))
+        return _spoken_altitude(f'{altitude_m / 1000.0:.1f}km')
+    return _spoken_altitude(f'{int(round(altitude_m))}m')
+
+
+def _spoken_altitude(text: str) -> str:
+    """The altimeter's text with its unit as a word, so that Mm is not taken for millimeters."""
+    m = _ALTITUDE_RE.match(text)
+    if m is None:
+        return _t('고도 {}', 'altitude {}', text)
+    return _t('고도 {}{}', 'altitude {} {}', m.group(1), _pick(*_ALTITUDE_UNITS[m.group(2)]))
 
 
 def format_orbital_hud(
@@ -656,93 +678,76 @@ def format_orbital_hud(
     mass_locked: bool | None = None,
     glide_mode: bool = False,
     supercruise: bool = False,
+    above_orbital_cruise: bool | None = None,
 ) -> str:
-    """Format a concise bilingual planetary attitude, altitude, gravity, and landing-guide briefing."""
+    """What the ship is doing near a planet, for Left Alt+P. The most useful parts come first.
+
+    ``above_orbital_cruise`` says that nose and tilt in ``snap`` do not come from the game's own scale.
+    """
     has_alt = isinstance(altitude_m, (int, float)) and math.isfinite(altitude_m)
-    has_hdg = isinstance(heading_deg, (int, float)) and math.isfinite(heading_deg)
-    if snap is None or not snap.active:
-        if has_alt:
-            fb_parts: list[str] = []
-            if body_name:
-                fb_parts.append(body_name)
-            if glide_mode:
-                fb_parts.append(_pick('글라이드 중', 'Gliding'))
-            elif supercruise:
-                fb_parts.append(_pick('궤도 크루즈', 'Orbital cruise'))
-            fb_parts.append(_format_orbital_altitude_m(float(altitude_m)))
-            if has_hdg:
-                hdg_fb = format_heading_korean(float(heading_deg))
-                if hdg_fb:
-                    fb_parts.append(hdg_fb)
-            if mass_locked is True:
-                fb_parts.append(_pick('질량 잠금', 'Mass locked'))
-            if snap is None:
-                fb_parts.append(_pick('자세 HUD 일시 미수신', 'Attitude HUD temporarily unavailable'))
-            else:
-                fb_parts.append(_pick('행성 지평선 HUD 미활성', 'Orbital HUD inactive'))
-            return ', '.join(fb_parts)
-        inactive_msg = _pick(
-            '행성 지평선 HUD가 활성화되어 있지 않습니다.',
-            'Orbital HUD is not active.',
-        )
-        if body_name:
-            return f'{body_name}, {inactive_msg}'
-        return inactive_msg
+    live = snap is not None and snap.active
+    if not live and not has_alt:
+        inactive_msg = _pick('행성 지평선 HUD가 활성화되어 있지 않습니다.', 'Orbital HUD is not active.')
+        return f'{body_name}, {inactive_msg}' if body_name else inactive_msg
 
-    parts: list[str] = []
-    if body_name:
-        parts.append(body_name)
-    if glide_mode:
-        parts.append(_pick('글라이드 중', 'Gliding'))
-    elif supercruise:
-        parts.append(_pick('궤도 크루즈', 'Orbital cruise'))
-    if snap.gravity_g is not None:
-        g_str = _t('중력 {:.2f}G', 'Gravity {:.2f}G', snap.gravity_g)
-        if snap.gravity_g >= 1.5:
-            g_str += _pick(' 고중력 주의', ', high gravity caution')
-        parts.append(g_str)
-
-    if snap.altitude_text:
-        parts.append(_t('고도 {}', 'Altitude {}', snap.altitude_text))
+    # The game shows the angle scale only once orbital cruise has begun.
+    if above_orbital_cruise is None:
+        above_orbital_cruise = bool(
+            supercruise and not glide_mode and live and snap.pitch_deg is None and snap.roll_deg is None)
+    parts: list[str | None] = []
+    if live and snap.altitude_text:
+        parts.append(_spoken_altitude(snap.altitude_text))
     elif has_alt:
         parts.append(_format_orbital_altitude_m(float(altitude_m)))
 
-    if orbital_is_level(snap):
-        parts.append(_pick('완전 수평', 'Level'))
+    if live:
+        parts += [format_pitch_korean(snap.pitch_deg), format_roll_korean(snap.roll_deg)]
+        if above_orbital_cruise and snap.pitch_deg is None:
+            parts.append(_pick('기수와 기울기 아직 표시 안 됨', 'nose and tilt not shown yet'))
+        elif above_orbital_cruise and snap.roll_deg is None:
+            parts.append(_pick('기울기 불분명', 'tilt not clear'))
+        if snap.landing_guide_shown:
+            parts.append(_landing_guide_text(snap))
+    elif snap is None:
+        parts.append(_pick('자세 HUD 일시 미수신', 'attitude HUD temporarily unavailable'))
     else:
-        pitch_txt = format_pitch_korean(snap.pitch_deg)
-        roll_txt = format_roll_korean(snap.roll_deg)
-        if pitch_txt:
-            parts.append(pitch_txt)
-        if roll_txt:
-            parts.append(roll_txt)
+        parts.append(_pick('행성 지평선 HUD 미활성', 'orbital HUD inactive'))
 
-    eff_hdg = snap.heading_deg if snap.heading_deg is not None else (float(heading_deg) if has_hdg else None)
-    hdg_txt = format_heading_korean(eff_hdg)
-    if hdg_txt:
-        parts.append(hdg_txt)
-
+    if glide_mode:
+        parts.append(_pick('글라이드 중', 'gliding'))
+    elif supercruise:
+        parts.append(_pick('슈퍼크루즈', 'supercruise') if above_orbital_cruise else _pick('궤도 크루즈', 'orbital cruise'))
     if mass_locked is True:
-        parts.append(_pick('질량 잠금', 'Mass locked'))
+        parts.append(_pick('질량 잠금', 'mass locked'))
 
-    if snap.landing_guide_shown:
-        fb = snap.landing_feedback.strip() if isinstance(snap.landing_feedback, str) else ''
-        if fb:
-            parts.append(fb)
-        else:
-            st = snap.landing_guide_state
-            if st == 1 or (snap.suitable_terrain and snap.landing_locked):
-                parts.append(_pick('착륙 가능 지형 수평 정렬 완료', 'Suitable terrain, level aligned'))
-            elif st == 2:
-                parts.append(_pick('착륙 불가 기울기 과다', 'Unsuitable, attitude too steep'))
-            elif st == 3 or not snap.suitable_terrain:
-                parts.append(_pick('착륙 불가 지형', 'Unsuitable terrain'))
-            elif st == 4:
-                parts.append(_pick('착륙 불가 속도 과다', 'Unsuitable, speed too fast'))
-            elif st == 5:
-                parts.append(_pick('착륙 완료', 'Touchdown'))
+    heading = snap.heading_deg if live and snap.heading_deg is not None else heading_deg
+    if isinstance(heading, (int, float)) and math.isfinite(heading):
+        parts.append(format_heading_korean(float(heading)))
+    if live and snap.gravity_g is not None:
+        gravity = _t('중력 {:.2f}G', 'gravity {:.2f} G', snap.gravity_g)
+        parts.append(gravity + _pick(' 고중력 주의', ', high gravity caution') if snap.gravity_g >= 1.5 else gravity)
+    parts.append(body_name)
 
-    return ', '.join(parts) if parts else _pick(
-        '행성 자세 정보를 확인할 수 없습니다.',
-        'Planetary attitude unavailable.',
-    )
+    text = ', '.join(p for p in parts if p)
+    if not text:
+        return _pick('행성 자세 정보를 확인할 수 없습니다.', 'Planetary attitude unavailable.')
+    return text[0].upper() + text[1:]
+
+
+def _landing_guide_text(snap: OrbitalHudSnapshot) -> str | None:
+    """The game's own words about the ground below, or a description of its state."""
+    own = snap.landing_feedback.strip() if isinstance(snap.landing_feedback, str) else ''
+    if own:
+        return own
+    st = snap.landing_guide_state
+    if st == 1 or (snap.suitable_terrain and snap.landing_locked):
+        return _pick('착륙 가능 지형 수평 정렬 완료', 'suitable terrain, level aligned')
+    if st == 2:
+        return _pick('착륙 불가 기울기 과다', 'unsuitable, attitude too steep')
+    if st == 3 or not snap.suitable_terrain:
+        return _pick('착륙 불가 지형', 'unsuitable terrain')
+    if st == 4:
+        return _pick('착륙 불가 속도 과다', 'unsuitable, speed too fast')
+    if st == 5:
+        return _pick('착륙 완료', 'touchdown')
+    return None

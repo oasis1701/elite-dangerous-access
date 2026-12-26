@@ -280,13 +280,13 @@ class SpatialBeaconTests(unittest.TestCase):
             self.assertIsNone(assist.step_once())
             self.assertEqual(sent, [])
 
-            # Human releases key and idles > 0.22s -> sends gentle Key_I pitch_up pulse
+            # Human releases key and idles > 0.22s -> sends gentle Key_K pitch_up pulse
             human_state[0] = False
             human_state[1] = now_ns[0] - 500_000_000
             res = assist.step_once()
             self.assertIsNotNone(res)
             self.assertEqual(res[0], 'pitch_up')
-            self.assertEqual(sent[-1][0], 'Key_I')
+            self.assertEqual(sent[-1][0], 'Key_K')
             self.assertLessEqual(sent[-1][2], 0.42)
 
             # Once settled inside 2.5 deg deadzone -> stops silently
@@ -352,7 +352,7 @@ class SpatialBeaconTests(unittest.TestCase):
             res1 = assist.step_once()
             self.assertIsNotNone(res1)
             self.assertEqual(res1[0], 'pitch_up')
-            self.assertEqual(sent[-1][0], 'Key_I')
+            self.assertEqual(sent[-1][0], 'Key_K')
 
             # Wide yaw once in front
             assist._last_pulse_s = None
@@ -936,7 +936,6 @@ class SpatialBeaconTests(unittest.TestCase):
             danger_wav=synth_proximity_danger_tick(),
         )
         b_spatial = SynthizerHrtfBackend(
-            solid_wav=synth_thick_solid_tone(),
             chime_wav=synth_ascending_two_tone(),
         )
         try:

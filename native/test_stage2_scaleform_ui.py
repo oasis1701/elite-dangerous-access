@@ -156,6 +156,33 @@ class Part1BilingualAndControlFlowTests(unittest.TestCase):
             self.assertEqual(format_distance_value('1,234 Ls'), '1,234 light seconds')
             self.assertEqual(format_distance_value('12,345.6Ly'), '12,345.6 light years')
 
+    def test_throttle_is_the_levers_own_travel_whatever_the_engine_power(self):
+        # The four lever steps recorded on 2026-12-23 at even power, where the top speed mark is at 0.7273
+        with use_language('en'):
+            said = [format_throttle_value(d, top=0.7273) for d in (0.0, 0.1818, 0.3636, 0.5455, 0.7273)]
+            self.assertEqual(said, ['Throttle 0%', 'Throttle 25%', 'Throttle 50%', 'Throttle 75%', 'Throttle 100%'])
+            self.assertEqual(format_throttle_value(0.74, top=0.7273), 'Throttle 100%')
+            self.assertEqual(format_throttle_value(0.5), 'Throttle 50%')
+            self.assertEqual(format_throttle_value(-0.5, top=0.7273), 'Reverse throttle 50%')
+            self.assertEqual(format_throttle_value(0.5, top=0.7273, supercruise=True), 'Supercruise throttle 50%')
+            snap = HudTelemetrySnapshot(speed_text='69', throttle_desired=0.3009, throttle_top=0.7273, validated=True)
+            self.assertEqual(format_hud_telemetry(snap, 'speed'), 'Speed 69 m/s, Throttle 41%')
+
+    def test_shields_that_are_down_never_sound_full(self):
+        def said(text, up, topic='vitals'):
+            return format_hud_telemetry(HudTelemetrySnapshot(shield_text=text, hull_text='100%', validated=True), topic, shields_up=up)
+
+        with use_language('en'):
+            self.assertEqual(said('96%', False), 'Shields down, restarting, 96%, Hull 100%')
+            self.assertEqual(said('0%', False), 'Shields down, Hull 100%')
+            self.assertEqual(said('OFF', False), 'Shields down, Hull 100%')
+            self.assertEqual(said(None, False), 'Shields down, Hull 100%')
+            self.assertEqual(said('50%', True), 'Shields 50%, Hull 100%')
+            self.assertEqual(said('50%', None), 'Shields 50%, Hull 100%')
+            self.assertIn('Shields down, restarting, 96%', said('96%', False, 'all'))
+        with use_language('ko'):
+            self.assertEqual(said('96%', False), '보호막 꺼짐, 재가동 중, 96%, 선체 100%')
+
     def test_hud_is_reversing_and_telemetry_ko_en_parity(self):
         rev = HudTelemetrySnapshot(speed_text='130', throttle_desired=-0.5, target_name='Coelho Station', target_distance='2.4km', validated=True)
         fwd = HudTelemetrySnapshot(speed_text='130', throttle_desired=0.5, shield_text='100%', hull_text='95%', heat_text='38%', validated=True)
@@ -173,7 +200,7 @@ class Part1BilingualAndControlFlowTests(unittest.TestCase):
             self.assertEqual(format_throttle_value(-0.5), '후진 스로틀 50%')
             self.assertEqual(format_hud_telemetry(rev, 'speed'), '후진 130 m/s, 후진 스로틀 50%')
             self.assertEqual(format_hud_telemetry(rev, 'summary'), '후진 130 m/s, Coelho Station 2.4km')
-            self.assertIn('도달 약 7초', format_hud_telemetry(sc, 'distance', supercruise=True))
+            self.assertIn('현재 속도로 7초', format_hud_telemetry(sc, 'distance', supercruise=True))
 
         with use_language('en'):
             self.assertEqual(format_speed_value('130', throttle_desired=-0.5), 'Reverse 130 m/s')
@@ -186,7 +213,7 @@ class Part1BilingualAndControlFlowTests(unittest.TestCase):
             self.assertEqual(format_hud_telemetry(docked, 'speed', docked=True), 'Speed 0 m/s, Docked')
             sc_dist = format_hud_telemetry(sc, 'distance', supercruise=True)
             self.assertIn('14.0 light seconds', sc_dist)
-            self.assertIn('ETA about 7 seconds', sc_dist)
+            self.assertIn('7 seconds at current speed', sc_dist)
             self.assertIn('SAFE DISENGAGE READY', sc_dist)
             for topic in ('speed', 'distance', 'vitals', 'summary'):
                 for snap in (rev, fwd, sc, docked, None):
@@ -218,36 +245,40 @@ class Part1BilingualAndControlFlowTests(unittest.TestCase):
         # Game landing_feedback ALWAYS wins over synthetic state descriptions in BOTH KO and EN.
         with use_language('ko'):
             txt_ko = format_orbital_hud(lvl, body_name='Achenar 3', mass_locked=True, glide_mode=True)
-            self.assertIn('완전 수평', txt_ko)
+            self.assertIn('기수 수평, 날개 수평', txt_ko)
             self.assertIn('SUITABLE TERRAIN', txt_ko)
             self.assertNotIn('착륙 가능 지형 수평 정렬 완료', txt_ko)
             self.assertIn('착륙 불가 기울기 과다', format_orbital_hud(lvl_no_fb))
 
         with use_language('en'):
             txt_en = format_orbital_hud(lvl, body_name='Achenar 3', mass_locked=True, glide_mode=True)
-            self.assertIn('Gliding', txt_en)
-            self.assertIn('Gravity 1.85G, high gravity caution', txt_en)
-            self.assertIn('Altitude 24m', txt_en)
-            self.assertIn('Level', txt_en)
-            self.assertIn('Heading 0 degrees north', txt_en)
-            self.assertIn('Mass locked', txt_en)
-            self.assertIn('SUITABLE TERRAIN', txt_en)
+            self.assertEqual(
+                txt_en,
+                'Altitude 24 meters, nose level, wings level, SUITABLE TERRAIN, gliding, mass locked, '
+                'heading 0 degrees north, gravity 1.85 G, high gravity caution, Achenar 3',
+            )
             self.assertFalse(_HANGUL_RE.search(txt_en))
 
             txt_fb_en = format_orbital_hud(lvl_no_fb)
-            self.assertIn('Unsuitable, attitude too steep', txt_fb_en)
-            self.assertIn('Heading 90 degrees east', txt_fb_en)
+            self.assertIn('unsuitable, attitude too steep', txt_fb_en)
+            self.assertIn('heading 90 degrees east', txt_fb_en)
             self.assertFalse(_HANGUL_RE.search(txt_fb_en))
 
             txt_inv_en = format_orbital_hud(inv)
-            self.assertIn('Nose 12 degrees below horizon', txt_inv_en)
-            self.assertIn('Inverted, roll right 175 degrees', txt_inv_en)
-            self.assertIn('Heading 270 degrees west', txt_inv_en)
+            self.assertEqual(
+                txt_inv_en,
+                'Altitude 200 meters, nose 12 degrees below the horizon, upside down, tilted left 175 degrees, '
+                'heading 270 degrees west, gravity 0.50 G',
+            )
             self.assertFalse(_HANGUL_RE.search(txt_inv_en))
 
-            self.assertEqual(format_pitch_korean(0.0), 'Nose level')
-            self.assertEqual(format_roll_korean(0.0), 'Roll level')
-            self.assertEqual(format_heading_korean(180.0), 'Heading 180 degrees south')
+            self.assertEqual(format_pitch_korean(0.0), 'nose level')
+            self.assertEqual(format_roll_korean(0.0), 'wings level')
+            # It says how the ship is, not which way to roll
+            self.assertEqual(format_roll_korean(-36.0), 'tilted left 36 degrees')
+            self.assertEqual(format_roll_korean(36.0), 'tilted right 36 degrees')
+            self.assertEqual(format_pitch_korean(27.0), 'nose 27 degrees above the horizon')
+            self.assertEqual(format_heading_korean(180.0), 'heading 180 degrees south')
             self.assertIn('not active', format_orbital_hud(OrbitalHudSnapshot(active=False)))
 
     def test_compass_direction_en_and_verbatim_scoop_warning(self):
@@ -273,7 +304,7 @@ class Part1BilingualAndControlFlowTests(unittest.TestCase):
             self.assertEqual(out_bu, 'behind 142 degrees, left, up 25 degrees')
             out_sc = format_compass_direction(scoop)
             self.assertIn('Cargo scoop, Gold, distance 150m', out_sc)
-            self.assertIn('right 10 degrees, down 5 degrees, outside capture zone, ALIGN SHIP', out_sc)
+            self.assertIn('right 5 degrees, down 3 degrees, outside capture zone, ALIGN SHIP', out_sc)
             self.assertFalse(_HANGUL_RE.search(out_sc))
         with use_language('ko'):
             out_sc_ko = format_compass_direction(scoop)
@@ -502,6 +533,99 @@ class Part2OriginalGameStringsTests(unittest.TestCase):
             self.assertEqual(hit_en['popup_label'], 'SET FILTERS')
             self.assertEqual(hit_en['texts'], ('Stars', 'checked'))
 
+    def test_navigation_details_popup_reads_facts_and_description_once(self):
+        nodes = {
+            0x10: _n(0x10, 'instance1092'), 0x11: _n(0x11, None, kind='text'), 0x12: _n(0x12, None, kind='text'),
+            0x20: _n(0x20, None), 0x21: _n(0x21, 'labelField', kind='text'), 0x22: _n(0x22, 'valueField', kind='text'),
+            0x30: _n(0x30, None), 0x31: _n(0x31, 'labelField', kind='text'), 0x32: _n(0x32, 'valueField', kind='text'),
+            0x40: _n(0x40, None), 0x41: _n(0x41, None), 0x42: _n(0x42, 'buttonsLabel'), 0x43: _n(0x43, None, kind='text'),
+            0x50: _n(0x50, 'backButton'), 0x51: _n(0x51, 'labelField', kind='text'),
+        }
+        objs = {
+            0x10: _o(0x10, 'popups::InfoPopup', values={'_isFocused': False, '_isChildFocused': True}),
+            0x20: _o(0x20, 'components::LocationPanelStat'), 0x30: _o(0x30, 'components::LocationPanelStat'),
+            0x40: _o(0x40, 'components::IconOnlyButton', values={'_isFocused': True, '_enabled': True}),
+            0x41: _o(0x41, 'components::IconOnlyButton', values={'_isFocused': False, '_enabled': True}),
+            0x50: _o(0x50, 'components::Button', values={'_isFocused': False, '_enabled': True}),
+        }
+        g = _FakeGraph(
+            nodes, objs,
+            {0x10: [nodes[i] for i in (0x11, 0x12, 0x20, 0x30, 0x40, 0x41, 0x42, 0x50)], 0x20: [nodes[0x21], nodes[0x22]],
+             0x30: [nodes[0x31], nodes[0x32]], 0x40: [], 0x41: [], 0x42: [nodes[0x43]], 0x50: [nodes[0x51]]},
+            {0x11: 'Orna', 0x12: 'Class T dwarfs are brown dwarfs.', 0x21: 'Star Class', 0x22: 'T (brown dwarf) star',
+             0x31: 'Can Fuel Scoop', 0x32: 'No', 0x43: 'Lock destination', 0x51: 'Back'},
+        )
+        from native.scaleform.screens.location_details import _peek_location_details
+        ancestors = ((nodes[0x10], 'popups::InfoPopup'),)
+        details = _peek_location_details(g, ancestors, ('Lock destination',), None, None)
+        self.assertEqual(
+            details, 'Can Fuel Scoop: No. Star Class: T (brown dwarf) star. Class T dwarfs are brown dwarfs.',
+        )
+        self.assertEqual(_peek_location_details(g, ancestors, ('Lock destination',), 'Kept', None), 'Kept')
+        # The whole path, where the button caption comes from its sibling label.
+        hit = _walk_focus_tree(g, nodes[0x10], root_class='CockpitExternalPanelApp')
+        self.assertEqual((hit['popup_label'], hit['texts'], hit['description']), ('Details', ('Lock destination',), details))
+        # A caption that lags behind the focus must not change the description.
+        self.assertEqual(_peek_location_details(g, ancestors, ('System map',), None, None), details)
+        self.assertIsNone(_peek_location_details(g, (), ('Lock destination',), None, None))
+
+        def snap(button, desc=details):
+            return UIFocusSnapshot(
+                screen_kind='cockpit_panel', root_class='CockpitExternalPanelApp', screen_label='External Panel',
+                section_name=None, section_label=None, popup_label='Details', control_name=None,
+                control_class='components::IconOnlyButton', texts=(button,), description=desc, enabled=True,
+            )
+
+        for lang in ('en', 'ko'):
+            with self.subTest(lang=lang), use_language(lang):
+                self.assertIn('Can Fuel Scoop: No', format_ui_focus(snap('Lock destination')))
+                # Moving to the next button must not repeat the whole pop-up.
+                moved = format_ui_focus(snap('System map'), prev_obs=snap('Lock destination'))
+                self.assertIn('System map', moved)
+                self.assertNotIn('Can Fuel Scoop', moved)
+                self.assertIn('Can Fuel Scoop: No', format_ui_focus(snap('System map'), prev_obs=snap('System map'), full=True))
+
+    def test_navigation_details_text_area_reads_each_fact_once(self):
+        nodes = {
+            0x10: _n(0x10, 'instance1'), 0x11: _n(0x11, None, kind='text'), 0x20: _n(0x20, None),
+            0x21: _n(0x21, None, kind='text'),
+            0x30: _n(0x30, None), 0x31: _n(0x31, 'labelField', kind='text'), 0x32: _n(0x32, 'valueField', kind='text'),
+            0x40: _n(0x40, None), 0x42: _n(0x42, 'buttonsLabel'), 0x43: _n(0x43, None, kind='text'),
+        }
+        objs = {
+            0x10: _o(0x10, 'popups::InfoPopup', values={'_isFocused': False, '_isChildFocused': True}),
+            0x20: _o(0x20, 'core.components::ScrollPane', values={'_isFocused': True, '_enabled': True}),
+            0x30: _o(0x30, 'components::LocationPanelStat'),
+            0x40: _o(0x40, 'components::IconOnlyButton', values={'_isFocused': False, '_enabled': True}),
+        }
+        g = _FakeGraph(
+            nodes, objs,
+            {0x10: [nodes[i] for i in (0x11, 0x20, 0x40, 0x42)], 0x20: [nodes[0x21], nodes[0x30]],
+             0x30: [nodes[0x31], nodes[0x32]], 0x40: [], 0x42: [nodes[0x43]]},
+            {0x11: 'Dromi', 0x21: 'A nearby star system.', 0x31: 'Economy', 0x32: 'High Tech', 0x43: 'Lock destination'},
+        )
+
+        def snap(hit):
+            fields = {k: hit[k] for k in ('section_name', 'section_label', 'popup_label', 'control_name',
+                                          'control_class', 'texts', 'description', 'enabled')}
+            return UIFocusSnapshot(screen_kind='cockpit_panel', root_class='CockpitExternalPanelApp',
+                                   screen_label='External Panel', **fields)
+
+        details = 'Economy: High Tech. A nearby star system.'
+        for lang, area in (('en', 'Text area'), ('ko', '텍스트 영역')):
+            with self.subTest(lang=lang), use_language(lang):
+                objs[0x20]['values']['_isFocused'], objs[0x40]['values']['_isFocused'] = True, False
+                pane = snap(_walk_focus_tree(g, nodes[0x10], root_class='CockpitExternalPanelApp'))
+                self.assertEqual((pane.texts, pane.description), ((area,), details))
+                objs[0x20]['values']['_isFocused'], objs[0x40]['values']['_isFocused'] = False, True
+                button = snap(_walk_focus_tree(g, nodes[0x10], root_class='CockpitExternalPanelApp'))
+                self.assertEqual((button.texts, button.description), (('Lock destination',), details))
+                spoken = format_ui_focus(pane, prev_obs=button)
+                self.assertTrue(spoken.startswith(area))
+                self.assertEqual((spoken.count('High Tech'), spoken.count('A nearby star system')), (1, 1))
+                # Going back to the buttons must not read it all again.
+                self.assertEqual(format_ui_focus(button, prev_obs=pane), 'Lock destination')
+
     def test_location_panel_sibling_labels_win_over_hardcoded_fallbacks(self):
         nodes = {
             0x10: _n(0x10, 'locationPanel'),
@@ -527,6 +651,168 @@ class Part2OriginalGameStringsTests(unittest.TestCase):
             objs[0x14]['values']['_isFocused'] = True
             hit2 = _walk_focus_tree(g, nodes[0x10], root_class='CockpitExternalPanelApp')
             self.assertEqual(hit2['texts'], ('GALAXY MAP',))
+
+    def test_navigation_row_says_selected_and_mission_objective_only_when_flagged(self):
+        nodes = {
+            0x10: _n(0x10, 'locationPanel'),
+            0x20: _n(0x20, None),
+            0x21: _n(0x21, 'label', kind='text'),
+            0x22: _n(0x22, 'distanceLabel', kind='text'),
+        }
+        data: dict = {}
+        objs = {
+            0x10: _o(0x10, 'components.panels::LocationPanelNew', values={'_isFocused': False, '_isChildFocused': True}),
+            0x20: _o(0x20, 'components.itemRenderers::LocationRow', values={
+                '_isFocused': True, '_enabled': True, '_toggleable': False, '_toggled': False, '_data': data,
+            }),
+        }
+        g = _FakeGraph(
+            nodes, objs, {0x10: [nodes[0x20]], 0x20: [nodes[0x21], nodes[0x22]]},
+            {0x21: 'Aitkins Hub', 0x22: '932Ls'},
+        )
+        # 'current' marks where the ship is, not where it is going.
+        cases = (
+            ({'isTargetLocation': True, 'current': False, 'isMissionObjective': False}, True, False),
+            ({'isTargetLocation': False, 'current': True, 'isMissionObjective': False}, None, False),
+            ({'isTargetLocation': False, 'current': False, 'isMissionObjective': True}, None, True),
+            ({'isTargetLocation': True, 'current': False, 'isMissionObjective': True}, True, True),
+            ({}, None, False),
+        )
+        for lang, word, mission_word in (('en', 'selected', 'mission objective'), ('ko', '선택됨', '임무 목표')):
+            for row_data, expected, mission in cases:
+                with self.subTest(lang=lang, data=row_data), use_language(lang):
+                    data.clear()
+                    data.update(row_data)
+                    hit = _walk_focus_tree(g, nodes[0x10], root_class='CockpitExternalPanelApp')
+                    self.assertIs(hit['toggled'], expected)
+                    speech = format_ui_focus(UIFocusSnapshot(
+                        screen_kind='cockpit_panel', root_class='CockpitExternalPanelApp',
+                        screen_label='External Panel', section_name=hit['section_name'],
+                        section_label=hit['section_label'], popup_label=None,
+                        control_name=hit['control_name'], control_class=hit['control_class'],
+                        texts=hit['texts'], toggled=hit['toggled'], enabled=hit['enabled'],
+                    ))
+                    self.assertIn('Aitkins Hub', speech)
+                    self.assertEqual(word in speech, expected is True)
+                    self.assertEqual(mission_word in speech, mission)
+
+    def test_navigation_row_tells_planets_from_moons_by_the_row_above_them(self):
+        from native.scaleform.screens.navigation import _peek_navigation_row
+
+        # (name, type, depth) in list order. Dromi 3 is a star with a body of its own.
+        rows = [
+            ('Dromi', 1, 0), ('Dromi 1', 2, 1), ('Mawson Dock', 20, 2), ('Dromi 2', 2, 1), ('Dromi 2 a', 28, 2),
+            ('Dimery Prospect', 7, 3), ('Dromi 3', 1, 1), ('Dromi 3 a', 28, 2), ('Hidden parent', 28, 4), ('Loose', 2, 0),
+        ]
+        expected = {
+            'Dromi 1': ('planet', '행성'), 'Dromi 2': ('planet', '행성'),
+            'Dromi 2 a': ('landable moon', '착륙 가능한 위성'), 'Dromi 3 a': ('landable planet', '착륙 가능한 행성'),
+            'Hidden parent': ('landable planet or moon', '착륙 가능한 행성 또는 위성'),
+            'Loose': ('planet or moon', '행성 또는 위성'),
+        }
+        list_node = _n(0x10, 'locationList')
+        items = [{'type': kind, 'depth': depth} for _name, kind, depth in rows]
+        g = _FakeGraph(
+            {0x10: list_node}, {0x10: _o(0x10, 'components::VLocationList', values={'_filteredItems': items})}, {}, {},
+        )
+        ancestors = ((list_node, 'components::VLocationList'),)
+        for lang, pos in (('en', 0), ('ko', 1)):
+            for index, (name, _kind, _depth) in enumerate(rows):
+                if name not in expected:
+                    continue
+                with self.subTest(lang=lang, name=name), use_language(lang):
+                    texts, _ = _peek_navigation_row(
+                        g, {'values': {'_data': items[index]}}, (name, '1Ls'), None, ancestors=ancestors, index=index,
+                    )
+                    self.assertEqual(texts, (name, expected[name][pos], '1Ls'))
+
+    def test_navigation_list_array_is_read_only_when_its_layout_is_verified(self):
+        import struct
+        from native.scaleform.screens import navigation as nav
+
+        base, array, values = 0x140000000, 0x20001000, 0x20002000
+        head = bytearray(0x88)
+        struct.pack_into('<Q', head, 0, base + nav._AS3_ARRAY_VTABLE_RVA)
+        struct.pack_into('<II', head, 0x40, 2, 0xDEAD)  # the upper half is not part of the length
+        struct.pack_into('<QQ', head, 0x78, values, 2)
+        body = bytearray(64)
+        for i in range(2):
+            struct.pack_into('<I', body, i * 32, 0x0C)
+            struct.pack_into('<Q', body, i * 32 + 16, 0x20003000 + i * 0x100)
+
+        class _IO:
+            def read(self, addr, size, _slot, _owner, _span):
+                return bytes({array: head, values: body}[addr][:size])
+
+        class _Graph:
+            io, base = _IO(), 0x140000000
+
+            def ensure_catalog(self, traits, as3):
+                raise AssertionError('not needed')
+
+        item = {'as3': 0x20000000, 'owner_slot': 0x10, 'traits': 1}
+        with patch.object(nav, '_read_plain_ref_ptr', return_value=(array, 0x20000040)), \
+             patch.object(nav, '_read_dynamic_object_strings', return_value={'type': 1, 'depth': 0}) as read_obj:
+            self.assertEqual(nav._list_row_reader(_Graph(), item, 2, None)(1), {'type': 1, 'depth': 0})
+            self.assertEqual(read_obj.call_args.kwargs['obj_ref'], (0x20003100, values + 32 + 16))
+            self.assertIsNone(nav._list_row_reader(_Graph(), item, 3, None))  # fewer rows than expected
+            struct.pack_into('<Q', head, 0x80, 1)
+            self.assertIsNone(nav._list_row_reader(_Graph(), item, 2, None))  # fewer values stored than rows
+            struct.pack_into('<Q', head, 0x80, 2)
+            # A failed or short read gives no answer instead of an error, but a changed packet is still retried.
+            good_read = _IO.read
+            for bad in (ValueError('watch_read_invalid'), b'', b'\0' * 40):
+                for bad_addr in (array, values):
+                    def read(io_self, addr, size, *rest, bad=bad, bad_addr=bad_addr):
+                        if addr != bad_addr:
+                            return good_read(io_self, addr, size, *rest)
+                        if isinstance(bad, Exception):
+                            raise bad
+                        return bad
+                    with self.subTest(bad=bad, bad_addr=bad_addr), patch.object(_IO, 'read', read):
+                        self.assertIsNone(nav._list_row_reader(_Graph(), item, 2, None))
+            with patch.object(_IO, 'read', side_effect=nav.PacketAnchorChanged('moved')):
+                self.assertRaises(nav.PacketAnchorChanged, nav._list_row_reader, _Graph(), item, 2, None)
+            for bad_ptr in (0x20001004, 0x1000, 1 << 47):
+                with patch.object(nav, '_read_plain_ref_ptr', return_value=(bad_ptr, 0x20000040)):
+                    self.assertIsNone(nav._list_row_reader(_Graph(), item, 2, None))
+            struct.pack_into('<Q', head, 0, base + 0x1000)
+            self.assertIsNone(nav._list_row_reader(_Graph(), item, 2, None))  # not an AS3 Array
+
+    def test_navigation_row_names_known_location_types_and_stays_silent_on_others(self):
+        from native.scaleform.screens.navigation import _peek_navigation_row
+
+        g = _FakeGraph({}, {}, {}, {})
+        # Name, icon number seen in game, expected English and Korean type (None means silent).
+        cases = (
+            ('Dromi', 1, 'star', '항성'),
+            ('Dromi 2', 2, 'planet or moon', '행성 또는 위성'),
+            ('Dromi 3 a', 28, 'landable planet or moon', '착륙 가능한 행성 또는 위성'),
+            ('Dimery Prospect', 7, 'outpost', '전초기지'),
+            ('Aitkins Hub', 9, 'planetary port', '행성 항구'),
+            ('Mawson Dock', 20, 'Coriolis station', '코리올리 스테이션'),
+            ('Steel Menhir', 26, 'megaship', '메가쉽'),
+            ("Pilots' Memorial", 5, None, None),
+            ('Nav Beacon', 21, None, None),
+            ('Hollatja', 0, 'star system', '성계'),
+            ('Orna', 29, 'star system', '성계'),
+            ('Dromi', 48, 'star system', '성계'),
+            ('Future place', 999, None, None),
+        )
+        for lang in ('en', 'ko'):
+            for name, kind, en, ko in cases:
+                with self.subTest(lang=lang, name=name), use_language(lang):
+                    texts, selected = _peek_navigation_row(
+                        g, {'values': {'_data': {'type': kind}}}, (name, '932Ls'), None,
+                    )
+                    label = en if lang == 'en' else ko
+                    self.assertEqual(texts, (name, label, '932Ls') if label else (name, '932Ls'))
+                    self.assertIsNone(selected)
+        with use_language('en'):
+            self.assertEqual(
+                _peek_navigation_row(g, {'values': {'_data': {'type': 14}}}, ('Rock Asteroid Base', '1Ls'), None)[0],
+                ('Rock Asteroid Base', '1Ls'),
+            )
 
     def test_outfitting_slots_screen_group_tooltip_and_group_name_win_over_icon_labels(self):
         nodes = {
@@ -1095,10 +1381,10 @@ class Part3Stage2RootsAndExtractorsTests(unittest.TestCase):
                 0x14: '240 Cr', 0x15: '60 Cr / t', 0x17: 'Buy',
             },
         )
-        hit = _walk_focus_tree(g, nodes[0x01], root_class='TradeCargoMenu2App')
-        self.assertEqual(hit['texts'], ('Biowaste', 'Buy', '4 / 8', '240 Cr'))
-        self.assertIn('60 Cr / t', hit['description'])
-        self.assertIn('Cargo 4 / 8', hit['description'])
+        with use_language('en'):
+            hit = _walk_focus_tree(g, nodes[0x01], root_class='TradeCargoMenu2App')
+        self.assertEqual(hit['texts'], ('Buy', '4 of 8', '240 credits'))
+        self.assertEqual(hit['popup_label'], 'Biowaste, 60 credits / t')
 
     def test_ship_shop_browser_siblings_and_confirmation_popup_transaction_details(self):
         nodes = {
@@ -3509,8 +3795,9 @@ class Part3Stage2RootsAndExtractorsTests(unittest.TestCase):
             {0x01: [bnodes[0x02], bnodes[0x10]], 0x10: [bnodes[0x11], bnodes[0x14], bnodes[0x15]], 0x11: [bnodes[0x12]]},
             {0x02: 'Fish', 0x12: '1/26', 0x14: '461 Cr', 0x15: '461 Cr per unit'},
         )
-        bhit = _walk_focus_tree(bg, bnodes[0x01], root_class='TradeCargoMenu2App')
-        self.assertEqual(bhit['texts'], ('Fish', '1 / 26', '461 Cr'))
+        with use_language('en'):
+            bhit = _walk_focus_tree(bg, bnodes[0x01], root_class='TradeCargoMenu2App')
+        self.assertEqual(bhit['texts'], ('Amount', '1 of 26', '461 credits'))
 
         s0 = UIFocusSnapshot(
             screen_kind='station_service', root_class='TradeCargoMenu2App', screen_label='상품 시장',
