@@ -383,6 +383,34 @@ class ShipOperationFeedback:
         grade = f'{found[1]}{"EDCBA"[int(found[2]) - 1]}'
         return name if grade in name.split() else f'{grade} {name}'
 
+    def _asteroid_text(self, data: Mapping[str, Any]) -> str:
+        """What a prospector limpet found: the minerals, the largest share first, the core and how much is left.
+
+        "Core Detected", "Material Content" and "Asteroid is depleted" are the game's own words.
+        """
+        left = data.get('Remaining')
+        left = left if type(left) in (int, float) else None
+        if left is not None and left <= 0:
+            return pick('소행성 고갈됨', 'Asteroid is depleted')
+        rows = data.get('Materials')
+        found = [row for row in (rows if isinstance(rows, list) else ())
+                 if isinstance(row, Mapping) and row.get('Name') and type(row.get('Proportion')) in (int, float)]
+        found.sort(key=lambda row: -row['Proportion'])
+        minerals = ', '.join(f"{self.engine.cargo_names.name(row)} {round(row['Proportion'], 1):g}%" for row in found)
+        parts = [t('소행성: {minerals}', 'Asteroid: {minerals}', minerals=minerals or pick('표시된 광물 없음', 'no minerals listed'))]
+        core = data.get('MotherlodeMaterial')
+        if core:
+            name = self.engine.cargo_names.name({'Name': core, 'Name_Localised': data.get('MotherlodeMaterial_Localised')})
+            parts.append(t('코어 감지됨: {name}', 'Core Detected: {name}', name=name))
+        content = data.get('Content_Localised')
+        if isinstance(content, str) and content.strip():
+            parts.append(content.strip())
+        if left is not None and left < 1:
+            parts.append(pick('1% 미만 남음', 'Less than 1% remaining'))
+        elif left is not None and left < 99.5:
+            parts.append(t('{left}% 남음', '{left}% remaining', left=round(left)))
+        return '. '.join(parts)
+
     @staticmethod
     def _clean_sender(data: Mapping[str, Any]) -> str | None:
         for key in ('From_Localised', 'From'):
@@ -1593,6 +1621,8 @@ class ShipOperationFeedback:
                 t('탐사 데이터 판매 완료{total}{bonus}', 'Sold exploration data{total}{bonus}', total=total_s, bonus=bonus_s),
                 FOCUS, 'ship:sell_exploration', scope='journal_event',
             ))
+        elif event == 'ProspectedAsteroid' and verbosity != 'quiet':
+            messages.append(self.engine.make_message(self._asteroid_text(data), FOCUS, 'ship:prospected', scope='journal_event'))
         elif event in ('BuyDrones', 'SellDrones') and verbosity != 'quiet':
             cnt = data.get('Count')
             if event == 'BuyDrones':

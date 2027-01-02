@@ -55,6 +55,43 @@ class ShipFeedbackTests(unittest.TestCase):
         quiet_msgs = self._emit('status', 'Status', shield_down, verbosity='quiet')
         self.assertEqual([m.text for m in quiet_msgs], ['보호막 해제'])
 
+    def _prospect(self, verbosity='normal', **fields):
+        self.now += timedelta(seconds=1)
+        return [m.text for m in self._emit('journal', 'ProspectedAsteroid', {
+            'event': 'ProspectedAsteroid', 'timestamp': self.now.isoformat(), **fields}, verbosity=verbosity)]
+
+    def test_a_prospected_asteroid_says_its_minerals_with_the_largest_share_first(self):
+        fields = {
+            'Materials': [
+                {'Name': 'Gold', 'Proportion': 12.25},
+                {'Name': 'platinum', 'Proportion': 28.94},
+                {'Name': 'LowTemperatureDiamond', 'Name_Localised': 'Low Temperature Diamonds', 'Proportion': 0.4},
+            ],
+            'Content': '$AsteroidMaterialContent_High;', 'Content_Localised': 'Material Content: High', 'Remaining': 100.0,
+        }
+        with use_language('en'):
+            self.assertEqual(self._prospect(**fields), [
+                'Asteroid: Platinum 28.9%, Gold 12.2%, Low Temperature Diamonds 0.4%. Material Content: High'])
+            self.assertEqual(self._prospect(verbosity='quiet', **fields), [])
+        self.assertEqual(self._prospect(**fields), [
+            '소행성: Platinum 28.9%, Gold 12.2%, Low Temperature Diamonds 0.4%. Material Content: High'])
+
+    def test_a_prospected_asteroid_says_its_core_and_how_much_is_left(self):
+        gold = [{'Name': 'Gold', 'Proportion': 12.0}]
+        with use_language('en'):
+            self.assertEqual(self._prospect(Materials=gold, MotherlodeMaterial='Alexandrite', Remaining=62.4), [
+                'Asteroid: Gold 12%. Core Detected: Alexandrite. 62% remaining'])
+            self.assertEqual(self._prospect(Materials=gold, Remaining=0.3), ['Asteroid: Gold 12%. Less than 1% remaining'])
+            self.assertEqual(self._prospect(Materials=gold, Remaining=0.0), ['Asteroid is depleted'])
+
+    def test_a_prospected_asteroid_leaves_out_what_the_game_did_not_say(self):
+        with use_language('en'):
+            self.assertEqual(self._prospect(Materials=[
+                {'Name': 'Gold', 'Proportion': 'x'}, {'Proportion': 5.0}, None, {'Name': 'Silver'},
+                {'Name': 'Bertrandite', 'Proportion': 7.0}], Content='$AsteroidMaterialContent_Low;'), ['Asteroid: Bertrandite 7%'])
+            self.assertEqual(self._prospect(Materials=[], Remaining=100.0), ['Asteroid: no minerals listed'])
+            self.assertEqual(self._prospect(), ['Asteroid: no minerals listed'])
+
     def test_journal_target_fsd_and_docking_feedback(self):
         self._emit('status', 'Status', {'event': 'Status', 'timestamp': self.now.isoformat(), 'Flags': 1 << 24})
         fsd = self._emit('journal', 'FSDTarget', {

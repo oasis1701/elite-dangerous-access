@@ -74,8 +74,8 @@ Blind pilots should be able to join the activities that sighted players do today
 4. **Surface Mapping (DSS):**
    - Audio and speech guidance for Detailed Surface Scanner (`DSS`) probe aiming and mapping coverage. Mapping a ring also shows where to mine.
 5. **Laser Mining:**
-   - What a prospector limpet finds in a rock, keeping the laser on the rock and within range, and how many limpets are left.
-   - The object list already has rocks, mined-out rocks, fragments with their contents, and limpets. The refinery bins and the restocking of limpets are readable.
+   - Keeping the laser on the rock and within range, and how many limpets are left.
+   - The mod already says what a prospector limpet finds in a rock. The object list has rocks, mined-out rocks, fragments with their contents, and limpets. The refinery bins and the restocking of limpets are readable.
 6. **Guardian Sites:**
    - Finding your way around the ruins, the structures and drones to shoot, and the terminal, mainly to unlock the Guardian Frame Shift Drive Booster. This builds on the SRV guidance and on the guidance to coordinates.
 7. **Surface Recon Vehicle (SRV):**
