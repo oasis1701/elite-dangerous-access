@@ -171,6 +171,57 @@ class ShipComputerMonitorTests(unittest.TestCase):
         self.assertEqual([t for t, _, _ in alerts_rep], ['Repair Sequence Success: 2 Modules Repaired'])
         self.assertEqual(mon.runtime_module_faults(), ())
 
+    def test_a_lost_limpet_is_not_a_broken_module(self):
+        # The game's own words, from its text keys that start with "Drone".
+        for text in (
+            'Prospector destroyed', 'Collection destroyed', 'Fuel Transfer destroyed',
+            'Hatch breaker destroyed', 'Research Limpet destroyed', 'Repair limpet destroyed',
+            'Prospector failed', 'Collection failed', 'Fuel Transfer failed',
+            'Siphon resource failed', 'Research Limpet failed', 'Repair limpet failed',
+        ):
+            with self.subTest(text=text):
+                mon = ShipComputerMonitor()
+                mon.update(ShipComputerSnapshot(log_last_index=1, validated=True), now_mono=1.0)
+                alerts = mon.update(
+                    ShipComputerSnapshot(log_last_index=2, new_log_entries=(text,), validated=True), now_mono=2.0,
+                )
+                self.assertEqual(alerts, [(text, 50, 'sc:log')])
+                self.assertEqual(mon.runtime_module_faults(), ())
+
+    def test_things_outside_the_ship_that_are_destroyed_are_not_broken_modules(self):
+        for text in ('Canister destroyed', 'Material destroyed', 'Mining rig 2 destroyed', 'Vessel destroyed'):
+            with self.subTest(text=text):
+                self.assertEqual(translate_ship_computer_message(text, source='log'), (text, 50, 'sc:log', None))
+
+    def test_warnings_about_a_lost_vessel_stay_urgent_without_a_module_fault(self):
+        for text in (
+            'Warning! Vessel destroyed', 'Warning! SRV destroyed', 'Emergency! Ship destroyed',
+            'Warning! Deployed vessel will be destroyed', 'Warning! Deployed SRV will be destroyed',
+            'Deployed Rig(s) will be destroyed', 'Mothership is about to be destroyed',
+        ):
+            for verbosity in ('normal', 'quiet'):
+                with self.subTest(text=text, verbosity=verbosity):
+                    found = translate_ship_computer_message(text, source='log', verbosity=verbosity)
+                    self.assertIsNotNone(found)
+                    self.assertEqual((found[0], found[1], found[3]), (text, 90, None))
+
+    def test_a_destroyed_module_is_still_recorded(self):
+        # The game says "<module> rendered inoperable" when one of the ship's own modules is destroyed.
+        for text, module in (('Frame Shift Drive rendered inoperable', 'Frame Shift Drive'), ('Refinery offline', 'Refinery')):
+            with self.subTest(text=text):
+                mon = ShipComputerMonitor()
+                mon.update(ShipComputerSnapshot(log_last_index=1, validated=True), now_mono=1.0)
+                alerts = mon.update(
+                    ShipComputerSnapshot(
+                        log_last_index=3, new_log_entries=(text, 'Prospector destroyed'), validated=True,
+                    ),
+                    now_mono=2.0,
+                )
+                self.assertEqual([(t, p) for t, p, _ in alerts], [(text, 90), ('Prospector destroyed', 50)])
+                faults = mon.runtime_module_faults()
+                self.assertEqual(len(faults), 1)
+                self.assertTrue(faults[0].startswith(module), faults[0])
+
     def test_notifications_alarms_flight_alarm_suppression_and_generic_safe_disengage(self):
         mon = ShipComputerMonitor()
         mon.update(ShipComputerSnapshot(log_last_index=5, validated=True), now_mono=1.0)

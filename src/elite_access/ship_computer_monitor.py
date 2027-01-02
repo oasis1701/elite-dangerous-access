@@ -40,8 +40,10 @@ _MODULE_MALFUNCTION_RE = re.compile(
     r'^module\s+malfunction\s*[:\-]\s*(.+)$',
     re.IGNORECASE,
 )
+# "Destroyed" is not in here: the game says "rendered inoperable" about the ship's own modules, and
+# "destroyed" only about limpets, canisters, vessels and targets.
 _MODULE_INOPERABLE_RE = re.compile(
-    r'^(.+?)\s+(?:inoperable|offline|destroyed|disabled)$',
+    r'^(.+?)\s+(?:inoperable|offline|disabled)$',
     re.IGNORECASE,
 )
 _MODULE_ONLINE_RE = re.compile(
@@ -57,6 +59,11 @@ _PRIORITY_RULES: tuple[tuple[str, int, str], ...] = (
     ('frame shift drive operating beyond safety limits', 80, 'sc:fsd_overcharge'),
     ('frame shift drive supercharged', 60, 'sc:fsd_supercharged'),
     ('emergency drop', 80, 'sc:emergency_drop'),
+    ('emergency! ship destroyed', 90, 'sc:vessel_destroyed'),
+    ('warning! vessel destroyed', 90, 'sc:vessel_destroyed'),
+    ('warning! srv destroyed', 90, 'sc:vessel_destroyed'),
+    ('will be destroyed', 90, 'sc:vessel_in_danger'),
+    ('mothership is about to be destroyed', 90, 'sc:vessel_in_danger'),
     ('canopy compromised', 80, 'sc:canopy_damaged'),
     ('canopy critical', 90, 'sc:canopy_critical'),
     ('canopy breached', 100, 'sc:canopy_breached'),
@@ -374,7 +381,7 @@ def translate_ship_computer_message(
             return (cleaned, 85, f'sc:mod_malfunction:{mod_name.casefold()}', ('fault', mod_name, 'malfunction'))
         return (cleaned, 85, 'sc:mod_malfunction', None)
 
-    # <Module> Inoperable / Offline / Destroyed / Disabled
+    # <Module> Inoperable / Offline / Disabled
     m_inop = _MODULE_INOPERABLE_RE.match(cleaned)
     if m_inop and len(m_inop.group(1)) <= 48:
         raw_mod = _clean_module_name(m_inop.group(1))
