@@ -22,6 +22,7 @@ from elite_access.runtime.dashboard_tactical_sync import DashboardTacticalSyncMi
 from elite_access.runtime.enhanced_beacon_sync import EnhancedBeaconSyncMixin
 from elite_access.runtime.monitors_tactical import TacticalMonitorsMixin
 from elite_access.runtime.radar_compass import RadarCompassMixin
+from elite_access.ship_computer_monitor import ShipComputerMonitor
 from elite_access.ui import UIProvider
 from native.ship_state.views import ShipDefenceView, ShipHeatView, ShipStateSnapshot
 
@@ -49,7 +50,7 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
                 self.snaps = []
                 self.duck_scales = []
             def set_enabled(self, v): self.enabled = bool(v)
-            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False):
+            def set_combat_state(self, *, pursuit=False, yield_to_crosshair=False, aim_cone_deg=None):
                 self.combat_states.append((pursuit, yield_to_crosshair))
             def set_duck_scale(self, s): self.duck_scales.append(s)
             def update_compass(self, snap, **_kw): self.snaps.append(snap)
@@ -220,11 +221,13 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
             def status(self): return {'chimes': self.chimes}
 
         class _FakeRouter:
+            leading_around = False
             def evaluate(self, *_a, **_kw):
                 return SimpleNamespace(
                     colliders=(),
                     path_just_cleared=True,
                     beacon_duck_scale=1.0,
+                    planet_stage=None,
                     detour_active=False,
                     detour_kind=None,
                     detour_entered=False,
@@ -266,6 +269,20 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
         rt_nav = _DummyEnh()
         rt_nav._evaluate_enhanced_beacon(compass_snap=SimpleNamespace(active=True, source='compass', in_front=True, off_axis_deg=10.0), enqueue_speech=False)
         self.assertEqual(rt_nav.collider_soundscape.chimes, 1)
+
+        # Spoken angles stay for places, and go for a ship on radar even with hardpoints in.
+        for source, is_ship, spoken in (
+            ('compass', False, True), ('radar_target', False, True),
+            ('radar_target', True, False), ('radar_contact', False, False),
+        ):
+            with self.subTest(source=source, is_ship=is_ship):
+                asked = []
+                rt = _DummyEnh()
+                rt.spatial_beacon.enabled = True
+                rt.turn_countdown = SimpleNamespace(update=lambda _snap, **kw: asked.append(kw['say_directions']))
+                rt._radar_combat_flags = lambda: (False, False, is_ship, False)
+                rt._evaluate_enhanced_beacon(compass_snap=SimpleNamespace(active=True, source=source, in_front=True, off_axis_deg=80.0))
+                self.assertEqual(asked, [spoken])
 
     def test_issue123_defence_system_fallback_tactical_dashboard_and_hostile_hud_upgrade(self):
         # 1. Tactical monitor falls back to ShipStateHub DefenceSystem when HUD shield/hull text is None or non-numeric
@@ -345,12 +362,23 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
         rt._poll_combat_tactical_monitor()
         self.assertTrue(any(m.key.startswith('combat:withdraw_threshold') for m in rt.delivered))
 
+        # A drive that only malfunctions comes back by itself, so it is no reason to leave the fight. A dead one is.
+        for text, leave in (('Frame Shift Drive Malfunction', False), ('Frame Shift Drive rendered inoperable', True)):
+            with self.subTest(text=text):
+                hurt = _DummyTactical(snap_hi, hud_non_num)
+                hurt.ship_computer_monitor = ShipComputerMonitor()
+                hurt.ship_computer_monitor.update(SimpleNamespace(log_last_index=1), now_mono=1.0)
+                hurt.ship_computer_monitor.update(SimpleNamespace(log_last_index=2, new_log_entries=(text,)), now_mono=2.0)
+                self.assertEqual(len(hurt.ship_computer_monitor.runtime_module_faults()), 1)
+                hurt._poll_combat_tactical_monitor()
+                self.assertEqual(any(m.key.startswith('combat:withdraw_threshold') for m in hurt.delivered), leave)
+
         # 2. '/' ShipDashboard reads live ShipStateHub DefenceSystem shield & hull when HUD text is absent/non-numeric
         eng = AccessibilityEngine()
         ship_snap = ShipStateSnapshot(
             captured_mono=time.monotonic(),
             defence=ShipDefenceView(hull_ratio=0.88, shield_ratio=0.72, shields_up=True),
-            heat=ShipHeatView(heat_ratio=0.42),
+            heat=ShipHeatView(heat_ratio=0.63),
         )
         dash = ShipDashboard(eng, ship_state_snapshot_getter=lambda: ship_snap)
         dash.set_hud_snapshot(SimpleNamespace(shield_text='Recharging', hull_text=None, heat_text=None))
@@ -415,7 +443,6 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
                 if sid == 'context.vehicle': return 'ship'
                 return False
             def _resolve_toggle_binding(self, _ctx): return (0xBF, False)
-            def _check_odyssey_on_foot_warning(self, _ctx): pass
             def _refresh_flight_flags_cache(self): return {}
             def _resolve_live_compass_snapshot(self, s, **_kw): return s
             def _radar_combat_flags(self): return (True, True, False, False)

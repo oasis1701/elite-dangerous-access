@@ -11,6 +11,7 @@ from native.scaleform._i18n import _pick, _t
 from native.scaleform.dom import (
     _GENERIC_COST_LABELS,
     _MODULE_CLASS_RE,
+    _collect_named_texts,
     _find_ancestor,
     _merge_desc,
     _parse_int_amount,
@@ -22,6 +23,7 @@ from native.scaleform.dom import (
 from native.scaleform.focus_format import _clean_text_token
 from native.scaleform.memory import _read_field_fast, _read_string_field_fast
 from native.scaleform.models import UIReadAborted, UISessionCache
+from native.scaleform.reading import Focus, Reading
 
 
 def _format_outfitting_compatibility(
@@ -31,8 +33,13 @@ def _format_outfitting_compatibility(
     cost_text: str | None = None,
     credits_text: str | None = None,
     cost_desc: str | None = None,
+    slot_unavailable: str | None = None,
 ) -> tuple[str, ...]:
-    """Build concise ship-slot compatibility & affordability tags for Outfitting ShopItem."""
+    """Build concise ship-slot compatibility & affordability tags for Outfitting ShopItem.
+
+    A smaller module does not always fit, because the game refuses an SCO drive that is not exactly the size of the slot.
+    ``slot_unavailable`` is the game's own refusal. The caller speaks it, and nothing here may contradict it.
+    """
     tags: list[str] = []
     mod_size: int | None = None
     if isinstance(module_class_text, str):
@@ -43,8 +50,8 @@ def _format_outfitting_compatibility(
         if mod_size > slot_size:
             tags.append(_t('장착 불가 (슬롯 {} 초과)', 'Too large (exceeds slot {})', slot_size))
         elif mod_size < slot_size:
-            tags.append(_t('장착 가능 (소형, 슬롯 {})', 'Fits (undersized, slot {})', slot_size))
-        else:
+            tags.append(_t('슬롯 {}보다 작음', 'Smaller than slot {}', slot_size))
+        elif not slot_unavailable:
             tags.append(_t('장착 가능 (슬롯 {})', 'Fits (slot {})', slot_size))
 
     cleaned_desc: str | None = None
@@ -117,9 +124,9 @@ def _format_outfitting_badge_counts(
     if s_val is not None:
         tags.append(_t('보관 {}', '{} stored', s_val))
     if c_val is not None:
-        tags.append(_t('크레딧 {}', '{} for credits', c_val))
+        tags.append(_t('크레딧 {}', '{} available for credits', c_val))
     if m_val is not None:
-        tags.append(_t('머크 코인 {}', '{} for Merc Coins', m_val))
+        tags.append(_t('머크 코인 {}', '{} available for Merc Coin', m_val))
     return tuple(tags)
 
 
@@ -283,67 +290,60 @@ def _peek_outfitting_group_label(
     return (grp_txt,) if grp_txt else ()
 
 
-def _peek_outfitting_popup_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    short_cls: str,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-) -> tuple[tuple[str, ...], str | None]:
+def outfitting_window(focus: Focus, reading: Reading) -> None:
     """Extract Outfitting3App ShopItemPopup, EquippedItemPopup, and StoreMultiplePopup details & warnings."""
+    graph, ancestors, cache = focus.graph, focus.ancestors, focus.cache
     sip = _find_ancestor(ancestors, classes=('ShopItemPopup',))
     if sip is not None:
         p_node, _ = sip
         p_obj = _safe_from_display(graph, p_node)
         tip = _read_ref_or_child_text(graph, p_obj, p_node, 'tooltipLabel', cache)
-        merged = list(texts)
+        merged = list(reading.texts)
         if tip and not merged:
             merged.append(tip)
         dparts: list[str] = []
         if tip and tip not in merged:
             dparts.append(tip)
-        mcls = _read_ref_or_child_text(graph, p_obj, p_node, 'moduleClass', cache)
-        mname = _read_ref_or_child_text(graph, p_obj, p_node, 'itemName', cache)
-        if mcls and mname:
-            dparts.append(f'{mcls} {mname}')
-        elif mname:
-            dparts.append(mname)
         for wfld in ('warning', 'sellModuleWarning'):
             wt = _read_ref_or_child_text(graph, p_obj, p_node, wfld, cache)
             if wt and wt not in dparts:
                 dparts.append(wt)
+        replaced: list[str] = []
         ssi_obj, ssi_node = _read_ref_or_child_node(graph, p_obj, p_node, 'selectedSlotInfo', cache, max_depth=3)
         if ssi_obj is not None or ssi_node is not None:
-            for sfld in ('warningLabel', 'replacingLabel', 'moduleClassLabel', 'moduleNameLabel', 'storeEquippedLabel', 'sellPriceLabel'):
+            for sfld in ('warningLabel', 'replacingLabel', 'moduleClassLabel', 'moduleNameLabel', 'storeEquippedLabel'):
                 st = _read_ref_or_child_text(graph, ssi_obj, ssi_node, sfld, cache, max_depth=2)
-                if st and st not in dparts:
-                    dparts.append(st)
-        return tuple(merged), _merge_desc(description, dparts)
+                if st and st not in dparts and st not in replaced:
+                    replaced.append(st)
+            # The box is hidden as a whole while the module will be stored, with an old price inside.
+            _box, sold = _read_ref_or_child_node(graph, ssi_obj, ssi_node, 'sellEquippedBox', cache, max_depth=2)
+            sold_texts = [_clean_text_token(raw) for _name, raw in _collect_named_texts(graph, sold)] if sold else []
+            if any(sold_texts):
+                replaced.append(' '.join(text for text in sold_texts if text))
+        if focus.name == 'selectedSlotInfoBox' and replaced:  # the focus is on this very box
+            merged = replaced
+        else:
+            dparts += replaced
+        reading.texts, reading.description = tuple(merged), _merge_desc(reading.description, dparts)
+        return
 
     eip = _find_ancestor(ancestors, classes=('EquippedItemPopup',))
     if eip is not None:
         p_node, _ = eip
         p_obj = _safe_from_display(graph, p_node)
         tip = _read_ref_or_child_text(graph, p_obj, p_node, 'tooltipLabel', cache)
-        merged = list(texts)
+        merged = list(reading.texts)
         if tip and not merged:
             merged.append(tip)
         dparts = []
         if tip and tip not in merged:
             dparts.append(tip)
-        mcls = _read_ref_or_child_text(graph, p_obj, p_node, 'moduleClass', cache)
-        mname = _read_ref_or_child_text(graph, p_obj, p_node, 'itemName', cache)
-        if mcls and mname:
-            dparts.append(f'{mcls} {mname}')
-        elif mname:
-            dparts.append(mname)
-        for wfld in ('warning1', 'warning2', 'itemDescription'):
+        for wfld in ('warning1', 'warning2'):
             wt = _read_ref_or_child_text(graph, p_obj, p_node, wfld, cache)
             if wt and wt not in dparts:
                 dparts.append(wt)
-        return tuple(merged), _merge_desc(description, dparts)
+        reading.texts, reading.description = tuple(merged), _merge_desc(reading.description, dparts)
+        return
 
     smp = _find_ancestor(ancestors, classes=('StoreMultiplePopup',))
     if smp is not None:
@@ -352,8 +352,8 @@ def _peek_outfitting_popup_context(
         dparts = []
         for fld in ('notification', 'lowerLimit'):
             ft = _read_ref_or_child_text(graph, p_obj, p_node, fld, cache)
-            if ft and ft not in texts and ft not in dparts:
+            if ft and ft not in reading.texts and ft not in dparts:
                 dparts.append(ft)
-        return texts, _merge_desc(description, dparts)
+        reading.description = _merge_desc(reading.description, dparts)
+        return
 
-    return texts, description

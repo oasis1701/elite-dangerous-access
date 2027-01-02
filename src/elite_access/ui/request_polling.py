@@ -1,9 +1,14 @@
 """UIProvider native status polling and on-demand snapshot request handlers."""
 from __future__ import annotations
 
+import re
 import time
 
 from native.data_flow import is_native_data_flow_build_supported
+
+_WIN_PATH_RE = re.compile(
+    r"""(?:"[A-Za-z]:[\\/][^"\r\n]*"|'[A-Za-z]:[\\/][^'\r\n]*'|[A-Za-z]:[\\/][^'",;)}\]:\r\n]+)"""
+)
 
 
 class RequestPollingMixin:
@@ -21,6 +26,9 @@ class RequestPollingMixin:
                 loop_state.last_native_status_poll = now_ns_poll
                 try:
                     st_res = live_st_fn(self._context)
+                    if getattr(self, '_native_status_last_error', None) is not None:
+                        with self._lock:
+                            self._native_status_last_error = None
                     if st_res is not None:
                         st_snap, st_ns = st_res
                         if getattr(st_snap, 'is_transient_zero_frame', False):
@@ -52,8 +60,12 @@ class RequestPollingMixin:
                             with self._lock:
                                 self._last_native_status = None
                                 self._last_native_status_ns = None
-                except Exception:
-                    pass
+                except Exception as exc:
+                    safe_msg = _WIN_PATH_RE.sub('<path>', str(exc))[:160]
+                    with self._lock:
+                        self._native_status_last_error = (
+                            f'{type(exc).__name__}: {safe_msg}' if safe_msg else type(exc).__name__
+                        )
         with self._lock:
             active_scaleform_ui = (not self._paused_for_dashboard) and self._has_active_ui_locked()
             cur_settle = self._settle_retries
@@ -366,20 +378,30 @@ class RequestPollingMixin:
                     pass
             self._combat_done_event.set()
             return True
-        if self._survival_req_event.is_set():
-            self._survival_req_event.clear()
-            srv_fn = getattr(reader, 'read_survival_hud', None)
-            if callable(srv_fn):
-                try:
-                    sres = srv_fn(self._context)
-                    if sres is not None:
-                        ssnap, sns = sres
-                        with self._lock:
-                            self._last_survival_snapshot = ssnap
-                            self._last_survival_ns = sns
-                            self._survival_read_seq += 1
-                except Exception:
-                    pass
-            self._survival_done_event.set()
-            return True
-        return False
+        return (self._serve_request('survival', getattr(reader, 'read_survival_hud', None))
+                or self._serve_request('galaxy_map', getattr(reader, 'read_galaxy_map', None))
+                or self._serve_request('system_map', getattr(reader, 'read_system_map', None))
+                or self._serve_request('nav_list', getattr(reader, 'read_nav_list', None)))
+
+    def _serve_request(self, name: str, read) -> bool:
+        """Do one reading that ``_request_fresh`` or a poll asked for. Returns whether there was one to do."""
+        asked = getattr(self, f'_{name}_req_event')
+        if not asked.is_set():
+            return False
+        with self._lock:
+            asked.clear()
+            wanted = self._fresh_wanted.get(name, {})
+            turn = self._fresh_turns[name] = self._fresh_turns.get(name, 0) + 1
+        result = None
+        if callable(read):
+            try:
+                result = read(self._context, **wanted)
+            except Exception:
+                pass
+        with self._lock:
+            if result is not None:
+                setattr(self, f'_last_{name}_snapshot', result[0])
+                setattr(self, f'_last_{name}_ns', result[1])
+            self._fresh_answers[name] = (turn, result[0] if result is not None else None)
+        getattr(self, f'_{name}_done_event').set()
+        return True

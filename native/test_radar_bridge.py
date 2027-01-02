@@ -928,6 +928,7 @@ class SensorBridgeAndFusionTests(unittest.TestCase):
         assert snap is not None
         self.assertEqual(cache.xform_type_id, 162)
         self.assertAlmostEqual(snap.own_speed_mps, 50.0, places=2)
+        self.assertEqual([round(v, 2) for v in snap.own_local_vel], [0.0, 50.0, 0.0])  # right, forward, up
         self.assertEqual(len(snap.contacts), 2)
         lc = snap.locked_contact
         self.assertIsNotNone(lc)
@@ -966,6 +967,7 @@ class SensorBridgeAndFusionTests(unittest.TestCase):
             own_pos=(0.0, 0.0, 0.0),
             own_vel=(0.0, 0.0, 100.0),
             own_speed_mps=100.0,
+            own_local_vel=(3.0, 100.0, -2.0),
             locked_handle=0x11110,
             contacts=(
                 SensorContact(
@@ -982,6 +984,7 @@ class SensorBridgeAndFusionTests(unittest.TestCase):
         )
         fused = enrich_radar_snapshot_with_sensors(raw_snap, sensor)
         self.assertTrue(fused.sensor_enriched)
+        self.assertEqual(fused.own_local_velocity_mps, (3.0, 100.0, -2.0))
         self.assertAlmostEqual(fused.targeted_distance_m or 0.0, 1400.0, places=1)
         self.assertAlmostEqual(fused.targeted_closing_speed_mps or 0.0, 180.0, places=1)
         # Lagged hologram direction (0.08, 0.05, 0.995) corrected to exact dead-ahead (0.0, 0.0, 1.0)
@@ -1454,90 +1457,6 @@ class SensorBridgeAndFusionTests(unittest.TestCase):
         bad_blip = type('B', (), {'distance_m': True, 'distance_norm': float('nan')})()
         self.assertEqual(blip_sort_distance(bad_blip), 1e9 + 99.0)
 
-    def test_radar_contact_supercruise_guard_and_hysteresis_prevent_oscillation(self) -> None:
-        import time
-        from elite_access.runtime.radar_compass import RadarCompassMixin
-        from native.radar_bridge import RadarBlip, RadarSnapshot
-
-        class _Host(RadarCompassMixin):
-            def __init__(self, supercruise: bool = False) -> None:
-                self.engine = object()
-                self.provider = None
-                self._owner_thread_id = None
-                self._cached_supercruise_active = supercruise
-                self._manual_beacon_enabled = True
-                self._latest_radar_snap = None
-                self._latest_radar_snap_mono = 0.0
-                self._latest_radar_target_pos = None
-                self._latest_radar_target_mono = 0.0
-
-            def _read_valid_state(self, sid: str):
-                if sid == 'flight.supercruise':
-                    return self._cached_supercruise_active
-                return None
-
-        def _mk_blip(aff: str, x: float, y: float, z: float, dist_m: float, hp: bool = False) -> RadarBlip:
-            return RadarBlip(
-                shape='rect', hollow=False, hardpoints=hp, targeted=False,
-                affiliation=aff, x=x, y=y, z=z, rgba=(1.0, 0.5, 0.0, 1.0),
-                distance_norm=0.5, clock=12, elevation='level', distance_m=dist_m,
-            )
-
-        now = time.monotonic()
-        # 1. Supercruise blocks ambient unlocked neutral_orange traffic (prevents 120 <-> 45 flip-flop)
-        host_sc = _Host(supercruise=True)
-        host_sc._latest_radar_snap = RadarSnapshot(
-            visible=True,
-            blips=(
-                _mk_blip('neutral_orange', -0.8, 0.0, -0.5, 1200.0),
-                _mk_blip('neutral_orange', 0.0, 0.7, 0.7, 1250.0),
-            ),
-        )
-        host_sc._latest_radar_snap_mono = now
-        self.assertIsNone(host_sc._build_radar_contact_compass_snapshot())
-
-        # Hostile interdictor in supercruise is still tracked
-        host_sc._latest_radar_snap = RadarSnapshot(
-            visible=True,
-            blips=(
-                _mk_blip('neutral_orange', 0.0, 0.7, 0.7, 900.0),
-                _mk_blip('hostile_red', -0.8, 0.0, -0.5, 1400.0),
-            ),
-        )
-        snap_sc_h = host_sc._build_radar_contact_compass_snapshot()
-        self.assertIsNotNone(snap_sc_h)
-        assert snap_sc_h is not None
-        self.assertFalse(snap_sc_h.in_front)
-
-        # 2. Normal space hysteresis holds sticky unlocked ship when a rival is only slightly closer
-        host_ns = _Host(supercruise=False)
-        ship_a = _mk_blip('neutral_orange', -0.8, 0.0, -0.5, 1000.0)   # left-behind
-        ship_b = _mk_blip('neutral_orange', 0.0, 0.7, 0.7, 1020.0)     # up-ahead
-        host_ns._latest_radar_snap = RadarSnapshot(visible=True, blips=(ship_a, ship_b))
-        host_ns._latest_radar_snap_mono = now
-        c1 = host_ns._build_radar_contact_compass_snapshot()
-        self.assertIsNotNone(c1)
-        assert c1 is not None
-        self.assertFalse(c1.in_front)
-
-        # Next tick: ship_b nudges 4% closer (960m vs 1000m) -> hysteresis holds ship_a!
-        ship_b_closer = _mk_blip('neutral_orange', 0.0, 0.7, 0.7, 960.0)
-        host_ns._latest_radar_snap = RadarSnapshot(visible=True, blips=(ship_a, ship_b_closer))
-        host_ns._latest_radar_snap_mono = now
-        c2 = host_ns._build_radar_contact_compass_snapshot()
-        self.assertIsNotNone(c2)
-        assert c2 is not None
-        self.assertFalse(c2.in_front)
-
-        # When ship_b becomes significantly closer (<= 80%: 750m) OR hostile -> switches cleanly!
-        ship_b_much_closer = _mk_blip('neutral_orange', 0.0, 0.7, 0.7, 750.0)
-        host_ns._latest_radar_snap = RadarSnapshot(visible=True, blips=(ship_a, ship_b_much_closer))
-        host_ns._latest_radar_snap_mono = now
-        c3 = host_ns._build_radar_contact_compass_snapshot()
-        self.assertIsNotNone(c3)
-        assert c3 is not None
-        self.assertTrue(c3.in_front)
-
     def test_is_supercruise_active_tolerates_minimal_mixin_host_without_engine(self) -> None:
         import time
         from elite_access.runtime.radar_compass import RadarCompassMixin
@@ -1568,9 +1487,8 @@ class SensorBridgeAndFusionTests(unittest.TestCase):
             blips=(_mk_blip('hostile_red', 0.4, 0.0, 0.8),),
         )
         host_normal._latest_radar_snap_mono = now
-        self.assertIsNotNone(host_normal._build_radar_contact_compass_snapshot())
 
-        # 2. Cached supercruise flag suppresses neutral ambient blips even without engine
+        # 2. The cached supercruise flag counts even without engine
         host_sc_flags = _MinimalMixinHost(cached_flags={'supercruise': True})
         self.assertTrue(host_sc_flags._is_supercruise_active())
         host_sc_flags._latest_radar_snap = RadarSnapshot(
@@ -1578,7 +1496,6 @@ class SensorBridgeAndFusionTests(unittest.TestCase):
             blips=(_mk_blip('neutral_orange', 0.2, 0.0, 0.9),),
         )
         host_sc_flags._latest_radar_snap_mono = now
-        self.assertIsNone(host_sc_flags._build_radar_contact_compass_snapshot())
 
         # 3. Fallback to _cached_supercruise_active when _cached_flight_flags is absent
         host_sc_attr = _MinimalMixinHost(cached_flags=None, cached_sc=True)

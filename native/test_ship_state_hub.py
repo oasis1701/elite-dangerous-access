@@ -233,7 +233,7 @@ def _build_full_ship_session(
     struct.pack_into('<f', fsd_buf, base + 0x764, 5.0)
 
     # 6b. EngineSystem (normal-space speed)
-    _, eng_buf = alloc_comp('EngineSystem', 0x700)
+    _, eng_buf = alloc_comp('EngineSystem', 0x800)
     struct.pack_into('<f', eng_buf, base + 0x638, 0.5)
     struct.pack_into('<f', eng_buf, base + 0x644, 0.75)
     struct.pack_into('<f', eng_buf, base + 0x648, 120.0)
@@ -361,7 +361,7 @@ class TestShipStateHub(unittest.TestCase):
         self.assertAlmostEqual(snap.fuel.main_capacity, 2.0, places=3)
         self.assertAlmostEqual(snap.fuel.burn_rate_t_per_hr, 0.424008, places=3)
         self.assertIsNotNone(snap.heat)
-        self.assertAlmostEqual(snap.heat.heat_percent, 57.31, places=1)
+        self.assertAlmostEqual(snap.heat.heat_percent, 38.2, places=1)
         self.assertAlmostEqual(snap.heat.thermal_energy, 80.24, places=2)
         self.assertAlmostEqual(snap.heat.thermal_capacity, 140.0, places=2)
         self.assertIsNotNone(snap.cargo)
@@ -389,11 +389,11 @@ class TestShipStateHub(unittest.TestCase):
 
         ko_txt = format_ship_telemetry_summary(snap, lang='ko')
         en_txt = format_ship_telemetry_summary(snap, lang='en')
-        self.assertIn('열 57%', ko_txt)
+        self.assertIn('열 38%', ko_txt)
         self.assertIn('화물 2/6t', ko_txt)
         self.assertIn('속도 120m/s', ko_txt)
         self.assertIn('스캔 감지됨', ko_txt)
-        self.assertIn('heat 57%', en_txt)
+        self.assertIn('heat 38%', en_txt)
         self.assertIn('cargo 2/6t', en_txt)
         self.assertIn('speed 120 m/s', en_txt)
         self.assertIn('scan detected', en_txt)
@@ -438,7 +438,7 @@ class TestShipStateHub(unittest.TestCase):
 
         self.assertIn('85', sum_items['sum.flight'])
         self.assertTrue('스캔' in sum_items['sum.warnings'] or 'scan' in sum_items['sum.warnings'].lower())
-        self.assertIn('57%', ship_items['ship.hull'])
+        self.assertIn('38%', ship_items['ship.hull'])
         self.assertIn('0.42', ship_items['ship.fuel'])
         self.assertIn('2', cm_items['cm.cargo'])
         self.assertIn('6', cm_items['cm.cargo'])
@@ -525,7 +525,7 @@ class TestShipStateHub(unittest.TestCase):
         self.assertAlmostEqual(snap.fuel.main_current, 1.5276, places=3)
         self.assertAlmostEqual(snap.fuel.main_capacity, 2.0, places=3)
         self.assertIsNotNone(snap.heat)
-        self.assertAlmostEqual(snap.heat.heat_percent, 56.97, places=1)
+        self.assertAlmostEqual(snap.heat.heat_percent, 37.98, places=1)
         self.assertIsNotNone(snap.docking)
         self.assertEqual(snap.docking.phase, 3)
         self.assertEqual(snap.docking.mode, MODE_PAD_ACTIVE)
@@ -574,6 +574,90 @@ class TestShipStateHub(unittest.TestCase):
         self.assertIn('16.5c', format_ship_telemetry_summary(snap, lang='ko'))
         self.assertIn('16.5c', format_ship_telemetry_summary(snap, lang='en'))
         self.assertEqual(sess.scan_calls, [])
+
+    def test_heat_is_on_the_cockpits_scale(self) -> None:
+        from native.ship_state.views import ShipHeatView
+
+        # (what the cockpit showed, the ship's own number) from a run up to overheating on 2026-12-23
+        for shown, ratio in ((27, 0.400), (49, 0.732), (66, 0.990), (100, 1.506), (113, 1.691), (68, 1.005)):
+            heat = ShipHeatView(heat_ratio=ratio)
+            self.assertLess(abs(heat.heat_percent - shown), 1.5)
+            self.assertEqual(heat.overheating, shown >= 100)
+
+    def test_full_power_top_speed_is_read_only_on_the_build_it_is_known_for(self) -> None:
+        from unittest.mock import patch
+        from native.ship_state.constants import _ENG_TOP_SPEED_OFF_BY_BUILD
+
+        sess = _build_full_ship_session()
+        eng_sp = {sp.name: sp for sp in KNOWN_SHIP_COMPONENT_POOLS_BY_BUILD[VERIFIED_BUILD]}['EngineSystem']
+        slab = struct.unpack('<Q', sess.module_batch([(eng_sp.pool_rva + eng_sp.slab_offset, 8)])[0])[0]
+        self.assertIsNone(ShipStateHub().read_snapshot(sess, sess.game).engine.full_speed_m_s)
+        with patch.dict(_ENG_TOP_SPEED_OFF_BY_BUILD, {VERIFIED_BUILD: 0x750}):
+            # Top speed and its mark, as read live at even power, at weapons power and at full engine power
+            for top, mark in ((168.6933, 0.727273), (152.8783, 0.659091), (231.9533, 1.0)):
+                struct.pack_into('<f', sess._heap[slab], 0x80 + 0x750, top)
+                struct.pack_into('<f', sess._heap[slab], 0x80 + 0x698, mark)
+                engine = ShipStateHub().read_snapshot(sess, sess.game).engine
+                self.assertAlmostEqual(engine.full_speed_m_s, 231.95, places=1)
+                self.assertAlmostEqual(engine.speed_m_s, 120.0, places=2)
+            struct.pack_into('<f', sess._heap[slab], 0x80 + 0x698, 0.0)
+            self.assertIsNone(ShipStateHub().read_snapshot(sess, sess.game).engine.full_speed_m_s)
+
+    def test_the_nearest_planet_comes_from_supercruise_itself(self) -> None:
+        from native.ship_state.body_reader import read_near_body
+
+        build, body, name = 'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae', 0x20EC0000000, 0x20EC1000000
+        number = (6 << 55) | 1733187048154
+
+        def read(kind=0x55F77B8, place=number, distance=77_739_000.0, build_id=build, parts=True):
+            sess = _SyntheticShipSession(build_id=build_id)
+            record, cruise, here = bytearray(0x800), bytearray(0x500), bytearray(0x1C8)
+            struct.pack_into('<Q', record, 0, MOD_BASE + kind)
+            struct.pack_into('<Q', record, 0x18, number)
+            struct.pack_into('<d', record, 0x710, 70_656_322.24)
+            struct.pack_into('<f', record, 0x428, 118_456_600.0)
+            struct.pack_into('<QQd', cruise, 0x4E0, body, name, distance)
+            struct.pack_into('<Q', here, 0x140, place)
+            # The ship's right, up and forward, and the planet's centre 77,739 km below it
+            struct.pack_into('<15d', here, 0x150, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, distance, 0)
+            sess.put_heap(body, record)
+            sess.put_heap(name, _encode_cobra_ref_string('Sharur A 3'))
+            found = {'CruiseModeComponent': (0x1000, bytes(cruise)), 'SpaceLocationComponent': (0x2000, bytes(here))}
+            return read_near_body(sess, build_id=build_id, mb=MOD_BASE, now_mono=5.0, read_verified=lambda n, size: found[n] if parts else None)
+
+        planet = read()
+        self.assertEqual((planet.name, planet.distance_m, planet.captured_mono), ('Sharur A 3', 77_739_000.0, 5.0))
+        self.assertAlmostEqual(planet.radius_m, 70_656_322.24)
+        self.assertTrue(planet.is_planet and planet.same_place)
+        self.assertEqual(planet.direction, (0.0, 0.0, -1.0))
+        self.assertFalse(read(place=number + (1 << 55)).same_place)
+        star = read(kind=0x55F7738)
+        self.assertEqual((star.is_planet, star.is_star, star.radius_m), (False, True, 118_456_600.0))
+        self.assertEqual((read(kind=0x55F0000).is_star, read(kind=0x55F0000).radius_m), (False, None))
+        self.assertIsNone(read(distance=float('nan')).distance_m)
+        self.assertIsNone(read(parts=False).distance_m)  # not in supercruise, and it replaces the last reading
+        self.assertIsNone(read(build_id=VERIFIED_BUILD))
+
+    def test_turning_speed_comes_from_the_engine(self) -> None:
+        from unittest.mock import patch
+        from native.ship_state import constants
+
+        sess = _build_full_ship_session()
+        eng_sp = {sp.name: sp for sp in KNOWN_SHIP_COMPONENT_POOLS_BY_BUILD[VERIFIED_BUILD]}['EngineSystem']
+        slab = struct.unpack('<Q', sess.module_batch([(eng_sp.pool_rva + eng_sp.slab_offset, 8)])[0])[0]
+        heap = sess._heap[slab]
+        self.assertIsNone(ShipStateHub().read_snapshot(sess, sess.game).engine.turning_deg_s)
+        with patch.dict(constants._ENG_TOP_SPEED_OFF_BY_BUILD, {VERIFIED_BUILD: 0x750}), \
+                patch.dict(constants._ENG_TURNING_OFFS_BY_BUILD, {VERIFIED_BUILD: (0xB20, 0x788)}):
+            struct.pack_into('<3f', heap, 0x80 + 0x788, 39.1317, 110.3714, 17.0574)
+            # Shares and throttle ratio as recorded on 2026-12-23, and how fast the ship's nose really turned
+            for shares, ratio, real in (((1.0, 0.0, 0.0), 0.9879, 38.18), ((0.0, -1.0, 0.0), 0.9976, 16.84), ((0.0, 0.0, 0.0), 0.9, 0.0)):
+                struct.pack_into('<3f', heap, 0x80 + 0xB20, *shares)
+                struct.pack_into('<f', heap, 0x80 + constants._ENG_THROTTLE_RATIO_OFF, ratio)
+                self.assertAlmostEqual(ShipStateHub().read_snapshot(sess, sess.game).engine.turning_deg_s, real, delta=0.6)
+            for bad in (float('nan'), 40.0):
+                struct.pack_into('<3f', heap, 0x80 + 0xB20, bad, 0.0, 0.0)
+                self.assertIsNone(ShipStateHub().read_snapshot(sess, sess.game).engine.turning_deg_s)
 
     def test_nav_target_location_and_supercruise_approach_1hop(self) -> None:
         """Verify LocationTargetingSystem bitset map + CockpitHUD ref-strings + XOR cruise approach."""

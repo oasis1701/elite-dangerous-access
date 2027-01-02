@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from native import registered_ui_probe as module
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 from native.ui_scheduler_registry import REGISTRY_RVA
 
 

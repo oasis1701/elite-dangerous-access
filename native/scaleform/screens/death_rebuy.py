@@ -15,8 +15,9 @@ from native.scaleform.dom import (
     _safe_from_display,
 )
 from native.scaleform.focus_format import _clean_text_token
-from native.scaleform.memory import _read_field_fast, _read_string_field_fast
+from native.scaleform.memory import _read_field_fast
 from native.scaleform.models import UISessionCache
+from native.scaleform.reading import Focus, Reading
 from native.scaleform.screens._batch import (
     _read_refs_or_child_nodes_batch,
     _read_refs_or_child_texts_batch,
@@ -110,16 +111,17 @@ def _read_death_charges_table(
     parent_obj: dict | None,
     parent_node: dict | None,
     cache: UISessionCache | None,
-) -> tuple[list[str], list[str], str | None]:
-    """Read DeathInsuranceMenu2App ChargesTable -> (summary_parts, warning_texts, bankruptcy_text)."""
+) -> tuple[list[str], list[str], str | None, str]:
+    """Read DeathInsuranceMenu2App ChargesTable -> (summary_parts, warning_texts, bankruptcy_text, total_to_pay)."""
     ct_obj, ct_node = _read_ref_or_child_node(graph, parent_obj, parent_node, 'chargesTable', cache, max_depth=3)
     if ct_obj is None and ct_node is None:
-        return [], [], None
+        return [], [], None, ''
     if (ct_obj is not None and ct_obj.get('own_visible') is False) or (ct_node is not None and ct_node.get('own_visible') is False):
-        return [], [], None
+        return [], [], None, ''
     parts: list[str] = []
     warnings: list[str] = []
     bankruptcy_text: str | None = None
+    total = ''
 
     ct_flds = ('totalToPay', 'projectedBalance', 'remainingBalance')
     box_flds = ('bankruptcyBox', 'warningBox', 'insuranceBox', 'bundleBox')
@@ -140,6 +142,8 @@ def _read_death_charges_table(
             line_tokens.append(desc)
         if line_tokens:
             joined = ': '.join(line_tokens) if len(line_tokens) == 2 else ' '.join(line_tokens)
+            if fld == 'totalToPay':
+                total = joined
             if joined not in parts:
                 parts.append(joined)
 
@@ -173,7 +177,7 @@ def _read_death_charges_table(
             if txt not in warnings:
                 warnings.append(txt)
 
-    return parts, warnings, bankruptcy_text
+    return parts, warnings, bankruptcy_text, total
 
 
 def _read_death_loan_component(
@@ -210,6 +214,7 @@ def _detect_rebuy_permanent_loss_risk(
     warning_texts: list[str],
     bankruptcy_text: str | None,
     popup_texts: list[str],
+    popup_price: str,
     in_sell_ship_popup: bool,
     footer_is_bankruptcy: bool,
     focused_extra_warnings: list[str],
@@ -221,7 +226,8 @@ def _detect_rebuy_permanent_loss_risk(
     if focused_joined and _REBUY_SIDEWINDER_RE.search(focused_joined) and _REBUY_FREE_PRICE_RE.search(focused_joined):
         return True
     popup_joined = ' '.join(t for t in popup_texts if t)
-    if popup_joined and _REBUY_SIDEWINDER_RE.search(popup_joined) and _REBUY_FREE_PRICE_RE.search(popup_joined):
+    # Only the price counts. The owner of a Sidewinder pays for it, and a loan or a balance can be 0 Cr as well.
+    if popup_joined and _REBUY_SIDEWINDER_RE.search(popup_joined) and _REBUY_FREE_PRICE_RE.search(popup_price):
         return True
     for blob in (*focused_texts, *focused_extra_warnings, *warning_texts, *popup_texts):
         if blob and _REBUY_PERMANENT_LOSS_RE.search(blob):
@@ -229,28 +235,20 @@ def _detect_rebuy_permanent_loss_risk(
     return False
 
 
-def _peek_death_insurance_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    short_cls: str,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    section_label: str | None,
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-) -> tuple[str | None, str | None, tuple[str, ...], str | None]:
+def death_insurance(focus: Focus, reading: Reading) -> None:
     """Extract DeathInsuranceMenu2App rebuy/loan/report/popup context with permanent-ship-loss guard."""
+    graph, node, short_cls, ancestors, cache = focus.graph, focus.node, focus.short_cls, focus.ancestors, focus.cache
     content = _find_ancestor(ancestors, classes=('Content',))
     if content is None and ancestors:
         content = ancestors[0]
     c_node = content[0] if content is not None else None
     c_obj = _safe_from_display(graph, c_node) if c_node is not None else None
 
-    merged = list(texts)
+    merged = list(reading.texts)
     dparts: list[str] = []
     warning_texts: list[str] = []
     popup_texts: list[str] = []
+    popup_price = ''
     focused_extra_warnings: list[str] = []
     bankruptcy_text: str | None = None
     in_sell_ship_popup = False
@@ -267,10 +265,10 @@ def _peek_death_insurance_context(
         c_flds = ('header', 'footer') if rp_anc is not None else ('header', 'footer', 'redeployPopup')
         c_nodes = _read_refs_or_child_nodes_batch(graph, c_obj, c_node, c_flds, cache, max_depth=2)
         hdr_obj, hdr_node = c_nodes['header']
-        if (hdr_obj is not None or hdr_node is not None) and not section_label:
+        if (hdr_obj is not None or hdr_node is not None) and not reading.section_label:
             htitle = _read_ref_or_child_text(graph, hdr_obj, hdr_node, 'panelTitleLabelContainer', cache, max_depth=2)
             if htitle:
-                section_label = htitle
+                reading.section_label = htitle
         ftr_obj, _ftr_node = c_nodes['footer']
         if ftr_obj is not None:
             if _read_field_fast(graph, ftr_obj, '_isBankruptcy', 'boolean', cache) is True:
@@ -330,7 +328,7 @@ def _peek_death_insurance_context(
             or rp_txts['popUpTitleContainer']
         )
         if rp_title:
-            popup_label = rp_title
+            reading.popup_label = rp_title
             popup_texts.append(rp_title)
         for vtok in _read_death_vessel_info(graph, rp_obj, rp_node, cache):
             popup_texts.append(vtok)
@@ -345,7 +343,7 @@ def _peek_death_insurance_context(
                     popup_texts.append(cv)
                     _add_desc(cv)
                     break
-        ct_parts, ct_warns, ct_bk = _read_death_charges_table(graph, rp_obj, rp_node, cache)
+        ct_parts, ct_warns, ct_bk, popup_price = _read_death_charges_table(graph, rp_obj, rp_node, cache)
         for tok in ct_parts:
             popup_texts.append(tok)
             _add_desc(tok)
@@ -368,7 +366,7 @@ def _peek_death_insurance_context(
         )
         sp_title = _clean_text_token(sp_strs['_title']) or sp_txts['popUpTitleContainer']
         if sp_title:
-            popup_label = sp_title
+            reading.popup_label = sp_title
             popup_texts.append(sp_title)
         for vtok in _read_death_vessel_info(graph, sp_obj, sp_node, cache):
             _add_desc(vtok)
@@ -428,25 +426,25 @@ def _peek_death_insurance_context(
         bb_obj, bb_node = rep_nodes['blackBox']
         if bb_node is not None:
             bb_txts, bb_desc = _collect_structured_texts(graph, bb_node, max_nodes=48)
-            for tok in bb_txts[:6]:
+            for tok in bb_txts:
                 _add_desc(tok)
             if bb_desc:
                 _add_desc(bb_desc)
         elif bb_obj is not None:
             bb_txts, bb_desc = _read_ref_or_child_all_texts(graph, rep_obj, rep_node, 'blackBox', cache, max_depth=4, max_nodes=48, structured=True)
-            for tok in bb_txts[:6]:
+            for tok in bb_txts:
                 _add_desc(tok)
             if bb_desc:
                 _add_desc(bb_desc)
         it_obj, it_node = rep_nodes['infoTable']
         if it_node is not None:
-            it_txts, it_desc = _collect_structured_texts(graph, it_node, max_nodes=32)
+            it_txts, it_desc = _collect_structured_texts(graph, it_node, max_nodes=96)
         elif it_obj is not None and isinstance(it_obj.get('text'), str):
             tok = _clean_text_token(it_obj['text'])
             it_txts, it_desc = ((tok,), None) if tok else ((), None)
         else:
             it_txts, it_desc = (), None
-        for tok in it_txts[:6]:
+        for tok in it_txts:
             _add_desc(tok)
         if it_desc:
             _add_desc(it_desc)
@@ -456,7 +454,7 @@ def _peek_death_insurance_context(
     if dash_anc is not None:
         dash_node, _ = dash_anc
         dash_obj = _safe_from_display(graph, dash_node)
-        ct_parts, ct_warns, ct_bk = _read_death_charges_table(graph, dash_obj, dash_node, cache)
+        ct_parts, ct_warns, ct_bk, _total = _read_death_charges_table(graph, dash_obj, dash_node, cache)
         for tok in ct_parts:
             _add_desc(tok)
         warning_texts.extend(ct_warns)
@@ -472,8 +470,8 @@ def _peek_death_insurance_context(
     if cp_anc is not None:
         cp_node, _ = cp_anc
         cp_obj = _safe_from_display(graph, cp_node)
-        dp_txts, dp_desc = _read_ref_or_child_all_texts(graph, cp_obj, cp_node, 'datapane', cache, max_depth=3, max_nodes=32, structured=True)
-        for tok in dp_txts[:6]:
+        dp_txts, dp_desc = _read_ref_or_child_all_texts(graph, cp_obj, cp_node, 'datapane', cache, max_depth=3, max_nodes=96, structured=True)
+        for tok in dp_txts:
             _add_desc(tok)
         if dp_desc:
             _add_desc(dp_desc)
@@ -484,6 +482,7 @@ def _peek_death_insurance_context(
         warning_texts=warning_texts,
         bankruptcy_text=bankruptcy_text,
         popup_texts=popup_texts,
+        popup_price=popup_price,
         in_sell_ship_popup=in_sell_ship_popup,
         footer_is_bankruptcy=footer_is_bankruptcy,
         focused_extra_warnings=focused_extra_warnings,
@@ -492,4 +491,6 @@ def _peek_death_insurance_context(
         if loss_warning not in merged:
             merged.insert(0, loss_warning)
 
-    return section_label, popup_label, tuple(merged), _merge_desc(description, dparts[:12])
+    reading.texts, reading.description = tuple(merged), _merge_desc(reading.description, dparts)
+    # Every cost and warning one at a time. Nobody has compared this screen with the running game yet.
+    reading.lines = (*merged, *dparts)

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from elite_access.official_ingress import ordered_official_batch
 from elite_access.runtime.native_data_readers import (
@@ -14,6 +16,8 @@ from elite_access.runtime.native_data_readers import (
 )
 from native.data_flow import DataFlowHub
 from native.data_flow.datastore_views import parse_clean_text, parse_token_int
+from native.data_flow.models import CargoItemView
+from native.menu_watch_probe import PacketAnchorChanged
 from native.status_bridge import LiveStatusSnapshot
 
 
@@ -282,7 +286,6 @@ class DataFlowHubTests(unittest.TestCase):
         from native.data_flow.entity_readers import (
             NativeEntityContext,
             clean_named_token,
-            parse_localplayer_ship_signature,
             parse_station_market_id,
         )
         from native.ship_state.views import (
@@ -295,10 +298,6 @@ class DataFlowHubTests(unittest.TestCase):
 
         self.assertEqual(parse_station_market_id('station:128932277'), 128932277)
         self.assertIsNone(parse_station_market_id('invalid'))
-        self.assertEqual(
-            parse_localplayer_ship_signature('localplayer_ship:SHELDON IM:cobramkiii-normal:1213084977515'),
-            ('SHELDON IM', 'cobramkiii'),
-        )
         self.assertEqual(clean_named_token('$government_Corporate;'), 'Corporate')
         self.assertEqual(clean_named_token('$economy_HighTech;'), 'HighTech')
         self.assertEqual(clean_named_token('$CORIOLIS_NAME;'), 'Coriolis')
@@ -322,7 +321,6 @@ class DataFlowHubTests(unittest.TestCase):
             station_government='Corporate',
             station_economy='HighTech',
             station_market_id=128932277,
-            ship_type='cobramkiii',
             active_pools=('CockpitServicesActivity', 'PlayerManager'),
         )
         ds = _FakeDataStoreBridge({'gameState': {'isOnline': True}})
@@ -877,7 +875,14 @@ class DataFlowHubTests(unittest.TestCase):
             from elite_access.product_provider import ProviderStopProof
 
             class _Harness(SessionBootstrapMixin):
-                pass
+                def _scoop_guidance_line(self):
+                    return '', False
+
+                def _toggle_scoop_guidance(self):
+                    pass
+
+                def _start_stick_keys(self):
+                    pass
 
             h = _Harness()
             h.stop = threading.Event()
@@ -937,6 +942,7 @@ class DataFlowHubTests(unittest.TestCase):
             h._latest_orbital_snapshot = lambda: None
             h._latest_ui_root_snapshot = lambda: None
             h._latest_ship_state_snapshot = lambda: None
+            h._target_status_text = lambda: None
             h._latest_data_flow_snapshot = lambda: None
             h._send_align_key = lambda *_a, **_kw: None
             h._flight_input_probe = lambda: False
@@ -1464,7 +1470,7 @@ class DataFlowHubTests(unittest.TestCase):
         import tempfile
 
         from elite_access.accessibility import AccessibilityEngine
-        from elite_access.dashboard import _format_mission_name
+        from elite_access.missions import mission_name
         from elite_access.i18n import t
         from elite_access.official_ingress import append_official_sample
         from elite_access.trace import TraceStore
@@ -1530,8 +1536,8 @@ class DataFlowHubTests(unittest.TestCase):
             finally:
                 store.close()
         active_by_id = {m['MissionID']: m for m in engine.active_missions()}
-        self.assertEqual(_format_mission_name(active_by_id[901]), 'Source and Return 6 units of Grain')
-        self.assertEqual(_format_mission_name(active_by_id[902]), t('임무 {mid}', 'Mission {mid}', mid=902))
+        self.assertEqual(mission_name(active_by_id[901]), 'Source and Return 6 units of Grain')
+        self.assertEqual(mission_name(active_by_id[902]), t('임무 {mid}', 'Mission {mid}', mid=902))
 
     def test_loadout_cache_not_poisoned_by_slot_error_or_unvalidated_packet(self):
         import struct
@@ -1751,6 +1757,9 @@ class DataFlowHubTests(unittest.TestCase):
                 self._docking_req_event = threading.Event()
                 self._combat_req_event = threading.Event()
                 self._survival_req_event = threading.Event()
+                self._galaxy_map_req_event = threading.Event()
+                self._nav_list_req_event = threading.Event()
+                self._system_map_req_event = threading.Event()
 
             def _has_active_ui_locked(self) -> bool:
                 return self._active_ui
@@ -2103,6 +2112,146 @@ class DataFlowHubTests(unittest.TestCase):
         now_box['src_ts'] = 2_000_000_000
         res = st_reader.poll_samples()
         self.assertEqual(len(res), 1)
+
+
+class StuckReadingTests(unittest.TestCase):
+    """On 2027-01-02 one dead address kept the cargo list at the load before for an hour, and nothing noticed."""
+
+    GAME = {'pid': 1, 'creation': '1', 'build_id': 'test-build'}
+
+    class _PlaceGoneBad:
+        """Fails for as long as it goes back to the place it remembers, like the real readers."""
+
+        def __init__(self):
+            self.place = 'good'
+
+        def invalidate(self):
+            self.place = None
+
+        def read_in_packet(self, session, *_a, **_kw):
+            if self.place == 'bad':
+                session.packet_id = None
+                raise PacketAnchorChanged(1, 'read_failed_or_partial')
+            self.place = 'good'
+            return None
+
+    class _Hold:
+        def __init__(self, goods):
+            self.goods = goods
+
+        def invalidate(self):
+            pass
+
+        def read_fitted_modules_in_packet(self, *_a, **_kw):
+            return ()
+
+        def read_cargo_items_in_packet(self, *_a, **_kw):
+            return (CargoItemView(name=self.goods, localised_name=self.goods, count=88),)
+
+    def _hub(self, **readers):
+        return DataFlowHub(
+            datastore_bridge=_FakeDataStoreBridge({'gameState': {'isOnline': True}}),
+            status_bridge=_FakeStatusBridge(_status_snap(flags=(1 << 24) | 1)),
+            **readers,
+        )
+
+    @staticmethod
+    def _goods(snapshot):
+        return [(item.name, item.count) for item in snapshot.inventory_modules.cargo_items]
+
+    def test_nothing_is_read_past_the_end_of_the_mission_progression_object(self):
+        import struct
+        from native.data_flow.entity_readers import NativeEntityContextReader
+
+        build = 'b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae'
+        slab, progression, manager = 0x24000000000, 0x24000002978, 0x24100000080
+        number, name, size_of_progression = 0x24200000000, 0x24300000000, 0x228
+
+        def text(value):
+            return struct.pack('<QQI', len(value), len(value) + 1, 1) + value.encode() + bytes(160)
+
+        objects = bytearray(0x800)
+        struct.pack_into('<Q', objects, 0x188, number)
+        struct.pack_into('<Q', objects, size_of_progression + 0x188, 0x202000068)  # what lay behind it in the game
+        commander = bytearray(0x300)
+        struct.pack_into('<Q', commander, 0x210, name)
+        memory = {progression: bytes(objects), manager: bytes(commander), number: text('station:4253097219'), name: text('ALERIONE')}
+
+        class _Session(_FakeWatchSession):
+            def read(self, address, size, *_a):
+                for base, blob in memory.items():
+                    if base <= address and address + size <= base + len(blob):
+                        return blob[address - base:address - base + size]
+                self.packet_id = None
+                raise PacketAnchorChanged(1, 'read_failed_or_partial')
+
+        reader = NativeEntityContextReader()
+        reader.pool_registry.resolve_active_components = lambda *_a, **_kw: {
+            'MissionProgressionComponent': progression, 'PlayerManager': manager}
+        reader.pool_registry._slot_cache['MissionProgressionComponent'] = (slab, progression - slab, True)
+        session = _Session(build)
+        session.begin(1, 1)
+        context = reader.read_in_packet(session, {}, build_id=build)
+        self.assertEqual((context.station_market_id, context.commander_name), (4253097219, 'ALERIONE'))
+
+    def test_every_place_is_looked_for_again_after_a_failed_reading(self):
+        for part in ('entity_reader', 'mission_reader', 'route_reader'):
+            with self.subTest(part=part):
+                broken, hold = self._PlaceGoneBad(), self._Hold('bauxite')
+                hub, session = self._hub(loadout_reader=hold, **{part: broken}), _FakeWatchSession()
+                self.assertEqual(self._goods(hub.read_snapshot(session, self.GAME, now_mono=1.0)), [('bauxite', 88)])
+                broken.place, hold.goods = 'bad', 'gold'
+                hub.read_snapshot(session, self.GAME, now_mono=2.0)
+                self.assertEqual(self._goods(hub.read_snapshot(session, self.GAME, now_mono=3.0)), [('gold', 88)])
+
+    def test_a_failed_reading_does_not_make_the_old_snapshot_look_new(self):
+        from elite_access.ui.reader import _DefaultScaleformReader
+
+        broken, session = self._PlaceGoneBad(), _FakeWatchSession()
+        reader = _DefaultScaleformReader.__new__(_DefaultScaleformReader)
+        reader._ensure_session = lambda _context: (session, None)
+        reader._data_hub = self._hub(entity_reader=broken)
+        context = SimpleNamespace(pid=1, creation='1', executable='', build_id='test-build')
+        first, _events, read_at = reader.read_data_flow_snapshot(context)
+        broken.place = 'bad'
+        time.sleep(0.03)
+        again, _events, read_again_at = reader.read_data_flow_snapshot(context)
+        self.assertIs(again, first)
+        self.assertEqual(read_again_at, read_at)
+
+    def test_cargo_list_counts_as_unread_while_no_current_snapshot_exists(self):
+        hub, session = self._hub(loadout_reader=self._Hold('bauxite')), _FakeWatchSession()
+        current = [None]
+        cargo = NativeCompanionFlowReader(lambda: current[0], kind='Cargo')
+        self.assertIsNone(cargo.poll_snapshot())
+        current[0] = hub.read_snapshot(session, self.GAME, now_mono=1.0)
+        self.assertFalse(cargo.poll_snapshot().payload['ListUnread'])
+        fresh, current[0] = current[0], None
+        self.assertTrue(cargo.poll_snapshot().payload['ListUnread'])
+        self.assertIsNone(cargo.poll_snapshot())
+        current[0] = fresh
+        self.assertFalse(cargo.poll_snapshot().payload['ListUnread'])
+
+    def test_session_log_names_the_part_that_keeps_failing(self):
+        from native.scaleform import cuts
+
+        class _AlwaysBad(self._PlaceGoneBad):
+            def invalidate(self):
+                self.place = 'bad'
+
+        broken = _AlwaysBad()
+        broken.place = 'bad'
+        hub, session = self._hub(entity_reader=broken), _FakeWatchSession()
+        cuts.take_limit_notes()
+        with patch.object(cuts, '_noted', set()):
+            for tick in range(2):
+                hub.read_snapshot(session, self.GAME, now_mono=float(tick))
+            self.assertEqual(cuts.take_limit_notes(), [])  # the game moves things now and then
+            for tick in range(2, 9):
+                hub.read_snapshot(session, self.GAME, now_mono=float(tick))
+            notes = cuts.take_limit_notes()
+        self.assertEqual([note['reader'] for note in notes], ['reader_failed'])
+        self.assertIn('read_in_packet', notes[0]['part'])
 
 
 if __name__ == '__main__':

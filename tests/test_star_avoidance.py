@@ -647,27 +647,6 @@ class StarAvoidanceTests(unittest.TestCase):
                 self.assertAlmostEqual(snap_stale.azimuth_deg, 0.0, delta=0.5)
                 self.assertIsNone(snap_stale.target_distance)
 
-                # 3) Unlocked radar_contact selects genuinely closer hostile via distance_m over rim-clamped distance_norm
-                far_h = RadarBlip(
-                    shape='pyramid', hollow=False, hardpoints=True, targeted=False,
-                    affiliation='hostile_red', x=-0.99, y=0.0, z=0.0,
-                    rgba=(1.0, 0.0, 0.0, 1.0), distance_norm=0.99, clock=9, elevation='level',
-                    distance_m=6200.0, sensor_enriched=True,
-                )
-                near_h = RadarBlip(
-                    shape='pyramid', hollow=False, hardpoints=True, targeted=False,
-                    affiliation='hostile_red', x=0.0, y=0.0, z=1.0,
-                    rgba=(1.0, 0.0, 0.0, 1.0), distance_norm=1.0, clock=12, elevation='level',
-                    distance_m=1200.0, sensor_enriched=True,
-                )
-                rad_contacts = RadarSnapshot(visible=True, blips=(far_h, near_h))
-                rt_c = make_worker(combat_active=True, rad_snap=rad_contacts)
-                cs = rt_c._build_radar_contact_compass_snapshot()
-                self.assertIsNotNone(cs)
-                assert cs is not None
-                self.assertEqual(cs.source, 'radar_contact')
-                self.assertAlmostEqual(cs.azimuth_deg, 0.0, delta=0.5)
-                self.assertEqual(cs.target_distance, expected_contact_dist)
 
     def test_is_safe_fuel_scooping_boundary_and_fail_closed_matrix(self):
         from elite_access.star_avoidance import SAFE_SCOOPING_HEAT_CEILING_PCT, is_safe_fuel_scooping

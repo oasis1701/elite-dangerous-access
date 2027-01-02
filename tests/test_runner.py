@@ -569,6 +569,14 @@ class InputGuardTests(unittest.TestCase):
             self.guard.press("Key_A")
         self.send.assert_not_called()
 
+    def test_until_lets_go_of_the_key_early(self):
+        answers = iter((False, False, True))
+        began = time.monotonic()
+        self.guard.press("Key_A", seconds=1.5, until=lambda: next(answers))
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertEqual([call.kwargs.get("up", False) for call in self.send.call_args_list], [False, True])
+        self.assertEqual(self.guard.held, [])
+
     def test_stop_before_input_sends_nothing(self):
         self.stop.set()
         with self.assertRaises(RuntimeError):

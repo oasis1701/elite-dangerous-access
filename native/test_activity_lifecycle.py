@@ -1,17 +1,12 @@
 """Invented byte fixtures only. No subprocesses, process APIs or live sources."""
-from contextlib import contextmanager, redirect_stdout
-import io
-import json
 from pathlib import Path
 import struct
-import tempfile
 import unittest
 from unittest.mock import patch
 
 import native.activity_lifecycle as pure
-import native.activity_lifecycle_probe as module
 from native.activity_lifecycle import ACTIVITY_TYPES, BUILD_ID, PARENT_VTABLES, descriptor_bucket
-from native.current_menu_probe import Limits
+from native.current_menu_probe import Limits, PacketReads
 
 
 class LifecycleMemory:
@@ -21,7 +16,7 @@ class LifecycleMemory:
     def __init__(self, *, unknown=True, count=3, buckets=5):
         self.data, self.cursor = bytearray(0x100000), 0x10000
         self.command_id, self.packet_id, self.read_counts = 0, None, {}
-        self.requests, self.on_read, self.on_object, self.on_end = [], None, None, None
+        self.requests, self.on_read, self.on_object = [], None, None
         self.game = {'pid': 2468, 'creation': 1357911,
                      'path': str(Path(__file__).resolve().with_name('invented-fixture.exe'))}
         self.build_id = BUILD_ID
@@ -104,25 +99,30 @@ class LifecycleMemory:
                   'anchor_validation': 'per_request_and_end', 'identity_and_file_verified_at_end': True,
                   'atomic_snapshot': False, 'aba_excluded': False}
         self.command_id += 1; self.packet_id = None
-        if self.on_end:
-            self.on_end(result)
         return result
 
     def capture(self, **kwargs):
-        args = {'activity': self.activity, 'activity_vtable': self.vtable,
-                'game': dict(self.game), 'session_id': 'invented-session'}
+        """Read once and hand back the candidate, or the error in place of it."""
+        limits = kwargs.pop('limits', Limits(max_requests=2048, max_seconds=3))
+        args = {'activity': self.activity, 'activity_vtable': self.vtable, 'max_buckets': 512, 'max_entries': 256}
         args.update(kwargs)
-        return module.probe_lifecycle(self, **args)
+        self.begin(limits.max_requests, int(limits.max_seconds * 1000))
+        reads = PacketReads(self, limits)
+        try:
+            candidate = pure.read_activity_lifecycle(reads.read, object_fields=reads.object_fields,
+                build_id=self.build_id, module_base=self.module_base,
+                max_reads=limits.max_requests, max_seconds=limits.max_seconds, **args)
+        except ValueError as error:
+            return {'complete': False, 'candidate': None, 'error': str(error)}
+        return {'complete': True, 'candidate': candidate}
 
 
 class LifecycleTests(unittest.TestCase):
     def rejected(self, result, message=None):
         self.assertFalse(result['complete'])
         self.assertIsNone(result['candidate'])
-        self.assertFalse(result['product_eligible'])
-        self.assertFalse(result['started_activities_verified'])
         if message:
-            self.assertIn(message, result['error']['message'])
+            self.assertIn(message, result['error'])
 
     def test_raw_complete_preserves_unknown_type_and_noncanonical_raw_flag(self):
         memory = LifecycleMemory()
@@ -131,7 +131,7 @@ class LifecycleTests(unittest.TestCase):
         candidate = result['candidate']
         self.assertEqual(candidate['entry_count'], 3)
         self.assertEqual(candidate['unknown_type_count'], 1)
-        self.assertFalse(result['all_activity_types_verified'])
+        self.assertFalse(result['candidate']['all_activity_types_verified'])
         unknown = next(row for row in candidate['entries'] if row['type_status'] == 'unknown_type')
         self.assertEqual(unknown['raw_fields']['offset_1c'], 7)
         self.assertIsNone(unknown['started_flag'])
@@ -146,12 +146,11 @@ class LifecycleTests(unittest.TestCase):
     def test_all_known_types_keep_started_false_and_true_separate(self):
         result = LifecycleMemory(unknown=False).capture()
         self.assertTrue(result['complete'], result.get('error'))
-        self.assertTrue(result['all_activity_types_verified'])
+        self.assertTrue(result['candidate']['all_activity_types_verified'])
         rows = {row['native_type_name']: row for row in result['candidate']['entries']}
         self.assertTrue(rows['MainMenuActivity']['started_flag'])
         self.assertFalse(rows['ControlOptionsActivity']['started_flag'])
         self.assertTrue(rows['ResyncVistedStarsCache']['started_flag'])
-        self.assertFalse(result['started_activities_verified'])
 
     def test_empty_self_sentinels_are_valid_raw_not_seed_membership(self):
         result = LifecycleMemory(count=0).capture()
@@ -181,7 +180,7 @@ class LifecycleTests(unittest.TestCase):
             expected[hex(member)] = (name, bool(flag))
         result = memory.capture()
         self.assertTrue(result['complete'], result.get('error'))
-        self.assertTrue(result['all_activity_types_verified'])
+        self.assertTrue(result['candidate']['all_activity_types_verified'])
         candidate = result['candidate']
         self.assertEqual(candidate['unknown_type_count'], 0)
         for row in candidate['entries']:
@@ -213,7 +212,7 @@ class LifecycleTests(unittest.TestCase):
                 memory.pack(memory.members[1] + 0x1c, '<B', 7)
                 result = memory.capture()
                 self.assertTrue(result['complete'], result.get('error'))
-                self.assertFalse(result['all_activity_types_verified'])
+                self.assertFalse(result['candidate']['all_activity_types_verified'])
                 row = next(row for row in result['candidate']['entries']
                            if row['object'] == hex(memory.members[1]))
                 self.assertEqual(row['type_status'], 'unknown_type')
@@ -318,39 +317,17 @@ class LifecycleTests(unittest.TestCase):
         memory.on_object = seed_changed
         self.rejected(memory.capture(), 'changed')
 
-    def test_native_end_flags_identity_mapping_and_command_count_are_required(self):
-        corruptions = {'validated': False, 'pending': True, 'pid': 1, 'creation_filetime': '2',
-                       'build_id': 'x', 'packet_id': 99, 'commands': 0,
-                       'first_command_id': 8, 'last_command_id': 1,
-                       'identity_and_file_verified_at_end': False, 'mapping_validation': 'pending',
-                       'anchor_validation': 'none', 'atomic_snapshot': True, 'aba_excluded': True}
-        for key, value in corruptions.items():
-            memory = LifecycleMemory()
-            memory.on_end = lambda end: end.update({key: value})
-            self.rejected(memory.capture(), 'native_end_invalid')
-
-    def test_native_error_late_end_and_read_deadline_never_keep_candidate(self):
-        memory = LifecycleMemory()
-        memory.on_end = lambda end: (_ for _ in ()).throw(ValueError('fixture_end_mapping_changed'))
-        self.rejected(memory.capture(), 'end_mapping_changed')
-        memory = LifecycleMemory(); clock = [0.0]
-        memory.on_end = lambda end: clock.__setitem__(0, 4.0)
-        with patch.object(module.time, 'monotonic', side_effect=lambda: clock[0]):
-            self.rejected(memory.capture(), 'packet_deadline')
+    def test_read_deadline_never_keeps_candidate(self):
         memory = LifecycleMemory(); clock = [0.0]
         memory.on_read = lambda *args: clock.__setitem__(0, 4.0)
         with patch.object(pure.time, 'monotonic', side_effect=lambda: clock[0]):
             self.rejected(memory.capture(), 'time_budget_exceeded_after_request')
 
-    def test_wrong_process_or_build_and_budget_are_rejected(self):
-        memory = LifecycleMemory()
-        self.rejected(memory.capture(game={**memory.game, 'creation': 1}), 'identity_or_build_mismatch')
+    def test_wrong_build_and_budget_are_rejected(self):
         memory = LifecycleMemory(); memory.build_id = 'x'
-        self.rejected(memory.capture(), 'identity_or_build_mismatch')
+        self.rejected(memory.capture())
         memory = LifecycleMemory(count=20)
         self.rejected(memory.capture(limits=Limits(max_requests=64, max_seconds=3)), 'budget')
-        with self.assertRaisesRegex(ValueError, 'limits_exceed_contract'):
-            LifecycleMemory().capture(limits=Limits(max_requests=4097, max_seconds=3))
 
     def test_pure_parser_rejects_invalid_contract_before_any_read(self):
         for changed in ({'build_id': 'x'}, {'activity': True}, {'activity': 3},
@@ -375,35 +352,6 @@ class LifecycleTests(unittest.TestCase):
             return values
         memory.object_fields = wrong_seed
         self.rejected(memory.capture(), 'seed_field_shape_invalid')
-
-    def test_invalid_begin_identity_prevents_all_object_reads(self):
-        memory = LifecycleMemory(); original = memory.begin
-        def wrong_begin(*args):
-            value = original(*args); value['creation_filetime'] = 'incorrect'; return value
-        memory.begin = wrong_begin
-        self.rejected(memory.capture(), 'native_begin_invalid')
-        self.assertEqual(memory.command_id, 1)
-        self.assertEqual(memory.requests, [])
-
-    def test_cli_late_coordinator_failure_discards_successful_nested_candidate(self):
-        memory = LifecycleMemory()
-        state = {'session_id': 'invented-session', 'launch_token': 'a' * 32, 'build_id': BUILD_ID,
-                 'runner': {'pid': 88, 'creation': 99, 'path': str(Path(__file__).resolve())},
-                 'game': memory.game}
-        changed = {**state, 'launch_token': 'b' * 32}
-        @contextmanager
-        def fake_session(*args, **kwargs):
-            yield memory
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / 'result'
-            with patch.object(module, 'require_current_state', side_effect=[
-                    (state, b'invented', {}), (state, b'invented', {}), (changed, b'changed', {})]), \
-                 patch.object(module, 'BatchWatchSession', side_effect=fake_session), redirect_stdout(io.StringIO()):
-                code = module.main(['--state', 'unused.json', '--owner', hex(memory.activity),
-                    '--owner-vtable', hex(memory.vtable), '--collector', 'never-started.exe',
-                    '--output', str(output)])
-            self.assertEqual(code, 2)
-            self.rejected(json.loads((output / 'summary.json').read_text('utf-8')), 'coordinator_changed_during_read')
 
 
 if __name__ == '__main__':

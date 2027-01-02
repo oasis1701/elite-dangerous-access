@@ -324,7 +324,7 @@ class LauncherController:
         language: str | None = None,
         proximity_audio_enabled: bool | None = None,
         seamless_post_jump_beacon: bool | None = None,
-        eddn_enabled: bool | None = None, auto_check_updates: bool | None = None,
+        eddn_enabled: bool | None = None, auto_check_updates: bool | None = None, srv_route_always: bool | None = None,
     ) -> LauncherSettings:
         with self._lock:
             updated = merge_launcher_settings(
@@ -336,7 +336,7 @@ class LauncherController:
                 language=language,
                 proximity_audio_enabled=proximity_audio_enabled,
                 seamless_post_jump_beacon=seamless_post_jump_beacon,
-                eddn_enabled=eddn_enabled, auto_check_updates=auto_check_updates,
+                eddn_enabled=eddn_enabled, auto_check_updates=auto_check_updates, srv_route_always=srv_route_always,
             )
             self._settings = save_launcher_settings(self.project, updated)
             self._settings_revision += 1
@@ -362,6 +362,15 @@ class LauncherController:
             'EliteAccessKeyboard 키보드 프리셋을 적용했습니다.',
             'Applied the EliteAccessKeyboard flight preset.',
         )
+        if result.get('controller_actions_kept'):
+            msg += ' ' + i18n.pick('조종 장치 설정을 유지했습니다.', 'Your controller settings were kept.')
+        replaced = result.get('controller_buttons_replaced')
+        if replaced:
+            msg += ' ' + i18n.t(
+                '다음 동작은 버튼이 두 개여서 두 번째 버튼이 키보드 키로 바뀌었습니다: {actions}.',
+                'These actions had two controller buttons, and a key replaced the second one: {actions}.',
+                actions=', '.join(replaced),
+            )
         self._speak_notice(msg)
         self._append_log(msg)
         return result

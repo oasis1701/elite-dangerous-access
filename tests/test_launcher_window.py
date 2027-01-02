@@ -42,6 +42,11 @@ class LauncherWindowTests(unittest.TestCase):
     def setUp(self):
         self._prev_lang = i18n.get_language_setting()
         self.addCleanup(i18n.set_language, self._prev_lang)
+        # The real helpers take keyboard focus and stop other programs from coming to the front.
+        for name in ('_force_foreground_hwnd', '_lock_foreground_window'):
+            stub = patch(f'elite_access.launcher_tabs.{name}', return_value=True)
+            stub.start()
+            self.addCleanup(stub.stop)
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.project = Path(self.td.name)
@@ -68,6 +73,7 @@ class LauncherWindowTests(unittest.TestCase):
             frame.chk_horizon,
             frame.chk_proximity,
             frame.chk_post_jump,
+            frame.chk_srv_route,
             frame.chk_auto_attach,
             frame.chk_eddn,
             frame.chk_auto_check_updates,
@@ -129,6 +135,8 @@ class LauncherWindowTests(unittest.TestCase):
                 frame.chk_auto_attach.SetValue(True)
                 frame.chk_eddn.SetValue(True)
                 frame.chk_auto_check_updates.SetValue(False)
+                self.assertFalse(frame.chk_srv_route.GetValue())
+                frame.chk_srv_route.SetValue(True)
                 frame._on_checkbox_changed(wx.CommandEvent(wx.wxEVT_CHECKBOX))
                 saved = load_launcher_settings(self.project)
                 self.assertFalse(saved.horizon_beacon_enabled)
@@ -137,6 +145,7 @@ class LauncherWindowTests(unittest.TestCase):
                 self.assertTrue(saved.auto_attach)
                 self.assertTrue(saved.eddn_enabled)
                 self.assertFalse(saved.auto_check_updates)
+                self.assertTrue(saved.srv_route_always)
 
                 # Trigger speech test & preset buttons
                 frame._on_speech_test(wx.CommandEvent(wx.wxEVT_BUTTON))
@@ -554,12 +563,26 @@ class LauncherWindowTests(unittest.TestCase):
                 self.assertFalse(fail_done.exists())
                 self.assertFalse(fail_stage.exists())
 
+                # Updates switched off: no startup check even with the saved setting on, and no controls.
+                with patch.object(self.controller, 'start'), \
+                     patch('elite_access.updater.LAUNCHER_UPDATES_ENABLED', False), \
+                     patch.object(LauncherFrame, '_start_update_check') as start_chk:
+                    off_frame = LauncherFrame(self.controller, auto_start=True)
+                    try:
+                        start_chk.assert_not_called()
+                        self.assertFalse(off_frame.btn_check_update.IsShown())
+                        self.assertFalse(off_frame.chk_auto_check_updates.IsShown())
+                    finally:
+                        off_frame.Close()
+                        self._app.ProcessPendingEvents()
+
                 # Successful update result still allows startup auto-check when enabled.
                 ok_stage = Path(tempfile.mkdtemp(prefix='eda-update-ok-'))
                 ok_done = ok_stage / 'update-done.json'
                 ok_done.write_text(json.dumps({'ok': True, 'version': '1.0.0-beta.3', 'staging_root': str(ok_stage)}), encoding='utf-8')
                 with patch.object(self.controller, 'start'), \
                      patch.object(self.controller, '_speak_notice'), \
+                     patch('elite_access.updater.LAUNCHER_UPDATES_ENABLED', True), \
                      patch.object(LauncherFrame, '_start_update_check') as start_chk:
                     ok_frame = LauncherFrame(self.controller, auto_start=True, update_result_file=ok_done)
                     try:

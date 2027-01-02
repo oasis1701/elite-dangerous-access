@@ -1,7 +1,9 @@
 """Bilingual (KO/EN) UI root context formatters and Scaleform focus enrichment."""
 from __future__ import annotations
 
-from elite_access.i18n import current_language
+import re
+
+from elite_access.i18n import current_language, join_names
 from .views import (
     ExternalPanelRootView,
     MapUIRootView,
@@ -162,7 +164,14 @@ def format_outfitting_item(item: OutfittingItemView, *, lang: str | None = None)
     return ', '.join(parts)
 
 
-def format_mission_board_summary(view: MissionBoardRootView, *, lang: str | None = None) -> str:
+def format_mission_depot(view: MissionBoardRootView) -> str:
+    """The button of the Mission Depot as the game shows it, or nothing while the depot is empty."""
+    return f'Mission Depot, {view.depot_available}' if view.depot_available > 0 else ''
+
+
+def format_mission_board_summary(
+    view: MissionBoardRootView, *, lang: str | None = None, with_depot: bool = True,
+) -> str:
     """Format a concise Mission Board summary from direct-memory DataStore."""
     is_ko = (lang or current_language()) == 'ko'
     parts: list[str] = []
@@ -173,7 +182,7 @@ def format_mission_board_summary(view: MissionBoardRootView, *, lang: str | None
         parts.append(f'진행 임무 {missions_progress}' if is_ko else f'Active missions {missions_progress}')
     if view.complete_available > 0:
         parts.append(f'완료 가능 {view.complete_available}건' if is_ko else f'{view.complete_available} ready to complete')
-    if view.depot_available > 0:
+    if with_depot and view.depot_available > 0:
         parts.append(f'화물 창고 {view.depot_available}건' if is_ko else f'Depot {view.depot_available}')
     if cargo_capacity:
         parts.append(f'화물칸 {cargo_capacity}' if is_ko else f'Cargo {cargo_capacity}')
@@ -183,12 +192,12 @@ def format_mission_board_summary(view: MissionBoardRootView, *, lang: str | None
     if avail_cats:
         cat_bits = [
             f'{title} {c.current_available}'
-            for c in avail_cats[:4]
+            for c in avail_cats
             if (title := _clean_ui_text(c.title))
         ]
         if cat_bits:
             prefix = '수락 가능' if is_ko else 'Available'
-            parts.append(f"{prefix}: {', '.join(cat_bits)}")
+            parts.append(f'{prefix}: {join_names(cat_bits, 4, lang=lang)}')
     return ', '.join(parts)
 
 
@@ -196,17 +205,18 @@ def format_mission_detail_summary(detail: MissionDetailView, *, lang: str | None
     """Format Depth 3-5 MissionInformation objectives & rewards concisely in KO or EN."""
     is_ko = (lang or current_language()) == 'ko'
     parts: list[str] = []
-    objectives = [o for raw_o in detail.objectives[:2] if (o := _clean_ui_text(raw_o))]
+    objectives = [o for raw_o in detail.objectives if (o := _clean_ui_text(raw_o))]
     if objectives:
-        obj_txt = ' / '.join(objectives)
+        obj_txt = join_names(objectives, 2, sep=' / ', lang=lang)
         parts.append(f'목표: {obj_txt}' if is_ko else f'Objectives: {obj_txt}')
     if detail.rewards:
         rew_bits = [
-            txt for r in detail.rewards[:3]
+            txt for r in detail.rewards
             if (txt := _clean_ui_text(r.label or r.amount_text))
         ]
         if rew_bits:
-            parts.append((f"보상: {', '.join(rew_bits)}") if is_ko else (f"Rewards: {', '.join(rew_bits)}"))
+            rew_txt = join_names(rew_bits, 3, lang=lang)
+            parts.append(f'보상: {rew_txt}' if is_ko else f'Rewards: {rew_txt}')
     req_txt = _clean_ui_text(detail.requirements_text)
     if req_txt:
         parts.append(f'요구 조건: {req_txt}' if is_ko else f'Requirements: {req_txt}')
@@ -235,13 +245,14 @@ def format_external_panel_summary(view: ExternalPanelRootView, *, lang: str | No
         parts.append(
             f'진행 임무 {view.active_mission_count}건' if is_ko else f'{view.active_mission_count} active missions'
         )
-    objs = [o for raw_o in view.selected_objectives[:2] if (o := _clean_ui_text(raw_o))]
+    objs = [o for raw_o in view.selected_objectives if (o := _clean_ui_text(raw_o))]
     if objs:
-        obj_txt = ' / '.join(objs)
+        obj_txt = join_names(objs, 2, sep=' / ', lang=lang)
         parts.append(f'목표: {obj_txt}' if is_ko else f'Objective: {obj_txt}')
-    rews = [r for raw_r in view.selected_rewards[:2] if (r := _clean_ui_text(raw_r))]
+    rews = [r for raw_r in view.selected_rewards if (r := _clean_ui_text(raw_r))]
     if rews:
-        parts.append((f"보상: {', '.join(rews)}") if is_ko else (f"Rewards: {', '.join(rews)}"))
+        rew_txt = join_names(rews, 2, lang=lang)
+        parts.append(f'보상: {rew_txt}' if is_ko else f'Rewards: {rew_txt}')
     voucher = _clean_ui_text(view.voucher_summary)
     if voucher:
         parts.append(voucher)
@@ -263,12 +274,6 @@ def format_map_ui_summary(view: MapUIRootView, *, lang: str | None = None) -> st
             f'항로 {route_dest} ({view.route_jumps}회 도약)'
             if is_ko else f'Route {route_dest} ({view.route_jumps} jumps)'
         )
-    pol = _clean_ui_text(view.political_summary)
-    if pol:
-        parts.append(pol)
-    astro = _clean_ui_text(view.astronomical_summary)
-    if astro:
-        parts.append(astro)
     if view.missions_count > 0:
         parts.append(f'임무 {view.missions_count}건' if is_ko else f'{view.missions_count} missions')
     if view.stored_ships_count > 0:
@@ -373,6 +378,7 @@ def enrich_focus_text_from_ui_root(
     prev_root = getattr(prev_obs, 'root_class', None) if prev_obs is not None else None
     entered_screen = bool(root_cls and root_cls != prev_root)
     base_cf = base_text.casefold()
+    lead = ''
     extras: list[str] = []
 
     def _add_unique(chunk: str) -> None:
@@ -397,7 +403,9 @@ def enrich_focus_text_from_ui_root(
                     is_ko = (lang or current_language()) == 'ko'
                     placeholder = '점유됨' if is_ko else 'Occupied'
                     if placeholder in base_text:
-                        repl = (f'현재 {mod_disp}' if is_ko else f'Current {mod_disp}')
+                        # '1G Pulse Laser' as 'Pulse Laser, 1G', like the slots whose name was on the screen.
+                        grade, _space, name = mod_disp.partition(' ')
+                        repl = f'{name}, {grade}' if name and re.fullmatch(r'\d[A-Z]', grade) else mod_disp
                         base_text = base_text.replace(placeholder, repl, 1)
                         base_cf = base_text.casefold()
         if entered_screen:
@@ -415,7 +423,9 @@ def enrich_focus_text_from_ui_root(
         cur_is_wait = is_mission_board_wait_snapshot(focus_snapshot)
         if entered_screen:
             if not cur_is_wait:
-                _add_unique(format_mission_board_summary(mb, lang=lang))
+                # Goods to hand in are easy to miss in the middle of the line, so the depot comes first.
+                lead = format_mission_depot(mb)
+                _add_unique(format_mission_board_summary(mb, lang=lang, with_depot=False))
         elif (prev_obs is not None
               and getattr(prev_obs, 'root_class', None) == 'MissionBoardApp'
               and 'missioncategorybutton' in ctl_cls):
@@ -429,7 +439,9 @@ def enrich_focus_text_from_ui_root(
                     and prev_texts[0].casefold() == cur_texts[0].casefold()
                     and '0' in prev_texts[1:] and '/0' in prev_texts[1:])
             ):
-                _add_unique(format_mission_board_summary(mb, lang=lang))
+                # Goods to hand in are easy to miss in the middle of the line, so the depot comes first.
+                lead = format_mission_depot(mb)
+                _add_unique(format_mission_board_summary(mb, lang=lang, with_depot=False))
     elif root_cls == 'StationMenu2App' and ui_root.station_menu is not None:
         if entered_screen:
             _add_unique(format_station_menu_summary(ui_root.station_menu, lang=lang))
@@ -451,6 +463,8 @@ def enrich_focus_text_from_ui_root(
         if ui_root.codex.article_title and entered_screen:
             _add_unique(ui_root.codex.article_title)
 
+    if lead:
+        base_text = f'{lead}. {base_text}'
     if not extras:
         return base_text
     return f"{base_text}. {', '.join(extras)}"

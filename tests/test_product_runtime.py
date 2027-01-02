@@ -1461,8 +1461,8 @@ class ProductWorkerTests(unittest.TestCase):
         w.record = lambda src, kind, payload: recorded.append((src, kind, payload))
 
         for lang, expected_mode, expected_alt, expected_hdg in (
-            ('ko', '궤도 크루즈', '고도 1.48Mm', '방위 195도'),
-            ('en', 'Orbital cruise', 'Altitude 1.48Mm', 'Heading 195 degrees'),
+            ('ko', '궤도 크루즈', '고도 1.48메가미터', '방위 195도'),
+            ('en', 'orbital cruise', 'Altitude 1.48 megameters', 'heading 195 degrees'),
         ):
             with self.subTest(lang=lang), use_language(lang):
                 delivered.clear()
@@ -1620,6 +1620,18 @@ class ProductWorkerTests(unittest.TestCase):
         self.handle.close.assert_called_once()
         self.handle.request_termination.assert_not_called()
         self.assertEqual(self.worker.state['phase'], 'closed')
+
+    def test_a_fault_that_stops_the_mod_is_logged_with_its_place(self):
+        def broken(**_kw):
+            self.handle.probe.return_value = {'identity': self.identity, 'status': 'exited',
+                'running': False, 'handle_verified': True, 'signaled': True, 'exit_code': 0}
+            right, up, forward = None
+
+        with patch.object(self.worker, 'bootstrap'), patch.object(self.worker, 'poll', side_effect=broken):
+            self.worker.run()
+        fault, = [row['payload'] for row in self.records if row['kind'] == 'part_failed']
+        self.assertIn('cannot unpack', fault['error'])
+        self.assertIn('test_product_runtime.py:', fault['where'])
 
     def test_product_worker_applies_language_setting_on_init_and_apply_settings(self):
         from elite_access.launcher_settings import LauncherSettings
@@ -2902,6 +2914,7 @@ class ProductWorkerTests(unittest.TestCase):
                     self.worker.docking_beacon = orig_docking_beacon
                     self.assertTrue(self.worker.pause())
 
+    @patch('elite_access.runtime.dashboard_tactical_sync.STEER_TO_JUMPS', True)  # the line belongs to the steering
     def test_escape_align_holds_across_transient_status_invalidation_gap_ko_en(self):
         from elite_access.accessibility import AccessibilityEngine
         from elite_access.ui import UIProvider

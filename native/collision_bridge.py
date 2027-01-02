@@ -34,6 +34,7 @@ import time
 from typing import Any
 
 from elite_access.native_client import NativeReadError
+from elite_access.vectors import dot
 from native.current_menu_probe import number
 from native.datastore_bridge import _packet_invalidated, _read_chunked
 from native.menu_watch_probe import PacketAnchorChanged
@@ -91,10 +92,6 @@ def _vec3_len(v: tuple[float, float, float]) -> float:
     return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
 
 
-def _dot3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
 def _is_unit_vec(v: tuple[float, float, float], tol: float = 0.08) -> bool:
     if not _vec3_finite(v):
         return False
@@ -109,7 +106,7 @@ def _is_orthonormal_basis(
 ) -> bool:
     if not (_is_unit_vec(right) and _is_unit_vec(up) and _is_unit_vec(fwd)):
         return False
-    if abs(_dot3(right, up)) > 0.1 or abs(_dot3(up, fwd)) > 0.1 or abs(_dot3(right, fwd)) > 0.1:
+    if abs(dot(right, up)) > 0.1 or abs(dot(up, fwd)) > 0.1 or abs(dot(right, fwd)) > 0.1:
         return False
     return True
 
@@ -359,7 +356,7 @@ def _read_single_cw(
             dist_world = _vec3_len((dx, dy, dz))
             if 0.05 <= dist_world <= _MAX_VALID_IMPACT_DIST_M:
                 impact_pt = cand_pt
-                impact_local = (_dot3((dx, dy, dz), r_ax), _dot3((dx, dy, dz), u_ax), _dot3((dx, dy, dz), f_ax))
+                impact_local = (dot((dx, dy, dz), r_ax), dot((dx, dy, dz), u_ax), dot((dx, dy, dz), f_ax))
                 hit0_dist_consistent = (
                     not math.isfinite(hit0_dist_raw)
                     or abs(hit0_dist_raw - dist_world) <= max(25.0, 0.5 * dist_world)
@@ -387,9 +384,9 @@ def _read_single_cw(
                 if hit0_fresh and _is_unit_vec(hit0_nrm, tol=0.15):
                     impact_nrm = hit0_nrm
                     escape_local = (
-                        _dot3(hit0_nrm, r_ax),
-                        _dot3(hit0_nrm, u_ax),
-                        _dot3(hit0_nrm, f_ax),
+                        dot(hit0_nrm, r_ax),
+                        dot(hit0_nrm, u_ax),
+                        dot(hit0_nrm, f_ax),
                     )
                 escape_code = classify_escape_direction(escape_local, impact_local)
 
@@ -548,9 +545,9 @@ def _try_resolve_cw_1hop(
         packet_open = False
         return None, None, True
     except PacketAnchorChanged:
-        return None, None, slab_resolved
+        return None, None, True  # the packet was late or something moved, so try again next time and don't search
     except (NativeReadError, ValueError, KeyError, struct.error):
-        return None, None, False
+        return None, None, slab_resolved
     finally:
         if packet_open:
             _discard_packet(session)

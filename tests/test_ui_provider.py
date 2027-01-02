@@ -1,11 +1,13 @@
 """Unit tests for the unified UIProvider."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import threading
 import time
 import unittest
 
+from elite_access.protocol import FOLLOWS
 from elite_access.i18n import use_language
 from elite_access.menu_acquisition import HostContextProof
 from elite_access.product_provider import ProductContext, ProviderStopProof
@@ -277,7 +279,7 @@ class UIProviderTests(unittest.TestCase):
         try:
             self.assertTrue(provider.publication_ready.wait(1.5))
             m0 = provider.poll_messages(verified_only=True)
-            self.assertEqual([m.text for m in m0], ['외부 패널, 내비게이션, Nav Beacon, 1번째'])
+            self.assertEqual([m.text for m in m0], ['외부 패널, 내비게이션, Nav Beacon'])
             provider.message_started(m0[0])
             provider.message_finished(m0[0], {'outcome': 'completed', 'status_code': 0}, True)
             first_published.set()
@@ -288,7 +290,7 @@ class UIProviderTests(unittest.TestCase):
             gate.event(ord('S'), False)
             self.assertTrue(provider.publication_ready.wait(1.5), 'settled focus after abort must publish quickly')
             m1 = provider.poll_messages(verified_only=True)
-            self.assertEqual([m.text for m in m1], ['Coelho Station, 2번째'])
+            self.assertEqual([m.text for m in m1], ['Coelho Station'])
             self.assertGreaterEqual(calls['aborted'], 1)
         finally:
             stop.set()
@@ -859,7 +861,7 @@ class UIProviderTests(unittest.TestCase):
         try:
             self.assertTrue(provider.publication_ready.wait(1.5))
             m0 = provider.poll_messages(verified_only=True)
-            self.assertEqual([m.text for m in m0], ['보험 재배포 화면, REDEPLOY, 1번째'])
+            self.assertEqual([m.text for m in m0], ['보험 재배포 화면, REDEPLOY'])
             provider.message_started(m0[0])
             provider.message_finished(m0[0], {'outcome': 'completed', 'status_code': 0}, True)
 
@@ -877,7 +879,7 @@ class UIProviderTests(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 0.5)
             m1 = provider.poll_messages(verified_only=True)
-            self.assertEqual([m.text for m in m1], ['FREE SIDEWINDER, 2번째'])
+            self.assertEqual([m.text for m in m1], ['FREE SIDEWINDER'])
             self.assertEqual(counters['collision'], col_after_open)
             self.assertEqual(counters['radar'], radar_after_open)
             self.assertEqual(counters['hud'], hud_after_open)
@@ -1091,6 +1093,64 @@ class UIProviderTests(unittest.TestCase):
         finally:
             stop.set()
             self.assertTrue(provider.stop().complete)
+
+    def test_slow_navigation_tab_switch_never_says_no_items_or_the_wrong_tab(self):
+        from elite_access.input_observation import InputEpochGate
+        from native.scaleform.focus_format import format_ui_focus
+
+        def snap(label, texts, **extra):
+            return UIFocusSnapshot(
+                screen_kind='cockpit_panel', root_class='CockpitExternalPanelApp', screen_label='External Panel',
+                section_name='instance1120', section_label=label, popup_label=None, control_name=None,
+                texts=texts, gui_focus=2, **extra,
+            )
+
+        for lang, empty_text in (('en', 'No items'), ('ko', '항목 없음')):
+            with self.subTest(lang=lang), use_language(lang):
+                placeholder = snap('Transactions', (empty_text,), control_class='CockpitExternalPanelApp')
+                row = snap(
+                    'Navigation', ('Dimery Prospect', '338m'),
+                    control_class='components.itemRenderers::LocationRow', focused_index=3, enabled=True,
+                )
+                # Offline replay of the 2026-12-22 live log: ten empty frames, then the real row.
+                polls = {'n': 0}
+
+                class _SlowTabReader:
+                    def read_focus(self, context, *, gui_focus, should_abort=None):
+                        polls['n'] += 1
+                        return (placeholder if polls['n'] <= 10 else row, time.monotonic_ns())
+
+                    def close(self):
+                        return CLOSED
+
+                owned = object()
+                gate = InputEpochGate(CONTEXT, owned)
+                gate.bind()
+                gate.foreground(True, neutral=True)
+                provider = UIProvider(
+                    Path('C:/synthetic'),
+                    host_check=lambda ctx, _h: HostContextProof(ctx, 'tok', True, True),
+                    _reader_factory=lambda _proj: _SlowTabReader(),
+                )
+                provider.bind_input_gate(gate)
+                provider.set_gui_focus(2)
+                stop = threading.Event()
+                provider.start(CONTEXT, owned_handle=owned, stop=stop)
+                try:
+                    self.assertTrue(provider.publication_ready.wait(2.0))
+                    msgs = provider.poll_messages(verified_only=True)
+                    self.assertEqual(len(msgs), 1)
+                    self.assertIn('Dimery Prospect', msgs[0].text)
+                    self.assertIn('Navigation', msgs[0].text)
+                    self.assertNotIn(empty_text, msgs[0].text)
+                    self.assertNotIn('Transactions', msgs[0].text)
+                finally:
+                    stop.set()
+                    self.assertTrue(provider.stop().complete)
+
+                # If the switch takes even longer, the corrected tab name is still spoken.
+                self.assertIn('Navigation', format_ui_focus(row, prev_obs=placeholder))
+                self.assertNotIn('Navigation', format_ui_focus(row, prev_obs=row))
 
     def test_genuinely_empty_cockpit_tab_is_announced_after_bounded_deferral(self):
         from elite_access.input_observation import InputEpochGate
@@ -1955,14 +2015,14 @@ class CollectorResolutionTests(unittest.TestCase):
                 self.assertTrue(prov._publish(s_a, now_ns, None))
                 m1 = prov._pending
                 self.assertIsNotNone(m1)
-                self.assertIn('1E Supercruise Assist', m1.text)
+                self.assertIn('Supercruise Assist, 1E', m1.text)
                 prov.message_started(m1)
                 prov.message_finished(m1, {'outcome': 'completed'}, True)
 
                 self.assertTrue(prov._publish(s_b, now_ns + 1000, None))
                 m2 = prov._pending
                 self.assertIsNotNone(m2)
-                self.assertIn('1E Advanced Docking Computer', m2.text)
+                self.assertIn('Advanced Docking Computer, 1E', m2.text)
 
     def test_ui_package_exports_and_transitions_mixin_compose(self):
         import importlib.util
@@ -2201,8 +2261,8 @@ class CollectorResolutionTests(unittest.TestCase):
         )
 
         for lang, occ_tok, inc_tok, cur_prefix, spec_prefix in (
-            ('ko', '점유됨', '장착 불가', '현재 1E Basic Discovery Scanner', '스펙: '),
-            ('en', 'Occupied', 'Incompatible', 'Current 1E Basic Discovery Scanner', 'Specs: '),
+            ('ko', '점유됨', '장착 불가', 'Basic Discovery Scanner, 1E', '스펙: '),
+            ('en', 'Occupied', 'Incompatible', 'Basic Discovery Scanner, 1E', 'Specs: '),
         ):
             with self.subTest(lang=lang), use_language(lang):
                 # 1. ItemSlot enriched via item_slots: description-only refresh must NOT double-speak,
@@ -2294,6 +2354,13 @@ class CollectorResolutionTests(unittest.TestCase):
                 ms3 = prov._pending
                 self.assertIsNotNone(ms3)
                 self.assertIn('Jump Range +1.4 Ly', ms3.text)
+
+                # What the panel adds to the same module comes alone and waits for the line before.
+                shop_more = replace(shop_f3, texts=(*shop_f3.texts, 'Insufficient Merc Coin.'))
+                self.assertTrue(prov._publish(shop_more, time.monotonic_ns(), None))
+                self.assertEqual(prov._pending.text, 'Insufficient Merc Coin.')
+                self.assertTrue(prov._pending.key.endswith(FOLLOWS))
+                self.assertFalse(ms3.key.endswith(FOLLOWS))
 
                 # 3. Late-arriving UIRootHub enrichment (None on f1 -> slot_root on f2) still speaks.
                 prov_late = UIProvider(
@@ -2733,9 +2800,9 @@ class CollectorResolutionTests(unittest.TestCase):
         ))
 
         # 2. Live UIProvider worker test in both KO and EN.
-        for lang, screen_lbl, nav_lbl, info_lbl, ord1, ord2 in (
-            ('ko', '외부 패널', '내비게이션', '정보', '1번째', '2번째'),
-            ('en', 'External Panel', 'Navigation', 'Info', 'item 1', 'item 2'),
+        for lang, screen_lbl, nav_lbl, info_lbl in (
+            ('ko', '외부 패널', '내비게이션', '정보'),
+            ('en', 'External Panel', 'Navigation', 'Info'),
         ):
             with self.subTest(lang=lang), use_language(lang):
                 tick_distances = (
@@ -2850,7 +2917,7 @@ class CollectorResolutionTests(unittest.TestCase):
                 try:
                     # 1. Initial focus announces full panel + section + row + distance + ordinal.
                     m0 = _wait_msg(prov)
-                    self.assertEqual(m0.text, f'{screen_lbl}, {nav_lbl}, Coelho Station, 9.80Mm, {ord1}')
+                    self.assertEqual(m0.text, f'{screen_lbl}, {nav_lbl}, Coelho Station, 9.80Mm')
                     prov.message_started(m0)
                     prov.message_finished(m0, {'outcome': 'completed', 'status_code': 0}, True)
                     prov.publication_ready.clear()
@@ -2870,7 +2937,7 @@ class CollectorResolutionTests(unittest.TestCase):
                     # 3. Repeat speaks the freshest silent distance (4.30Ly) immediately.
                     rep = prov.repeat_messages()
                     self.assertEqual(len(rep), 1)
-                    self.assertEqual(rep[0].text, f'{screen_lbl}, {nav_lbl}, Coelho Station, 4.30Ly, {ord1}')
+                    self.assertEqual(rep[0].text, f'{screen_lbl}, {nav_lbl}, Coelho Station, 4.30Ly')
 
                     # 4. Focus move row 0 -> row 1 -> row 0 announces immediately with fresh distances.
                     with lock:
@@ -2879,7 +2946,7 @@ class CollectorResolutionTests(unittest.TestCase):
                     gate.event(ord('S'), True)
                     gate.event(ord('S'), False)
                     m1 = _wait_msg(prov)
-                    self.assertEqual(m1.text, f'Nav Beacon, 1.20Ls, {ord2}')
+                    self.assertEqual(m1.text, f'Nav Beacon, 1.20Ls')
                     prov.message_started(m1)
                     prov.message_finished(m1, {'outcome': 'completed', 'status_code': 0}, True)
                     prov.publication_ready.clear()
@@ -2889,7 +2956,7 @@ class CollectorResolutionTests(unittest.TestCase):
                     gate.event(ord('W'), True)
                     gate.event(ord('W'), False)
                     m2 = _wait_msg(prov)
-                    self.assertEqual(m2.text, f'Coelho Station, 10.1Mm, {ord1}')
+                    self.assertEqual(m2.text, f'Coelho Station, 10.1Mm')
                     prov.message_started(m2)
                     prov.message_finished(m2, {'outcome': 'completed', 'status_code': 0}, True)
                     prov.publication_ready.clear()
@@ -2900,7 +2967,7 @@ class CollectorResolutionTests(unittest.TestCase):
                     gate.event(ord(' '), True)
                     gate.event(ord(' '), False)
                     m_pop = _wait_msg(prov)
-                    self.assertEqual(m_pop.text, f'{info_lbl}, Coelho Station, 10.2Mm, {ord1}')
+                    self.assertEqual(m_pop.text, f'{info_lbl}, Coelho Station, 10.2Mm')
                     prov.message_started(m_pop)
                     prov.message_finished(m_pop, {'outcome': 'completed', 'status_code': 0}, True)
                     prov.publication_ready.clear()
@@ -2910,7 +2977,7 @@ class CollectorResolutionTests(unittest.TestCase):
                     gate.event(0x08, True)
                     gate.event(0x08, False)
                     m_pop_close = _wait_msg(prov)
-                    self.assertEqual(m_pop_close.text, f'{nav_lbl}, Coelho Station, 10.3Mm, {ord1}')
+                    self.assertEqual(m_pop_close.text, f'{nav_lbl}, Coelho Station, 10.3Mm')
                     prov.message_started(m_pop_close)
                     prov.message_finished(m_pop_close, {'outcome': 'completed', 'status_code': 0}, True)
                     prov.publication_ready.clear()
@@ -2927,7 +2994,7 @@ class CollectorResolutionTests(unittest.TestCase):
                     with lock:
                         state['queue'] = [row0_reopened]
                     m_reopen = _wait_msg(prov)
-                    self.assertEqual(m_reopen.text, f'{screen_lbl}, {nav_lbl}, Coelho Station, 10.5Mm, {ord1}')
+                    self.assertEqual(m_reopen.text, f'{screen_lbl}, {nav_lbl}, Coelho Station, 10.5Mm')
                 finally:
                     stop.set()
                     self.assertTrue(prov.stop().complete)
@@ -2979,7 +3046,7 @@ class CollectorResolutionTests(unittest.TestCase):
                 stop = threading.Event()
                 provider.start(CONTEXT, owned_handle=owned, stop=stop)
                 try:
-                    self.assertEqual(provider.EMPTY_SECTION_MAX_DEFERS, 4)
+                    self.assertEqual(provider.EMPTY_SECTION_MAX_DEFERS, 12)
                     self.assertTrue(provider.publication_ready.wait(2.0))
                     msgs = provider.poll_messages(verified_only=True)
                     self.assertEqual(len(msgs), 1)
@@ -3027,6 +3094,175 @@ class CollectorResolutionTests(unittest.TestCase):
                 finally:
                     stop2.set()
                     self.assertTrue(provider2.stop().complete)
+
+    def test_cold_start_keyup_resilience_and_diagnostics_ko_en(self):
+        from elite_access.input_observation import InputEpochGate
+        from native.scaleform.models import UIReadAborted
+
+        s_main = UIFocusSnapshot(
+            screen_kind='main_menu', root_class='MainMenuApp', screen_label='Main Menu',
+            section_name=None, section_label=None, popup_label=None,
+            control_name='start', control_class='HomeButton', texts=('START',),
+        )
+        for lang in ('ko', 'en'):
+            with self.subTest(lang=lang), use_language(lang):
+                owned = object()
+                gate = InputEpochGate(CONTEXT, owned)
+                gate.bind()
+                gate.foreground(True, neutral=True)
+                state = {'focus_calls': 0, 'aborted': 0, 'status_calls': 0}
+                allow_status_success = threading.Event()
+
+                class _ColdStartReader:
+                    def read_live_status(self, context):
+                        state['status_calls'] += 1
+                        if not allow_status_success.is_set():
+                            raise RuntimeError(
+                                r"collector failed at 'C:/Users/Alice Smith/file.exe' and D:\Program Files\Alice\bin.exe: denied"
+                            )
+                        return None
+
+                    def read_focus(self, context, *, gui_focus, should_abort=None):
+                        state['focus_calls'] += 1
+                        if state['focus_calls'] == 1:
+                            # Simulate a key-up arriving mid-cold-start read (e.g. Alt release).
+                            gate.event(0xA4, False)
+                            if callable(should_abort) and should_abort():
+                                state['aborted'] += 1
+                                raise UIReadAborted()
+                        return (s_main, time.monotonic_ns())
+
+                    def close(self):
+                        return CLOSED
+
+                provider = UIProvider(
+                    Path('C:/synthetic'),
+                    host_check=lambda ctx, _h: HostContextProof(ctx, 'tok', True, True),
+                    _reader_factory=lambda _proj: _ColdStartReader(),
+                )
+                provider.IDLE_POLL_SECONDS = 0.03
+                provider.bind_input_gate(gate)
+                stop = threading.Event()
+                provider.start(CONTEXT, owned_handle=owned, stop=stop)
+                try:
+                    self.assertTrue(provider.publication_ready.wait(2.0))
+                    msgs = provider.poll_messages(verified_only=True)
+                    self.assertEqual(len(msgs), 1)
+                    self.assertIn('START', msgs[0].text)
+                    self.assertEqual(state['aborted'], 0)
+                    self.assertGreaterEqual(state['focus_calls'], 1)
+                    st = provider.status()
+                    self.assertGreaterEqual(st['focus_read_count'], 1)
+                    self.assertEqual(st['last_observed_reason'], 'ui_focus:main_menu')
+                    # Unconditionally verify first read_live_status error was captured and path-scrubbed.
+                    err = st['native_status_last_error']
+                    self.assertIsNotNone(err)
+                    self.assertIn('<path>', err)
+                    self.assertIn('denied', err)
+                    self.assertNotIn('Alice', err)
+                    self.assertNotIn('Program Files', err)
+                    # Allow read_live_status() to succeed and wait until error clears.
+                    allow_status_success.set()
+                    deadline = time.monotonic() + 2.0
+                    while provider.status()['native_status_last_error'] is not None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertIsNone(provider.status()['native_status_last_error'])
+                    # Foreground loss resets reason, while preserving last_observed_reason.
+                    gate.foreground(False)
+                    st_after = provider.status()
+                    self.assertEqual(st_after['reason'], 'observed_input_pending')
+                    self.assertEqual(st_after['last_observed_reason'], 'ui_focus:main_menu')
+                finally:
+                    stop.set()
+                    self.assertTrue(provider.stop().complete)
+
+    def test_main_menu_unfocused_fallback_publishes_cold_and_absorbs_transient_drop_ko_en(self):
+        from elite_access.input_observation import InputEpochGate
+
+        s_fallback = UIFocusSnapshot(
+            screen_kind='main_menu', root_class='MainMenuApp', screen_label='Main Menu',
+            section_name=None, section_label=None, popup_label=None,
+            control_name=None, control_class='MainMenuApp', texts=('START', 'SOCIAL', 'OPTIONS'),
+        )
+        s_start = UIFocusSnapshot(
+            screen_kind='main_menu', root_class='MainMenuApp', screen_label='Main Menu',
+            section_name=None, section_label=None, popup_label=None,
+            control_name='start', control_class='HomeButton', texts=('START',),
+        )
+        s_options = UIFocusSnapshot(
+            screen_kind='main_menu', root_class='MainMenuApp', screen_label='Main Menu',
+            section_name=None, section_label=None, popup_label=None,
+            control_name='options', control_class='HomeButton', texts=('OPTIONS',),
+        )
+        for lang in ('ko', 'en'):
+            with self.subTest(lang=lang), use_language(lang):
+                # 1. Cold start unfocused MainMenuApp publishes immediately.
+                owned1 = object()
+                gate1 = InputEpochGate(CONTEXT, owned1)
+                gate1.bind()
+                gate1.foreground(True, neutral=True)
+                p1 = UIProvider(
+                    Path('C:/synthetic'),
+                    host_check=lambda ctx, _h: HostContextProof(ctx, 'tok', True, True),
+                    _reader_factory=lambda _proj: _FakeReader([s_fallback]),
+                )
+                p1.bind_input_gate(gate1)
+                stop1 = threading.Event()
+                p1.start(CONTEXT, owned_handle=owned1, stop=stop1)
+                try:
+                    self.assertTrue(p1.publication_ready.wait(2.0))
+                    m0 = p1.poll_messages(verified_only=True)
+                    self.assertEqual(len(m0), 1)
+                    self.assertIn('START', m0[0].text)
+                    self.assertIn('OPTIONS', m0[0].text)
+                finally:
+                    stop1.set()
+                    self.assertTrue(p1.stop().complete)
+
+                # 2. Transient 1-frame unfocused drop during submenu switch is absorbed.
+                owned2 = object()
+                gate2 = InputEpochGate(CONTEXT, owned2)
+                gate2.bind()
+                gate2.foreground(True, neutral=True)
+                seq = {'n': 0}
+
+                class _TransitionReader:
+                    def read_focus(self, context, *, gui_focus, should_abort=None):
+                        seq['n'] += 1
+                        if seq['n'] == 1:
+                            return (s_start, time.monotonic_ns())
+                        if seq['n'] == 2:
+                            return (s_fallback, time.monotonic_ns())
+                        return (s_options, time.monotonic_ns())
+
+                    def close(self):
+                        return CLOSED
+
+                p2 = UIProvider(
+                    Path('C:/synthetic'),
+                    host_check=lambda ctx, _h: HostContextProof(ctx, 'tok', True, True),
+                    _reader_factory=lambda _proj: _TransitionReader(),
+                )
+                p2.IDLE_POLL_SECONDS = 0.015
+                p2.SETTLE_POLL_SECONDS = 0.005
+                p2.SUBMENU_TRANSITION_POLL_SECONDS = 0.01
+                p2.SUBMENU_TRANSITION_CONFIRM_S = 0.25
+                p2.bind_input_gate(gate2)
+                stop2 = threading.Event()
+                p2.start(CONTEXT, owned_handle=owned2, stop=stop2)
+                try:
+                    self.assertTrue(p2.publication_ready.wait(2.0))
+                    m_first = p2.poll_messages(verified_only=True)
+                    self.assertEqual([m.text for m in m_first], ['Main Menu, START'])
+                    p2.message_started(m_first[0])
+                    p2.message_finished(m_first[0], {'outcome': 'completed', 'status_code': 0}, True)
+                    p2.publication_ready.clear()
+                    self.assertTrue(p2.publication_ready.wait(2.0))
+                    m_next = p2.poll_messages(verified_only=True)
+                    self.assertEqual([m.text for m in m_next], ['OPTIONS'])
+                finally:
+                    stop2.set()
+                    self.assertTrue(p2.stop().complete)
 
 
 if __name__ == '__main__':

@@ -21,6 +21,10 @@ from .updater_http import (
 )
 
 DEFAULT_RELEASE_REPO = 'sheldon-im/elite-dangerous-access'
+# Off while this fork publishes no releases: the repository above holds upstream's version, and
+# installing it would replace the fork's. Off means no check at startup and no update controls in
+# the launcher. Before switching it on, point DEFAULT_RELEASE_REPO at the fork.
+LAUNCHER_UPDATES_ENABLED = False
 LATEST_RELEASE_API_URL = f'https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest'
 RELEASE_MANIFEST_ASSET, SHA256SUMS_ASSET = 'RELEASE-MANIFEST.json', 'SHA256SUMS.txt'
 ZIP_ASSET_RE = re.compile(r'^EliteDangerousAccess-v[0-9A-Za-z._-]+-win64-portable\.zip$')

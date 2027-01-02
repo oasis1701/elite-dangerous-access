@@ -6,7 +6,8 @@ import re
 from typing import Any
 
 from native.frontier_tokens import clean_frontier_text
-from native.scaleform._i18n import _ordinal_text, _pick, _t
+from native.scaleform._i18n import _pick, _t
+from native.scaleform.cuts import fit_line, more_text
 from native.scaleform.labels import (
     POPUP_LABELS,
     SECTION_LABELS,
@@ -91,7 +92,7 @@ _SCALEFORM_INLINE_HTML_RE = re.compile(
     re.IGNORECASE,
 )
 _SCALEFORM_ICON_GLYPH_TOKEN_RE = re.compile(
-    r'\[(?:StoreNew|(?:x360|xb1|ps4|x52|hts4)[A-Za-z0-9_+-]+)\]'
+    r'\[(?:StoreNew|quoteLeft|quoteRight|(?:x360|xb1|ps4|x52|hts4)[A-Za-z0-9_+-]+)\]'
 )
 def _sanitize_scaleform_text(raw: Any, *, drop_symbols: bool = True) -> str | None:
     """Strip Scaleform HTML markup and unresolved Frontier localization expressions."""
@@ -152,6 +153,24 @@ _REBUY_LOSS_WARNINGS = frozenset({
 })
 
 
+def _mission_count_texts(texts: tuple[str, ...]) -> tuple[str, ...]:
+    """'All', '3', '/55' is 3 of 55. Without a filter both numbers are the same and one is enough."""
+    if len(texts) < 3 or not texts[1].isdigit() or not texts[2].startswith('/') or not texts[2][1:].isdigit():
+        return texts
+    count, total = texts[1], texts[2][1:]
+    return (texts[0], count if count == total else _t('{1}개 중 {0}', '{} of {}', count, total), *texts[3:])
+
+
+def late_shop_texts(obs: UIFocusSnapshot, prev_obs: UIFocusSnapshot | None) -> tuple[str, ...]:
+    """What the panel added to a module in the shop whose line was spoken already, such as 'Insufficient Merc Coin.'"""
+    names = ('root_class', 'section_name', 'popup_label', 'control_name', 'control_class', 'focused_index', 'enabled')
+    said = getattr(prev_obs, 'texts', None) or ()
+    if (said and _short_class_name(obs.control_class) == 'ShopItem' and len(obs.texts) > len(said) and obs.texts[:len(said)] == said
+            and all(getattr(prev_obs, name, None) == getattr(obs, name) for name in names)):
+        return obs.texts[len(said):]
+    return ()
+
+
 def format_ui_focus(obs: UIFocusSnapshot, *,
                     prev_obs: UIFocusSnapshot | None = None,
                     full: bool = False,
@@ -163,7 +182,12 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
         and prev_obs.root_class == obs.root_class
         and prev_obs.screen_label == obs.screen_label
     )
-    same_section = same_root and prev_obs.section_name == obs.section_name
+    same_section = same_root and prev_obs.section_name == obs.section_name and not (
+        # A cockpit tab can keep one generated name ('instance1120') while its label settles.
+        obs.screen_kind == 'cockpit_panel'
+        and prev_obs.section_label and obs.section_label
+        and prev_obs.section_label != obs.section_label
+    )
     same_popup = same_root and prev_obs.popup_label == obs.popup_label
 
     # Concise live-typing echo when staying inside the same focused text input control:
@@ -206,6 +230,35 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
         if not parts:
             parts.append(val_display)
         return ', '.join(part for part in parts if part)
+
+    # Fire Groups: the last two texts are the group and what the cell holds. Changing the focused
+    # cell says only what is new, such as "secondary fire".
+    is_fire_group = _short_class_name(obs.control_class) == 'FireGroupSelector'
+    if (
+        not full and is_fire_group and same_root and same_section and same_popup
+        and (prev_obs.control_name, prev_obs.control_class, prev_obs.focused_index)
+        == (obs.control_name, obs.control_class, obs.focused_index)
+        and len(prev_obs.texts) == len(obs.texts) and prev_obs.texts[:-2] == obs.texts[:-2]
+        and prev_obs.texts[-1] != obs.texts[-1]
+    ):
+        return ', '.join(obs.texts[-2:] if prev_obs.texts[-2] != obs.texts[-2] else obs.texts[-1:])
+
+    same_control = (
+        not full and same_root and same_section and same_popup
+        and all(getattr(prev_obs, name, None) == getattr(obs, name)
+                for name in ('control_name', 'control_class', 'focused_index', 'slot_id'))
+    )
+    if not full and (late := late_shop_texts(obs, prev_obs)):
+        return ', '.join(late)
+    # A page of Ship Specs was turned while the focus stayed where it was.
+    if same_control and obs.aside and obs.aside != getattr(prev_obs, 'aside', None) and prev_obs.texts == obs.texts:
+        return obs.aside
+    # An Outfitting group was opened: name, 'open' or 'closed', and the counts of the shop.
+    if (same_control and _short_class_name(obs.control_class) in ('ItemSlotGroupButton', 'ShopGroupButton')
+            and len(obs.texts) > 1 and len(prev_obs.texts) == len(obs.texts)
+            and prev_obs.texts[1] != obs.texts[1]
+            and (prev_obs.texts[0], *prev_obs.texts[2:]) == (obs.texts[0], *obs.texts[2:])):
+        return obs.texts[1]
 
     if full or not same_root:
         if obs.screen_label:
@@ -267,13 +320,16 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
                 parts.append(edit_tok)
             parts.append(val_display)
     elif shown_texts:
-        parts.extend(shown_texts)
+        parts.extend(_mission_count_texts(shown_texts) if _short_class_name(obs.control_class) == 'MissionCategoryButton'
+                     else shown_texts)
     else:
         fb_lbl = _control_fallback_label(
             obs.control_name, root_class=obs.root_class, section_name=obs.section_name,
         )
         if fb_lbl:
             parts.append(fb_lbl)
+    if obs.more and shown_texts:
+        parts.append(more_text(obs.more))
 
     if obs.expanded is not None:
         parts.append(_pick('펼쳐짐', 'expanded') if obs.expanded else _pick('접힘', 'collapsed'))
@@ -281,8 +337,7 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
         parts.append(_pick('선택됨', 'selected'))
     if obs.enabled is False:
         parts.append(_pick('사용할 수 없음', 'unavailable'))
-    if type(obs.focused_index) is int and obs.focused_index >= 0:
-        parts.append(_ordinal_text(obs.focused_index + 1))
+    # The place in a list (focused_index) is never spoken. It only tells rows with the same name apart.
 
     # TradeCargoMenu2App BuySellPopup stockStepper: while stepping quantity (0 -> 1 -> ... -> N),
     # omit the unchanged commodity title on subsequent ticks so counting stays responsive.
@@ -303,6 +358,10 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
         and parts[0] == obs.texts[0]
     ):
         parts.pop(0)
+
+    # A row of the Commodities Market is short. Repeating it on request adds what the details beside it say.
+    if full and obs.root_class == 'TradeCargoMenu2App' and _short_class_name(obs.control_class) == 'MarketItem':
+        parts.extend(obs.reader_lines)
 
     if obs.description:
         skip_same_dialog_body = (
@@ -327,12 +386,20 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
         )
         skip_same_station_popup_body = (
             not full
-            and obs.root_class in ('Outfitting3App', 'TradeCargoMenu2App')
+            and obs.root_class in ('Outfitting3App', 'TradeCargoMenu2App', 'CockpitExternalPanelApp')
             and obs.popup_label is not None
             and same_root
             and same_popup
             and prev_obs is not None
-            and prev_obs.description == obs.description
+            # What the main button of the window does is said once, when the window opens.
+            and (prev_obs.description == obs.description
+                 or (obs.root_class == 'Outfitting3App' and obs.control_name in ('shopButton', 'equipButton')
+                     and _short_class_name(obs.control_class) == 'ButtonWithDescription'))
+            # Landing on the Details text area reads it; only its buttons stay short.
+            and not (
+                obs.root_class == 'CockpitExternalPanelApp'
+                and _short_class_name(obs.control_class) == 'ScrollPane'
+            )
         )
         is_market_concise = (
             not full
@@ -363,4 +430,4 @@ def format_ui_focus(obs: UIFocusSnapshot, *,
             if desc:
                 parts.append(_t('설명: {}', 'Description: {}', desc))
 
-    return ', '.join(part for part in parts if part)
+    return fit_line(', '.join(part for part in parts if part))

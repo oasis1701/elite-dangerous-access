@@ -122,6 +122,11 @@ class GunsightNode:
     off_axis_deg: float
 
 
+# How close to the target's distance a mark must be to count as a gun's sight. Our own choice, from two recorded fights. The lead marker
+# was mostly 3 to 5% off, and a sight mostly under 0.4%, which is how far the ship moves between the two readings.
+_SAME_DISTANCE = 0.005
+
+
 @dataclass(frozen=True)
 class GunsightSnapshot:
     """Classified live 3D gunsight summary (predictive lead + gimbal tracking)."""
@@ -133,6 +138,9 @@ class GunsightSnapshot:
     lead_offset_deg: float | None = None
     gimbal_tracking: bool = False
     weapon_reticle_count: int = 0
+    gimbal_locked: bool = False  # the game itself shows the gun locked on
+    gimbal_miss_m: float | None = None  # how far the gun points from the lead marker, at the target's distance
+    gimbal_seen: bool = False  # a gimballed gun's aim was readable, so tracking=False means it is not following
 
 
 def classify_gunsight_nodes(
@@ -182,8 +190,14 @@ def classify_gunsight_nodes(
         dist_ratio = abs(float(n.distance_m) - valid_tgt_dist) / max(valid_tgt_dist, 100.0)
         ang_to_tgt = _angle_between_deg(n.unit_xyz, valid_tgt_unit)
 
-        # Idle gimbal reticle hovers near boresight (< 2.2 deg off nose) while target is far off-axis
-        if target_off_axis is not None and target_off_axis > 6.0 and _is_finite_number(n.off_axis_deg) and n.off_axis_deg < 2.2:
+        # The sight of a gun at rest stays near the nose (< 2.2 deg). The game draws a gun's sight at the target's own distance and
+        # the lead marker nearer or farther, which tells them apart when the target is close to the nose as well.
+        if (
+            target_off_axis is not None
+            and (target_off_axis > 6.0 or dist_ratio <= _SAME_DISTANCE)
+            and _is_finite_number(n.off_axis_deg)
+            and n.off_axis_deg < 2.2
+        ):
             gimbal_reticles.append(n)
             continue
 
@@ -214,6 +228,28 @@ def classify_gunsight_nodes(
             if _angle_between_deg(g.unit_xyz, ref_aim) <= 2.5:
                 gimbal_tracking = True
                 break
+    # When a gimballed gun locks on, the game shows a second reticle on exactly its line of fire, and
+    # removes it when the gun lets go. In a recorded fight (build b1e9c86c) all 262 samples with it had
+    # the gun turned off the nose. The tolerance only covers rounding.
+    gimbal_locked = False
+    gimbal_miss_m: float | None = None
+    if valid_tgt_unit is not None:
+        small = [n for n in vis if n.mode == (0, 0) and _is_finite_number(n.scale[0]) and 0.04 <= n.scale[0] <= 0.14]
+        on_line = next((
+            (a, b) for i, a in enumerate(small) for b in small[:i]
+            if _angle_between_deg(a.unit_xyz, b.unit_xyz) <= 0.05
+        ), None)
+        if on_line is not None:
+            gimbal_tracking = gimbal_locked = True
+            # What is left is the lead marker. A gun that swings after a fast crossing ship trails it.
+            markers = [n for n in small if n is not on_line[0] and n is not on_line[1]]
+            if markers and valid_tgt_dist is not None:
+                miss_deg = min(_angle_between_deg(on_line[0].unit_xyz, n.unit_xyz) for n in markers)
+                gimbal_miss_m = math.radians(miss_deg) * valid_tgt_dist
+    # Besides the lead marker there are only sights of guns, so another mark near the nose is a gun at rest.
+    gimbal_seen = gimbal_tracking or any(
+        _is_finite_number(g.off_axis_deg) and g.off_axis_deg < 2.2 for g in (*gimbal_reticles, *secondary_lead_reticles)
+    )
 
     return GunsightSnapshot(
         gunsight_addr=gunsight_addr,
@@ -223,6 +259,9 @@ def classify_gunsight_nodes(
         lead_offset_deg=round(lead_off, 2) if lead_off is not None else None,
         gimbal_tracking=gimbal_tracking,
         weapon_reticle_count=weapon_count,
+        gimbal_locked=gimbal_locked,
+        gimbal_miss_m=gimbal_miss_m,
+        gimbal_seen=gimbal_seen,
     )
 
 

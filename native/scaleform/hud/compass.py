@@ -15,6 +15,7 @@ from native.scaleform.hud._fast_root import (
     _batch_fields,
     _batch_refs,
     capture_hud_fast_entry,
+    gauges_fit,
     validate_hud_roots_fast,
 )
 from native.scaleform.hud.compass_math import (
@@ -25,10 +26,12 @@ from native.scaleform.hud.compass_math import (
     _DISPLAY_GEOM_PTR_OFFSET,
     cargo_scoop_exit_vector_from_twips,
     cargo_scoop_vector_from_twips,
+    PointerWatch,
     compass_vector_from_twips,
+    driver_pointer_direction,
     location_pointer_vector_from_deg,
 )
-from native.scaleform.hud.telemetry import _read_target_panel_summary
+from native.scaleform.hud.telemetry import _read_target_panel_summary, _shown_material
 from native.scaleform.memory import (
     _cached_class_name,
     _display_node_with_name,
@@ -71,8 +74,12 @@ def _read_location_pointer(
     root: dict,
     root_addr: int,
     cache: UISessionCache | None,
+    driver_nose: tuple[float, float, float] | None = None,
 ) -> tuple[str | None, float | None, bool] | None:
     """Read an active 3D waypoint LocationPointer from TargetSightsApp._largeIndicators.
+
+    ``driver_nose`` is the direction of an SRV. The box around a settlement does not take the arrow away there,
+    unless the arrow has stopped following the SRV.
 
     Returns ``(label, pointer_rotation_deg, show_pointer)`` when a visible
     ``components::LocationPointer`` (e.g. tutorial checkpoint ``Target``) is active,
@@ -105,6 +112,7 @@ def _read_location_pointer(
             return None
 
         lp_candidate: dict | None = None
+        boxed = False
         for child in graph.menu.children(large_node)[:24]:
             if child.get('own_visible') is not True or child.get('kind') != 'container':
                 continue
@@ -119,7 +127,9 @@ def _read_location_pointer(
             # Elite stops updating the tutorial LocationPointer while a combat/contact
             # target is locked, leaving stale frozen rotation values in the atlas pool.
             if lp_cls == 'components::TargetData':
-                return None
+                if driver_nose is None or cache is None:
+                    return None
+                boxed = True
             if lp_candidate is None and lp_cls in ('components::LocationPointer', 'components::LocationPointerLimpet'):
                 lp_candidate = lp_obj
 
@@ -163,6 +173,11 @@ def _read_location_pointer(
                     raise
                 except Exception:
                     pass
+        if driver_nose is not None and cache is not None:
+            if cache.pointer_watch is None:
+                cache.pointer_watch = PointerWatch()
+            if not cache.pointer_watch.alive(rot_deg, show_pointer, driver_nose) and boxed:
+                return None
         return (label, rot_deg, show_pointer)
     except (NativeReadError, UIReadAborted, PacketAnchorChanged):
         raise
@@ -176,6 +191,7 @@ def read_compass_state(
     game: dict,
     cache: UISessionCache | None = None,
     limits: Limits | None = None,
+    driver_nose: tuple[float, float, float] | None = None,
 ) -> CompassSnapshot | None:
     """Read live 3D compass target vector from CockpitGaugePanelApp._content.compass."""
     if identity_key(session.game) != identity_key(game) or session.build_id != BUILD_ID:
@@ -257,74 +273,81 @@ def read_compass_state(
                 except Exception:
                     cmp_visible = False
 
-        if not (cmp_visible and prev_dir in (1, 2, 3, 4)):
-            try:
-                cs_ref = _read_reference_fast(graph, content, 'cargoScoop', cache)
-                if cs_ref is not None and cs_ref.get('own_visible') is not False:
-                    scoop_visible = True
-                    cs_vals = _batch_fields(
-                        graph, cs_ref,
-                        (('_width', 'number'), ('_height', 'number'),
-                         ('_centralWidth', 'number'), ('_centralHeight', 'number')),
-                        cache, single_fn=_read_field_fast,
-                    )
-                    w_val = cs_vals.get('_width')
-                    h_val = cs_vals.get('_height')
-                    cw_val = cs_vals.get('_centralWidth')
-                    ch_val = cs_vals.get('_centralHeight')
-                    if isinstance(w_val, (int, float)) and w_val > 1.0:
-                        scoop_width = float(w_val)
-                    if isinstance(h_val, (int, float)) and h_val > 1.0:
-                        scoop_height = float(h_val)
-                    if isinstance(cw_val, (int, float)) and cw_val > 1.0:
-                        scoop_cwidth = float(cw_val)
-                    if isinstance(ch_val, (int, float)) and ch_val > 1.0:
-                        scoop_cheight = float(ch_val)
+        try:
+            cs_ref = _read_reference_fast(graph, content, 'cargoScoop', cache)
+            if cs_ref is not None and cs_ref.get('own_visible') is not False:
+                scoop_visible = True
+                cs_vals = _batch_fields(
+                    graph, cs_ref,
+                    (('_width', 'number'), ('_height', 'number'),
+                     ('_centralWidth', 'number'), ('_centralHeight', 'number')),
+                    cache, single_fn=_read_field_fast,
+                )
+                w_val = cs_vals.get('_width')
+                h_val = cs_vals.get('_height')
+                cw_val = cs_vals.get('_centralWidth')
+                ch_val = cs_vals.get('_centralHeight')
+                if isinstance(w_val, (int, float)) and w_val > 1.0:
+                    scoop_width = float(w_val)
+                if isinstance(h_val, (int, float)) and h_val > 1.0:
+                    scoop_height = float(h_val)
+                if isinstance(cw_val, (int, float)) and cw_val > 1.0:
+                    scoop_cwidth = float(cw_val)
+                if isinstance(ch_val, (int, float)) and ch_val > 1.0:
+                    scoop_cheight = float(ch_val)
 
-                    cs_refs = _batch_refs(graph, cs_ref, ('canisterBox', 'info'), cache, single_fn=_read_reference_fast)
-                    cbox_ref = cs_refs.get('canisterBox')
-                    if cbox_ref is not None:
-                        cbox_vis = cbox_ref.get('own_visible') is not False
-                        cb_disp = cbox_ref.get('display')
-                        if cb_disp and cb_disp in graph.nodes:
-                            cb_node = _display_node_with_name(graph, cb_disp, path=[])
-                            for ch in graph.menu.children(cb_node)[:8]:
-                                if ch.get('own_visible') is False:
-                                    continue
-                                if ch.get('name') == 'canisterIcon' or ch.get('kind') == 'container':
-                                    icon_disp = ch['address']
-                                    icon_slot = ch['owner_slot']
-                                    gptr_raw = io.read(
-                                        icon_disp + _DISPLAY_GEOM_PTR_OFFSET, 8, icon_slot, icon_disp, 0xe8,
+                cs_refs = _batch_refs(graph, cs_ref, ('canisterBox', 'info'), cache, single_fn=_read_reference_fast)
+                cbox_ref = cs_refs.get('canisterBox')
+                if cbox_ref is not None:
+                    cbox_vis = cbox_ref.get('own_visible') is not False
+                    cb_disp = cbox_ref.get('display')
+                    if cb_disp and cb_disp in graph.nodes:
+                        cb_node = _display_node_with_name(graph, cb_disp, path=[])
+                        for ch in graph.menu.children(cb_node)[:8]:
+                            if ch.get('own_visible') is False:
+                                continue
+                            if ch.get('name') == 'canisterIcon' or ch.get('kind') == 'container':
+                                icon_disp = ch['address']
+                                icon_slot = ch['owner_slot']
+                                gptr_raw = io.read(
+                                    icon_disp + _DISPLAY_GEOM_PTR_OFFSET, 8, icon_slot, icon_disp, 0xe8,
+                                )
+                                gptr = struct.unpack('<Q', gptr_raw)[0]
+                                if gptr and not (gptr & 7):
+                                    xy_raw = io.read(
+                                        gptr, 8, icon_disp + _DISPLAY_GEOM_PTR_OFFSET, gptr, 0x18,
                                     )
-                                    gptr = struct.unpack('<Q', gptr_raw)[0]
-                                    if gptr and not (gptr & 7):
-                                        xy_raw = io.read(
-                                            gptr, 8, icon_disp + _DISPLAY_GEOM_PTR_OFFSET, gptr, 0x18,
-                                        )
-                                        scoop_raw_x, scoop_raw_y = struct.unpack('<2i', xy_raw)
-                                        scoop_icon_has_xy = True
-                                        if cbox_vis:
-                                            scoop_canister_visible = True
-                                    break
-
-                    info_ref = cs_refs.get('info')
-                    if (info_ref is not None and info_ref.get('own_visible') is not False
-                            and info_ref.get('display') in graph.nodes):
-                        info_node = _display_node_with_name(graph, info_ref['display'], path=[])
-                        for _fname, raw_txt in _collect_named_texts(graph, info_node, max_nodes=8):
-                            cleaned = _clean_text_token(raw_txt)
-                            if cleaned:
-                                scoop_warning = cleaned
+                                    scoop_raw_x, scoop_raw_y = struct.unpack('<2i', xy_raw)
+                                    scoop_icon_has_xy = True
+                                    if cbox_vis:
+                                        scoop_canister_visible = True
                                 break
 
-                    scoop_target_name, _tgt_type, scoop_target_dist = _read_target_panel_summary(
-                        graph, content, cache,
-                    )
-            except (NativeReadError, UIReadAborted, PacketAnchorChanged):
-                raise
-            except Exception:
+                info_ref = cs_refs.get('info')
+                if (info_ref is not None and info_ref.get('own_visible') is not False
+                        and info_ref.get('display') in graph.nodes):
+                    info_node = _display_node_with_name(graph, info_ref['display'], path=[])
+                    for _fname, raw_txt in _collect_named_texts(graph, info_node, max_nodes=8):
+                        cleaned = _clean_text_token(raw_txt)
+                        if cleaned:
+                            scoop_warning = cleaned
+                            break
+
+                scoop_target_name, _tgt_type, scoop_target_dist = _read_target_panel_summary(
+                    graph, content, cache,
+                )
+        except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+            raise
+        except Exception:
+            scoop_visible = False
+        # With a destination set, both displays show. The scoop panel counts while it is about something to scoop.
+        # In an SRV the compass stays, because its routes are planned from the compass or the target.
+        if scoop_visible and cmp_visible and prev_dir in (1, 2, 3, 4):
+            if driver_nose is not None:
                 scoop_visible = False
+            elif not scoop_canister_visible:
+                target_panel = _read_reference_fast(graph, content, 'targetPanel', cache)
+                scoop_visible = _shown_material(graph, target_panel, cache) is not None
         if not (cmp_visible and prev_dir in (1, 2, 3, 4)) and not scoop_visible:
             try:
                 locked_name, _locked_type, _locked_dist = _read_target_panel_summary(graph, content, cache)
@@ -343,6 +366,11 @@ def read_compass_state(
             class_name_fn=_cached_class_name,
             packet_cls=DiscoveryPacket,
         )
+        in_srv = driver_nose is not None
+        if fast_hit is not None and not all(gauges_fit(t['root'], in_srv) for t in fast_hit['targets'] if t['cls'] == 'CockpitGaugePanelApp'):
+            fast_hit = None
+            if cache is not None:
+                cache.hud_roots_fast.pop('compass', None)  # so that the search below notes the right ones
         if fast_hit is not None:
             gauge_tgts = [t for t in fast_hit['targets'] if t['cls'] == 'CockpitGaugePanelApp']
             sights_tgts = [t for t in fast_hit['targets'] if t['cls'] == 'TargetSightsApp']
@@ -353,7 +381,7 @@ def read_compass_state(
                     and not scoop_visible and not has_locked_target):
                 stgt = sights_tgts[0]
                 loc_ptr_result = _read_location_pointer(
-                    stgt['graph'], io, stgt['root'], stgt['root_addr'], cache,
+                    stgt['graph'], io, stgt['root'], stgt['root_addr'], cache, driver_nose,
                 )
         else:
             registry = read_ui_scheduler_components(
@@ -439,12 +467,12 @@ def read_compass_state(
                             'expected_cls': cls,
                         })
                         if not (cmp_visible and prev_dir in (1, 2, 3, 4)) and not scoop_visible and not has_locked_target:
-                            loc_ptr_result = _read_location_pointer(graph, io, root, root_addr, cache)
+                            loc_ptr_result = _read_location_pointer(graph, io, root, root_addr, cache, driver_nose)
                         if found_gauge:
                             break
                         continue
 
-                    if cls != 'CockpitGaugePanelApp':
+                    if cls != 'CockpitGaugePanelApp' or not gauges_fit(root, in_srv):
                         continue
 
                     fast_targets.append({
@@ -479,10 +507,10 @@ def read_compass_state(
             or not found_gauge):
         return None
 
-    active = bool(cmp_visible and prev_dir in (1, 2, 3, 4))
-    if active:
+    destination = None
+    if cmp_visible and prev_dir in (1, 2, 3, 4):
         vec, az_deg, el_deg, off_deg, aligned = compass_vector_from_twips(raw_x, raw_y, prev_dir)
-        return CompassSnapshot(
+        destination = CompassSnapshot(
             active=True,
             in_front=(prev_dir in (1, 2)),
             prev_dir=prev_dir,
@@ -498,16 +526,19 @@ def read_compass_state(
             request_count=io.count,
             source='compass',
         )
+        if not scoop_visible:
+            return destination
 
     if scoop_visible:
         if scoop_canister_visible:
-            vec, az_deg, el_deg, off_deg, aligned, in_zone = cargo_scoop_vector_from_twips(
+            vec, az_deg, el_deg, off_deg, aligned, in_zone, path_error = cargo_scoop_vector_from_twips(
                 scoop_raw_x,
                 scoop_raw_y,
                 width=scoop_width,
                 height=scoop_height,
                 central_width=scoop_cwidth,
                 central_height=scoop_cheight,
+                distance_text=scoop_target_dist,
             )
             return CompassSnapshot(
                 active=True,
@@ -525,10 +556,12 @@ def read_compass_state(
                 request_count=io.count,
                 source='cargo_scoop',
                 scoop_in_range=in_zone,
+                scoop_path_error=path_error,
                 scoop_out_of_cone=False,
                 scoop_warning=scoop_warning,
                 target_name=scoop_target_name,
                 target_distance=scoop_target_dist,
+                destination=destination,
             )
         if scoop_target_name or scoop_target_dist:
             exit_vec, exit_az, exit_el, exit_off = cargo_scoop_exit_vector_from_twips(
@@ -559,6 +592,7 @@ def read_compass_state(
                 scoop_warning=scoop_warning,
                 target_name=scoop_target_name,
                 target_distance=scoop_target_dist,
+                destination=destination,
             )
         return CompassSnapshot(
             active=False,
@@ -573,6 +607,7 @@ def read_compass_state(
             scoop_warning=scoop_warning,
             target_name=scoop_target_name,
             target_distance=scoop_target_dist,
+            destination=destination,
         )
 
     if loc_ptr_result is not None and not has_locked_target:
@@ -580,10 +615,14 @@ def read_compass_state(
         vec, az_deg, el_deg, off_deg, aligned = location_pointer_vector_from_deg(
             lp_rot, show_pointer=lp_show,
         )
+        driver = driver_pointer_direction(lp_rot, show_pointer=lp_show) if driver_nose is not None else None
+        if driver is not None:
+            vec, az_deg, side_only = driver
+            el_deg, off_deg, aligned = 0.0, abs(az_deg), az_deg == 0.0
         raw_deg_c = int(round((float(lp_rot) % 360.0) * 100.0)) if lp_rot is not None else -1
         return CompassSnapshot(
-            active=True,
-            in_front=True,
+            active=driver is not None or driver_nose is None,
+            in_front=abs(az_deg) < 90.0,
             prev_dir=1,
             raw_x=raw_deg_c,
             raw_y=(1 if lp_show else 0),
@@ -597,6 +636,7 @@ def read_compass_state(
             request_count=io.count,
             source='location_pointer',
             target_name=lp_label,
+            side_only=driver is not None and side_only,
         )
 
     return CompassSnapshot(

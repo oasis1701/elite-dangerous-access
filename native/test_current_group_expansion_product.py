@@ -16,7 +16,7 @@ from native.test_current_group_expansion import Model
 from native.test_current_menu_content import BASE, CONTEXT, Fixture
 from native.test_current_read_fence import make as fence_fixture
 from native import test_registered_ui_probe as registered_fixture
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 
 def _identity(item):

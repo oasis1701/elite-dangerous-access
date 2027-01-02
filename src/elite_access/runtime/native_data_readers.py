@@ -584,8 +584,11 @@ class NativeCompanionFlowReader:
         except Exception:
             return None
         if snap is None:
-            return None
-        if self._kind == 'Cargo':
+            if self._kind != 'Cargo' or self._latest is None:
+                return None
+            # There is no current reading. What the hold had before may be sold by now, so nobody may name it.
+            payload = {**self._latest.payload, 'ListUnread': True}
+        elif self._kind == 'Cargo':
             payload = snap.to_cargo_dict()
         elif self._kind == 'NavRoute':
             payload = snap.to_nav_route_dict()

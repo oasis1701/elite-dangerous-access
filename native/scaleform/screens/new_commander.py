@@ -12,6 +12,7 @@ from elite_access.native_client import NativeReadError
 from native.menu_discovery import DiscoveryPacket
 from native.menu_watch_probe import PacketAnchorChanged
 from native.scaleform._i18n import _position_text, _t
+from native.scaleform.cuts import note_limit
 from native.scaleform.dom import (
     _display_node_for_ref,
     _find_ancestor,
@@ -22,6 +23,7 @@ from native.scaleform.dom import (
 from native.scaleform.focus_format import _clean_text_token
 from native.scaleform.memory import _read_reference_fast
 from native.scaleform.models import UIReadAborted, UISessionCache
+from native.scaleform.reading import Focus, Reading
 from native.scaleform.screens._batch import (
     _read_refs_or_child_nodes_batch,
     _read_refs_or_child_texts_batch,
@@ -131,6 +133,8 @@ def _collect_labelled_texts(
         elif cur.get('kind') == 'container':
             for ch in reversed(_visible_children(graph, cur)):
                 stack.append((ch, owner))
+    if stack:
+        note_limit('wizard_texts', root, max_nodes)
     out: list[str] = []
     i = 0
     while i < len(tokens):
@@ -292,25 +296,13 @@ def _read_summary_step(
     return parts
 
 
-def _peek_new_commander_wizard_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    obj: dict | None,
-    short_cls: str,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    section_name: str | None,
-    section_label: str | None,
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    focused_index: int | None,
-    cache: UISessionCache | None,
-) -> tuple[str | None, str | None, tuple[str, ...], str | None, int | None]:
+def new_commander(focus: Focus, reading: Reading) -> None:
     """Add step position, package card, location, and step summary text to New Commander wizard focus."""
-    if popup_label is not None or _find_ancestor(
+    graph, node, obj, short_cls, ancestors, cache = focus.graph, focus.node, focus.obj, focus.short_cls, focus.ancestors, focus.cache
+    if reading.popup_label is not None or _find_ancestor(
         ancestors, classes=('ConfirmPurchasePopup',), names=('confirmPurchasePopup',),
     ) is not None:
-        return section_name, section_label, texts, description, focused_index
+        return
 
     step_screen = None
     for anc_node, _anc_cls in reversed(ancestors):
@@ -318,30 +310,31 @@ def _peek_new_commander_wizard_context(
             step_screen = anc_node
             break
 
-    if section_name is None and step_screen is not None:
+    if reading.section_name is None and step_screen is not None:
         step_label = _read_step_label(graph, ancestors, cache)
         if step_label:
-            section_name = step_screen.get('name')
-            section_label = step_label
+            reading.section_name = step_screen.get('name')
+            reading.section_label = step_label
 
     if short_cls == 'PackageItem':
-        card = _read_package_card(graph, node, obj, ancestors, focused_index, cache)
+        card = _read_package_card(graph, node, obj, ancestors, reading.focused_index, cache)
         if card:
-            # Position is already part of the card text ("1 of 2"); drop the generic "item N".
-            return section_name, section_label, card, description, None
+            # The card text itself holds the position ("1 of 2").
+            reading.texts, reading.focused_index = card, None
+            return
     elif (node.get('name') or '') in _LOCATION_BUTTON_NAMES:
         loc_texts, loc_desc = _read_location_button(graph, obj, cache)
         if loc_texts:
-            return section_name, section_label, loc_texts, loc_desc or description, focused_index
+            reading.texts, reading.description = loc_texts, loc_desc or reading.description
+            return
 
-    if step_screen is not None and not description:
+    if step_screen is not None and not reading.description:
         step_name = step_screen.get('name')
         parts: list[str] = []
         if step_name == 'packageDetailsScreen':
             parts = _read_package_details_summary(graph, step_screen, cache)
         elif step_name == 'summaryScreen':
             parts = _read_summary_step(graph, step_screen, node['address'], cache)
-        parts = [p for p in parts if p not in texts]
+        parts = [p for p in parts if p not in reading.texts]
         if parts:
-            description = ', '.join(parts)
-    return section_name, section_label, texts, description, focused_index
+            reading.description = ', '.join(parts)

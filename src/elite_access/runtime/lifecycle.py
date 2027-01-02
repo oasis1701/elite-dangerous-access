@@ -384,6 +384,7 @@ class LifecycleMixin:
                 collider_snd = getattr(self, 'collider_soundscape', None)
                 if collider_snd is not None:
                     collider_snd.set_enabled(self._proximity_audio_enabled)
+                self._srv_route_always = bool(value.srv_route_always)
                 self._seamless_post_jump_beacon = bool(value.seamless_post_jump_beacon)
                 self._post_jump_avoidance_enabled = bool(value.post_jump_avoidance_enabled)
                 if self.post_jump_avoidance is not None:

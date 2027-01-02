@@ -1586,7 +1586,7 @@ class NativeRootHubTests(unittest.TestCase):
         ship_snap = ShipStateSnapshot(
             status=None,
             engine=ShipEngineView(speed_m_s=145.4, throttle_ratio=0.5),
-            heat=ShipHeatView(heat_ratio=1.08),
+            heat=ShipHeatView(heat_ratio=1.62),
             nav_target=ShipNavTargetView(
                 locked_target_id=7,
                 target_name='Coelho Station',
@@ -1607,7 +1607,10 @@ class NativeRootHubTests(unittest.TestCase):
         self.assertEqual(merged.speed_text, '210')
         self.assertEqual(merged.target_name, 'Existing Target')
         self.assertEqual(merged.heat_text, '108%')
-        self.assertEqual(merged.target_distance, '15.4 km')
+        # The distance belongs to Coelho Station, not to another target that is named on the HUD.
+        self.assertIsNone(merged.target_distance)
+        same = HudTelemetrySnapshot(speed_text='210', heat_text=None, target_name='Coelho Station', target_distance=None)
+        self.assertEqual(_DefaultScaleformReader._merge_hud_with_ship_state(same, ship_snap, sfh).target_distance, '15.4 km')
 
         # 2. Verify UIProvider enriches Outfitting3App focus speech from UIRootHub and passes include_powerplay lazily
         ctx = ProductContext(
@@ -2046,8 +2049,8 @@ class NativeRootHubTests(unittest.TestCase):
         foc_disabled = SimpleNamespace(root_class='Outfitting3App', control_class='itemRenderers::ItemSlot', slot_id=4500)
         ko = enrich_focus_text_from_ui_root(foc_disabled, ui_root, 'Class 1, 점유됨, 장착 불가, 7번째', prev_obs=prev_slot, lang='ko')
         en = enrich_focus_text_from_ui_root(foc_disabled, ui_root, 'Class 1, Occupied, Incompatible, 7th', prev_obs=prev_slot, lang='en')
-        self.assertEqual(ko, 'Class 1, 현재 1E Supercruise Assist, 장착 불가, 7번째')
-        self.assertEqual(en, 'Class 1, Current 1E Supercruise Assist, Incompatible, 7th')
+        self.assertEqual(ko, 'Class 1, Supercruise Assist, 1E, 장착 불가, 7번째')
+        self.assertEqual(en, 'Class 1, Supercruise Assist, 1E, Incompatible, 7th')
 
         # Truncated all-None loadout slot dicts must be skipped (never turned into fake is_empty=True entries).
         raw_outf_trunc = dict(raw_outf)
@@ -2413,9 +2416,8 @@ class NativeRootHubTests(unittest.TestCase):
             ),
             map_ui=MapUIRootView(
                 is_system_map=True, selected_system_name='Dromi', selected_body_name='Dromi 1',
-                route_jumps=2, route_destination='Matet', political_summary='',
-                astronomical_summary='', market_count=0, stored_ships_count=0,
-                missions_count=0, powerplay_summary='',
+                route_jumps=2, route_destination='Matet', market_count=0, stored_ships_count=0,
+                missions_count=0,
             ),
             mission_board=mb_root,
             role_panel=RolePanelRootView(
@@ -2842,7 +2844,7 @@ class NativeRootHubTests(unittest.TestCase):
         hub_none_loc.datastore = _PlainDS()
         hub_none_loc.read_snapshot(None, {})
 
-        # 4. builders.py skips tr() past playlist cap (6), mission cap (12), and nav dicts lacking status keys
+        # 4. builders.py skips tr() past playlist cap (6) and nav dicts lacking status keys
         tr_inputs: list[object] = []
 
         def _rec_tr(_s, _g, val):
@@ -2878,10 +2880,8 @@ class NativeRootHubTests(unittest.TestCase):
             missions = {f'm{i}': {'missionTitle': f'Mission {i}'} for i in range(18)}
             missions_with_dup = {'dup0': {'missionTitle': 'Mission 0'}, **missions}
             ep = hub_miss.build_external_panel_view(None, {}, {'Transactions': {'Missions': missions_with_dup}})
-            self.assertEqual(ep.active_mission_count, 12)
-            self.assertEqual(ep.mission_titles, tuple(f'Mission {i}' for i in range(12)))
-            self.assertNotIn('Mission 12', tr_inputs)
-            self.assertNotIn('Mission 17', tr_inputs)
+            self.assertEqual(ep.active_mission_count, 18)
+            self.assertEqual(ep.mission_titles, tuple(f'Mission {i}' for i in range(18)))
 
 
 if __name__ == '__main__':

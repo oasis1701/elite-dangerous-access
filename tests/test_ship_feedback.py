@@ -55,6 +55,43 @@ class ShipFeedbackTests(unittest.TestCase):
         quiet_msgs = self._emit('status', 'Status', shield_down, verbosity='quiet')
         self.assertEqual([m.text for m in quiet_msgs], ['보호막 해제'])
 
+    def _prospect(self, verbosity='normal', **fields):
+        self.now += timedelta(seconds=1)
+        return [m.text for m in self._emit('journal', 'ProspectedAsteroid', {
+            'event': 'ProspectedAsteroid', 'timestamp': self.now.isoformat(), **fields}, verbosity=verbosity)]
+
+    def test_a_prospected_asteroid_says_its_minerals_with_the_largest_share_first(self):
+        fields = {
+            'Materials': [
+                {'Name': 'Gold', 'Proportion': 12.25},
+                {'Name': 'platinum', 'Proportion': 28.94},
+                {'Name': 'LowTemperatureDiamond', 'Name_Localised': 'Low Temperature Diamonds', 'Proportion': 0.4},
+            ],
+            'Content': '$AsteroidMaterialContent_High;', 'Content_Localised': 'Material Content: High', 'Remaining': 100.0,
+        }
+        with use_language('en'):
+            self.assertEqual(self._prospect(**fields), [
+                'Asteroid: Platinum 28.9%, Gold 12.2%, Low Temperature Diamonds 0.4%. Material Content: High'])
+            self.assertEqual(self._prospect(verbosity='quiet', **fields), [])
+        self.assertEqual(self._prospect(**fields), [
+            '소행성: Platinum 28.9%, Gold 12.2%, Low Temperature Diamonds 0.4%. Material Content: High'])
+
+    def test_a_prospected_asteroid_says_its_core_and_how_much_is_left(self):
+        gold = [{'Name': 'Gold', 'Proportion': 12.0}]
+        with use_language('en'):
+            self.assertEqual(self._prospect(Materials=gold, MotherlodeMaterial='Alexandrite', Remaining=62.4), [
+                'Asteroid: Gold 12%. Core Detected: Alexandrite. 62% remaining'])
+            self.assertEqual(self._prospect(Materials=gold, Remaining=0.3), ['Asteroid: Gold 12%. Less than 1% remaining'])
+            self.assertEqual(self._prospect(Materials=gold, Remaining=0.0), ['Asteroid is depleted'])
+
+    def test_a_prospected_asteroid_leaves_out_what_the_game_did_not_say(self):
+        with use_language('en'):
+            self.assertEqual(self._prospect(Materials=[
+                {'Name': 'Gold', 'Proportion': 'x'}, {'Proportion': 5.0}, None, {'Name': 'Silver'},
+                {'Name': 'Bertrandite', 'Proportion': 7.0}], Content='$AsteroidMaterialContent_Low;'), ['Asteroid: Bertrandite 7%'])
+            self.assertEqual(self._prospect(Materials=[], Remaining=100.0), ['Asteroid: no minerals listed'])
+            self.assertEqual(self._prospect(), ['Asteroid: no minerals listed'])
+
     def test_journal_target_fsd_and_docking_feedback(self):
         self._emit('status', 'Status', {'event': 'Status', 'timestamp': self.now.isoformat(), 'Flags': 1 << 24})
         fsd = self._emit('journal', 'FSDTarget', {
@@ -131,9 +168,9 @@ class ShipFeedbackTests(unittest.TestCase):
             'StationName': 'Coelho Station',
         })
         denied_msgs = self.engine.consume(denied_obs)
-        self.assertEqual([m.text for m in denied_msgs], ['도킹 거부, Distance'])
+        self.assertEqual([m.text for m in denied_msgs], ['도킹 거부, 거리가 너무 멂, 7.5km 이내로 접근'])
 
-        # $STATION_docking_denied ReceiveText is NOT suppressed and speaks Message_Localised directly!
+        # $STATION_docking_denied_ ReceiveText is NOT suppressed and speaks Message_Localised directly!
         self.now += timedelta(seconds=1)
         denied_comms = self._emit('journal', 'ReceiveText', {
             'event': 'ReceiveText', 'timestamp': self.now.isoformat(),
@@ -141,6 +178,15 @@ class ShipFeedbackTests(unittest.TestCase):
             'Message_Localised': 'Docking request denied. Move closer to the station.', 'Channel': 'npc',
         })
         self.assertEqual([m.text for m in denied_comms], ['Coelho Station: Docking request denied. Move closer to the station.'])
+
+        # The bare denial only repeats the DockingDenied event, so it stays silent, with or without a sender.
+        for sender in ({'From': 'Schouten Hope'}, {'From': ''}, {}):
+            self.now += timedelta(seconds=1)
+            self.assertEqual([m.text for m in self._emit('journal', 'ReceiveText', {
+                'event': 'ReceiveText', 'timestamp': self.now.isoformat(), **sender,
+                'Message': '$STATION_docking_denied;',
+                'Message_Localised': 'Docking request denied.', 'Channel': 'npc',
+            })], [])
 
         # Benign $STATION_docking_granted and $STATION_docking_requested stay suppressed in normal mode.
         self.now += timedelta(seconds=1)
@@ -803,6 +849,19 @@ class ShipFeedbackTests(unittest.TestCase):
             'BuyItem': '$int_fuelscoop_size2_class5_name;', 'BuyPrice': 14200,
         })
         self.assertEqual(mod_buy[0].text, 'Fuel Scoop 2A 구매 및 장착 완료, 14,200 크레딧')
+        self.now += timedelta(seconds=1)
+        plant = self._emit('journal', 'ModuleBuy', {  # as recorded on 2026-12-26
+            'event': 'ModuleBuy', 'timestamp': self.now.isoformat(), 'BuyPrice': 5931,
+            'BuyItem': '$int_powerplant_size2_class2_name;', 'BuyItem_Localised': 'Power Plant',
+            'StoredItem': '$int_powerplant_size2_class1_name;', 'StoredItem_Localised': 'Power Plant'})
+        self.assertEqual(plant[0].text, '2D Power Plant 구매 및 장착 완료, 5,931 크레딧, 2E Power Plant 보관')
+        for old, said in (({'StoredItem': 'x', 'StoredItem_Localised': 'Pulse Laser'}, 'Pulse Laser 보관'),
+                          ({'SellItem': 'x', 'SellItem_Localised': 'Pulse Laser', 'SellPrice': 0}, 'Pulse Laser 판매 0 크레딧')):
+            self.now += timedelta(seconds=1)
+            swapped = self._emit('journal', 'ModuleBuy', {
+                'event': 'ModuleBuy', 'timestamp': self.now.isoformat(), 'BuyItem': 'y', 'BuyItem_Localised': 'Burst Laser',
+                'BuyPrice': 4400, **old})
+            self.assertEqual(swapped[0].text, f'Burst Laser 구매 및 장착 완료, 4,400 크레딧, {said}')
 
         self.now += timedelta(seconds=1)
         ship_tr = self._emit('journal', 'ShipyardTransfer', {
@@ -909,6 +968,16 @@ class ShipFeedbackTests(unittest.TestCase):
             )
 
             self.now += timedelta(seconds=1)
+            many_en = self._emit('journal', 'Loadout', {
+                'event': 'Loadout', 'timestamp': self.now.isoformat(),
+                'Modules': [
+                    {'Slot': f'Slot{n:02}_Size1', 'Item': 'int_supercruiseassist', 'On': True, 'Health': 0.5}
+                    for n in range(1, 8)
+                ] + [{'Slot': 'Slot05_Size1', 'Item': 'int_supercruiseassist', 'On': True, 'Health': 0.0}],
+            })
+            self.assertTrue(many_en[0].text.endswith(' 50%, and 3 more'), many_en[0].text)
+
+            self.now += timedelta(seconds=1)
             rb_en = self._emit('journal', 'RebootRepair', {
                 'event': 'RebootRepair', 'timestamp': self.now.isoformat(),
                 'Modules': ['Slot05_Size1'],
@@ -944,7 +1013,7 @@ class ShipFeedbackTests(unittest.TestCase):
             'TargetLocked': True, 'ScanStage': 1, 'Ship_Localised': 'Cobra Mk III',
             'PilotName_Localised': 'Dread Pirate', 'PilotRank': 'Competent',
         })
-        self.assertEqual([m.text for m in s1], ['Competent'])
+        self.assertEqual([m.text for m in s1], ['Dread Pirate, Competent'])
         self.assertNotIn('Cobra Mk III', s1[0].text)
 
         # Stage 2 reveals initial shields and hull.
@@ -1283,13 +1352,13 @@ class ShipFeedbackTests(unittest.TestCase):
                 'ko',
                 '경로 설정 완료, 목적지 성계 Matet, 2회 점프, 다음 경유지 Tarnkappe',
                 '경로 설정 완료, 목적지 성계 Sharur, 1회 점프',
-                '항로가 해제되었습니다',
+                '설정된 항로가 해제되었습니다',
             ),
             (
                 'en',
                 'Route plotted to star system Matet, 2 jumps, Next hop Tarnkappe',
                 'Route plotted to star system Sharur, 1 jump',
-                'Route cleared',
+                'Plotted route cleared',
             ),
         ):
             with self.subTest(lang=lang), use_language(lang):

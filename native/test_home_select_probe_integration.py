@@ -13,7 +13,7 @@ from native import current_home_select_predicate as helper
 from native import registered_ui_probe as module
 from native import test_registered_ui_probe as fixtures
 from native import registered_ui_acquisition as acquisition
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 
 def pending(packet_id=7):

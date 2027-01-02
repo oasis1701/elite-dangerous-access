@@ -217,6 +217,11 @@ class EliteLauncherTabsTests(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.project = Path(self.td.name)
+        # The real helpers show the test frame and take keyboard focus from whatever is running.
+        for name in ('_force_foreground_hwnd', '_lock_foreground_window'):
+            stub = patch(f'elite_access.launcher_tabs.{name}', return_value=True)
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def _assert_unique_mnemonics(self, controls: list[wx.Control], scope: str) -> None:
         seen: dict[str, str] = {}

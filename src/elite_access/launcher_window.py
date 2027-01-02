@@ -19,6 +19,7 @@ from typing import Any, Callable, Sequence
 import wx
 
 from . import i18n
+from .companion import start_companion
 from .launcher_controller import (
     LauncherController,
     LauncherSnapshot,
@@ -28,20 +29,24 @@ from .launcher_controller import (
 from .launcher_settings import VALID_LANGUAGES, VALID_VERBOSITIES
 from .launcher_tabs import EliteLauncherTabs
 from .launcher_uia_proxy import LauncherUiaProxy
+from .single_copy import (
+    WINDOW_TITLE_EN,
+    WINDOW_TITLE_KO,
+    WINDOW_TITLES,
+    SingleInstanceMutex,
+    ask_windowless_to_stop,
+    find_launcher_window,
+    take_over,
+)
 from . import updater as _updater
+from .updater_apply import wait_for_pid_exit
 from .updater_dialog import (
     UpdateDialog,
     consume_temp_update_result,
     prompt_uac_confirmation,
     update_button_label,
 )
-
-
-WINDOW_TITLE_KO = 'Elite Dangerous 접근성 실행기'
-WINDOW_TITLE_EN = 'Elite Dangerous Accessibility Launcher'
-WINDOW_TITLES: tuple[str, ...] = (WINDOW_TITLE_KO, WINDOW_TITLE_EN)
-SINGLE_INSTANCE_MUTEX = 'Local\\EliteDangerousAccessLauncherMutex'
-_ERROR_ALREADY_EXISTS = 183
+from .windowless import say_still_running, start_windowless
 
 
 def window_title(*, lang: str | None = None) -> str:
@@ -54,27 +59,6 @@ def __getattr__(name: str):
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
-def wait_for_pid_exit(pid: int, *, timeout: float = 10.0) -> bool:
-    """Wait up to ``timeout`` seconds for a previous launcher PID to exit (hot restart)."""
-    if os.name != 'nt' or pid <= 0 or pid == os.getpid():
-        return True
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
-    kernel.OpenProcess.restype = W.HANDLE
-    kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
-    kernel.WaitForSingleObject.restype = W.DWORD
-    kernel.CloseHandle.argtypes = [W.HANDLE]
-    kernel.CloseHandle.restype = W.BOOL
-    handle = kernel.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
-    if not handle:
-        return True
-    try:
-        ms = max(0, min(30_000, int(timeout * 1000)))
-        return kernel.WaitForSingleObject(handle, ms) == 0
-    finally:
-        kernel.CloseHandle(handle)
-
-
 def _activate_existing_window(titles: str | Sequence[str] | None = None) -> bool:
     if os.name != 'nt':
         return False
@@ -84,54 +68,17 @@ def _activate_existing_window(titles: str | Sequence[str] | None = None) -> bool
         search_titles = (titles,)
     else:
         search_titles = tuple(titles)
+    hwnd = find_launcher_window(search_titles)
+    if not hwnd:
+        return False
     user = ctypes.WinDLL('user32', use_last_error=True)
-    user.FindWindowW.argtypes = [W.LPCWSTR, W.LPCWSTR]
-    user.FindWindowW.restype = W.HWND
     user.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
     user.ShowWindow.restype = W.BOOL
     user.SetForegroundWindow.argtypes = [W.HWND]
     user.SetForegroundWindow.restype = W.BOOL
-    for candidate in search_titles:
-        hwnd = user.FindWindowW(None, candidate)
-        if hwnd:
-            user.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user.SetForegroundWindow(hwnd)
-            return True
-    return False
-
-
-class _SingleInstanceMutex:
-    """Process-scoped named Windows mutex preventing duplicate launcher windows."""
-
-    def __init__(self, name: str = SINGLE_INSTANCE_MUTEX) -> None:
-        self._name = name
-        self._handle: int | None = None
-        self.already_running = False
-
-    def acquire(self) -> bool:
-        if os.name != 'nt':
-            return True
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.CreateMutexW.argtypes = [W.LPVOID, W.BOOL, W.LPCWSTR]
-        kernel.CreateMutexW.restype = W.HANDLE
-        handle = kernel.CreateMutexW(None, False, self._name)
-        err = ctypes.get_last_error()
-        if not handle:
-            return True
-        self._handle = handle
-        if err == _ERROR_ALREADY_EXISTS:
-            self.already_running = True
-            self.release()
-            return False
-        return True
-
-    def release(self) -> None:
-        if self._handle is not None and os.name == 'nt':
-            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel.CloseHandle.argtypes = [W.HANDLE]
-            kernel.CloseHandle.restype = W.BOOL
-            kernel.CloseHandle(self._handle)
-            self._handle = None
+    user.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user.SetForegroundWindow(hwnd)
+    return True
 
 
 class ShortcutHelpDialog(wx.Dialog):
@@ -188,6 +135,7 @@ class LauncherFrame(wx.Frame):
         self._closing = False
         self._restart_on_close = False
         self._updating_on_close = False
+        self.mod_was_on = False
         self._last_status_text = ''
         self._last_raw_status_text = ''
         self._update_banner_text = ''
@@ -265,12 +213,15 @@ class LauncherFrame(wx.Frame):
         self.chk_horizon = wx.CheckBox(self.settings_box, label='')
         self.chk_proximity = wx.CheckBox(self.settings_box, label='')
         self.chk_post_jump = wx.CheckBox(self.settings_box, label='')
+        self.chk_srv_route = wx.CheckBox(self.settings_box, label='')
         self.chk_auto_attach = wx.CheckBox(self.settings_box, label='')
         self.chk_eddn = wx.CheckBox(self.settings_box, label='')
         self.chk_auto_check_updates = wx.CheckBox(self.settings_box, label='')
+        self.chk_auto_check_updates.Show(_updater.LAUNCHER_UPDATES_ENABLED)
         set_sizer.Add(self.chk_horizon, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         set_sizer.Add(self.chk_proximity, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         set_sizer.Add(self.chk_post_jump, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+        set_sizer.Add(self.chk_srv_route, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         set_sizer.Add(self.chk_auto_attach, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         set_sizer.Add(self.chk_eddn, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         set_sizer.Add(self.chk_auto_check_updates, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
@@ -290,6 +241,7 @@ class LauncherFrame(wx.Frame):
         tools_sizer.Add(self.btn_help, 1, wx.EXPAND | wx.ALL, 4)
         tools_outer.Add(tools_sizer, 0, wx.EXPAND)
         self.btn_check_update = wx.Button(self.tools_box, label='')
+        self.btn_check_update.Show(_updater.LAUNCHER_UPDATES_ENABLED)
         tools_outer.Add(self.btn_check_update, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
         root.Add(tools_outer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
@@ -330,6 +282,7 @@ class LauncherFrame(wx.Frame):
         self.chk_horizon.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
         self.chk_proximity.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
         self.chk_post_jump.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
+        self.chk_srv_route.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
         self.chk_auto_attach.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
         self.chk_eddn.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
         self.chk_auto_check_updates.Bind(wx.EVT_CHECKBOX, self._on_checkbox_changed)
@@ -347,7 +300,7 @@ class LauncherFrame(wx.Frame):
         update_failed = bool(update_result_file is not None and self._report_update_result_file(update_result_file, speak=auto_start))
         if auto_start:
             self.controller.start()
-            if initial_snap.settings.auto_check_updates and not update_failed:
+            if _updater.LAUNCHER_UPDATES_ENABLED and initial_snap.settings.auto_check_updates and not update_failed:
                 self._start_update_check(manual=False)
         if not initial_snap.game_detected:
             self.notebook.SetSelection(self.launcher_tabs.controls_page_index)
@@ -406,6 +359,7 @@ class LauncherFrame(wx.Frame):
         self.chk_horizon.SetLabel(i18n.pick('수평 유도음 자동 사용(&H)', 'Auto-enable &Horizon Audio Beacon'))
         self.chk_proximity.SetLabel(i18n.pick('근접 오디오 알림 사용(&O)', 'Enable Pr&oximity Audio Alerts'))
         self.chk_post_jump.SetLabel(i18n.pick('도약 후 항성 자동 회피(&A)', 'Post-Jump Star &Avoidance'))
+        self.chk_srv_route.SetLabel(i18n.pick('SRV에서 항상 가파른 지형을 우회(&N)', 'I&n the SRV, Always Lead Around Steep Ground'))
         self.chk_auto_attach.SetLabel(
             i18n.pick('실행 시 실행 중인 게임에 자동 연결(&C)', 'Auto-&Connect to Running Game on Startup'),
         )
@@ -501,6 +455,8 @@ class LauncherFrame(wx.Frame):
             self.chk_proximity.SetValue(snap.settings.proximity_audio_enabled)
         if self.chk_post_jump.GetValue() != snap.settings.post_jump_avoidance_enabled:
             self.chk_post_jump.SetValue(snap.settings.post_jump_avoidance_enabled)
+        if self.chk_srv_route.GetValue() != snap.settings.srv_route_always:
+            self.chk_srv_route.SetValue(snap.settings.srv_route_always)
         if self.chk_auto_attach.GetValue() != snap.settings.auto_attach:
             self.chk_auto_attach.SetValue(snap.settings.auto_attach)
         if self.chk_eddn.GetValue() != snap.settings.eddn_enabled:
@@ -547,6 +503,7 @@ class LauncherFrame(wx.Frame):
             horizon_beacon_enabled=bool(self.chk_horizon.GetValue()),
             proximity_audio_enabled=bool(self.chk_proximity.GetValue()),
             post_jump_avoidance_enabled=bool(self.chk_post_jump.GetValue()),
+            srv_route_always=bool(self.chk_srv_route.GetValue()),
             auto_attach=bool(self.chk_auto_attach.GetValue()),
             eddn_enabled=bool(self.chk_eddn.GetValue()),
             auto_check_updates=bool(self.chk_auto_check_updates.GetValue()),
@@ -744,6 +701,8 @@ class LauncherFrame(wx.Frame):
         if self._closing:
             return
         self._closing = True
+        self.mod_was_on = (self.controller.snapshot().active_or_waiting
+                           and not self._restart_on_close and not self._updating_on_close)
         self._update_cancel_event.set()
         self.launcher_tabs.mark_closing()
         self.controller.set_on_update(None)
@@ -774,23 +733,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.path.insert(0, project_root)
 
     if args.wait_pid > 0:
-        wait_for_pid_exit(args.wait_pid, timeout=10.0)
+        wait_for_pid_exit(args.wait_pid, 10.0)
         time.sleep(0.1)
 
-    mutex = _SingleInstanceMutex()
+    mutex = SingleInstanceMutex()
+    go_on_windowless = False
     if not mutex.acquire():
-        _activate_existing_window(WINDOW_TITLES)
-        return 0
+        if not ask_windowless_to_stop():
+            _activate_existing_window(WINDOW_TITLES)
+            return 0
+        go_on_windowless = True
+        if not take_over(mutex, ask_windowless_to_stop):
+            say_still_running(args.project.resolve())
+            return 1
 
     try:
+        start_companion(args.project.resolve())
         app = wx.App(False)
         controller = LauncherController(args.project.resolve(), install_root=args.install_root)
         frame = LauncherFrame(controller, auto_start=True, update_result_file=args.update_result_file)
         frame.Show()
         app.MainLoop()
-        return 0
+        go_on_windowless = go_on_windowless and frame.mod_was_on
     finally:
         mutex.release()
+    if go_on_windowless:
+        start_windowless(args.project.resolve(), args.install_root)
+    return 0
 
 
 if __name__ == '__main__':

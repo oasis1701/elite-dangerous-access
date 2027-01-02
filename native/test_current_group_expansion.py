@@ -16,7 +16,7 @@ from native import test_registered_ui_probe as fixtures
 from native.abc_input_instructions import decode_input_instructions
 from native.registered_ui_acquisition import required_source_paths
 from native.test_as3_dynamic_property import DynamicMemory
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 ROOT = Path(__file__).resolve().parents[1]
 

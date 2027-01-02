@@ -348,6 +348,20 @@ def bindings_directory() -> Path:
     return Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData' / 'Local'))) / 'Frontier Developments' / 'Elite Dangerous' / 'Options' / 'Bindings'
 
 
+def layout_files(preset: str, directory: Path, install_root: Path | None, *, live: bool = True) -> list[Path]:
+    """The files that could hold a layout: the player's own in ``directory``, or else the one that comes with the game."""
+    matches = sorted(directory.glob(preset + '.*.binds'))
+    if live:
+        matches = [path for path in matches if re.fullmatch(re.escape(preset) + r'\.4\.\d+\.binds', path.name)]
+    local_unversioned = directory / (preset + '.binds')
+    if not matches and local_unversioned.is_file():
+        matches = [local_unversioned]
+    if not matches and install_root:
+        candidate = install_root / 'Products' / 'elite-dangerous-odyssey-64' / 'ControlSchemes' / (preset + '.binds')
+        matches = [candidate] if candidate.is_file() else []
+    return matches
+
+
 def read_bindings(directory: Path | None = None, install_root: Path | None = None) -> dict:
     directory = directory or bindings_directory()
     # Live generation 4 has an explicit preset selector; do not prefer a stale
@@ -378,16 +392,7 @@ def read_bindings(directory: Path | None = None, install_root: Path | None = Non
         if not re.fullmatch(r'[\w .-]+', preset) or preset in ('.', '..'):
             missing.append(preset)
             continue
-        matches = sorted(directory.glob(preset + '.*.binds'))
-        if preset_file.name == 'StartPreset.4.start':
-            matches = [path for path in matches if re.fullmatch(re.escape(preset) + r'\.4\.\d+\.binds', path.name)]
-        local_unversioned = directory / (preset + '.binds')
-        if not matches and local_unversioned.is_file():
-            matches = [local_unversioned]
-        if not matches and install_root:
-            default = install_root / 'Products' / 'elite-dangerous-odyssey-64' / 'ControlSchemes'
-            candidate = default / (preset + '.binds')
-            matches = [candidate] if candidate.is_file() else []
+        matches = layout_files(preset, directory, install_root, live=preset_file.name == 'StartPreset.4.start')
         # Never silently select one of several binding generations.
         if len(matches) != 1:
             missing.append(preset)

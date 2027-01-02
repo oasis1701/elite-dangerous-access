@@ -22,6 +22,7 @@ from elite_access.ui import (
     transitions,
 )
 from elite_access.ui.polling import _PollLoopState
+from elite_access.ui.ground_polling import GroundPollingMixin
 from native.data_flow import KNOWN_DATA_FLOW_POOLS_BY_BUILD
 from native.scaleform.models import HudTelemetrySnapshot, UIFocusSnapshot
 from native.ui_root import (
@@ -160,6 +161,9 @@ def _make_request_harness(
             self._docking_req_event = threading.Event()
             self._combat_req_event = threading.Event()
             self._survival_req_event = threading.Event()
+            self._galaxy_map_req_event = threading.Event()
+            self._nav_list_req_event = threading.Event()
+            self._system_map_req_event = threading.Event()
 
         def _has_active_ui_locked(self) -> bool:
             return self._active_ui
@@ -168,7 +172,7 @@ def _make_request_harness(
 
 
 def _make_monitor_harness(*, last_status=None, last_ship=None):
-    class _Harness(monitor_polling.MonitorPollingMixin):
+    class _Harness(monitor_polling.MonitorPollingMixin, GroundPollingMixin):
         IDLE_POLL_SECONDS = 0.22
         COMPASS_POLL_SECONDS = 0.05
 
@@ -176,6 +180,7 @@ def _make_monitor_harness(*, last_status=None, last_ship=None):
             self._lock = threading.Lock()
             self._context = CONTEXT
             self._input_gate = None
+            self._ground_callbacks = {}
             self._wake = threading.Event()
             self._cockpit_ui_absent_confirmed = True
             self._last_native_status = last_status
@@ -206,7 +211,6 @@ def _make_monitor_harness(*, last_status=None, last_ship=None):
             self._combat_read_seq = 0
             self._last_survival_snapshot = None
             self._last_survival_ns = 0
-            self._survival_read_seq = 0
 
         def has_active_ui_context(self) -> bool:
             return False

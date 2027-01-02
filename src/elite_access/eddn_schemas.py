@@ -17,7 +17,8 @@ from typing import Any
 
 EDDN_GATEWAY_URL = 'https://eddn.edcd.io:4430/upload/'
 EDDN_SOFTWARE_NAME = 'EliteDangerousAccess'
-EDDN_SOFTWARE_VERSION = '1.0.0-beta.1'
+# EDDN asks for a new version whenever what we send changes. 'fork' keeps it apart from upstream's.
+EDDN_SOFTWARE_VERSION = '1.0.0-beta.5+fork.1'
 
 SCHEMA_JOURNAL_V1 = 'https://eddn.edcd.io/schemas/journal/1'
 SCHEMA_COMMODITY_V3 = 'https://eddn.edcd.io/schemas/commodity/3'
@@ -165,27 +166,24 @@ def sanitize_journal_message(
             cleaned_factions.append(fac_clean)
         msg['Factions'] = cleaned_factions
 
-    # Inject required system context if omitted by Docked / Scan / SAASignalsFound
-    if not (isinstance(msg.get('StarSystem'), str) and msg['StarSystem'].strip()):
-        if isinstance(star_system, str) and star_system.strip():
-            msg['StarSystem'] = star_system.strip()
-        else:
+    # Docked, Scan and SAASignalsFound lack a part of the place. Fill it in from where the ship is, but only
+    # when the parts they do have name the same system. EDDN requires this check.
+    name, spos, addr = msg.get('StarSystem'), msg.get('StarPos'), msg.get('SystemAddress')
+    has_name = isinstance(name, str) and bool(name.strip())
+    has_pos = is_finite_star_pos(spos)
+    has_addr = isinstance(addr, int) and not isinstance(addr, bool)
+    if not (has_name and has_pos and has_addr):
+        if star_system is None or star_pos is None or system_address is None:
             return None
-    if not is_finite_star_pos(msg.get('StarPos')):
-        if is_finite_star_pos(star_pos):
-            assert star_pos is not None
-            msg['StarPos'] = [float(c) for c in star_pos]
-        else:
+        if (has_name and name.strip() != star_system) or (has_addr and addr != system_address):
             return None
-    else:
-        msg['StarPos'] = [float(c) for c in msg['StarPos']]
-
-    sys_addr = msg.get('SystemAddress')
-    if isinstance(sys_addr, bool) or not isinstance(sys_addr, int):
-        if isinstance(system_address, int) and not isinstance(system_address, bool):
+        if not has_name:
+            msg['StarSystem'] = star_system
+        if not has_pos:
+            msg['StarPos'] = star_pos
+        if not has_addr:
             msg['SystemAddress'] = system_address
-        else:
-            return None
+    msg['StarPos'] = [float(c) for c in msg['StarPos']]
 
     if isinstance(horizons, bool):
         msg['horizons'] = horizons

@@ -38,7 +38,7 @@ class JoinTests(unittest.TestCase):
 class FullProbeTests(JoinTests):
  def test_same_probe_sequence_end_and_fail_closed(self):
   from native.test_registered_ui_probe import RegisteredProbeTests
-  from native.test_ui_scheduler_registry_probe import Session
+  from native.test_ui_scheduler_registry import Session
   for bad in (None,'exception','packet','identity','chain'):
    with self.subTest(bad=bad):
     session=Session();seen=[]; _io,fixture=self.fixture(); d=fixture['details']

@@ -9,7 +9,7 @@ from native import registered_ui_probe as probe
 from native import test_registered_ui_probe as fixtures
 from native.abc_input_instructions import decode_input_instructions
 from native.focus_manager_domain import VT
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 
 def slot(kind=14, index=3, *, container=0x20000, namespace=0x40000, file=0x70000):

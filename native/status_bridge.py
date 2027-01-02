@@ -228,6 +228,11 @@ def resolve_status_manager_offsets(
     return None
 
 
+def _is_filled(raw: bytes, at: int, offsets: StatusManagerFieldOffsets) -> bool:
+    """Whether the game has filled this StatusManager. In a ship, in an SRV and on foot at least one flag is always set."""
+    return any(raw[at + offsets.flags_base:at + offsets.flags_base + _CORE_STATUS_FIELD_SIZES['flags_base']])
+
+
 @dataclass(frozen=True)
 class LiveStatusSnapshot:
     flags: int
@@ -395,17 +400,22 @@ class NativeStatusBridge:
         expected_vt = mb + profile.vtable_rva
         status_mgr = slab_base + profile.slab_instance_offset
         try:
-            vt_raw = session.read(status_mgr, 8, mb + profile.pool_slab_rva, slab_base, 0x200)
+            first = session.read(
+                status_mgr, offsets.read_size, mb + profile.pool_slab_rva, slab_base,
+                profile.slab_instance_offset + offsets.read_size + 0x1B0,
+            )
         except PacketAnchorChanged:
             if _packet_invalidated(session):
                 raise
             return None
         except (NativeReadError, ValueError):
             return None
-        if struct.unpack('<Q', vt_raw)[0] != expected_vt:
+        first_fits = len(first) >= 8 and struct.unpack_from('<Q', first, 0)[0] == expected_vt
+        if not (first_fits and _is_filled(first, 0, offsets)):
             # After star-system transitions or cockpit recreation, Cobra's slab allocator
             # can place the new StatusManager instance past slot 0 (e.g. +0x6a8).
-            # Scan the slab (<= 64KB in one fast read) to re-lock automatically.
+            # While the drive charges, the game also holds a second, empty one, often in slot 0.
+            # Scan the slab (<= 64KB in one fast read) and take the filled one.
             slab_size = 0x8000
             try:
                 hdr = session.read(slab_base, 0x50, mb + profile.pool_slab_rva, slab_base, 0x200)
@@ -426,15 +436,14 @@ class NativeStatusBridge:
                 return None
             except (NativeReadError, ValueError):
                 return None
-            found_addr = 0
             limit = len(slab_buf) - offsets.read_size
-            for off in range(profile.slab_instance_offset, max(profile.slab_instance_offset, limit + 1), 8):
-                if struct.unpack_from('<Q', slab_buf, off)[0] == expected_vt:
-                    found_addr = slab_base + off
-                    break
-            if not found_addr:
+            copies = [
+                off for off in range(profile.slab_instance_offset, max(profile.slab_instance_offset, limit + 1), 8)
+                if struct.unpack_from('<Q', slab_buf, off)[0] == expected_vt
+            ]
+            if not copies:
                 return None
-            status_mgr = found_addr
+            status_mgr = slab_base + next((off for off in copies if _is_filled(slab_buf, off, offsets)), copies[0])
 
         self._cached_ident = ident
         self._slab_base = slab_base
@@ -464,6 +473,8 @@ class NativeStatusBridge:
         if len(raw) < offsets.min_read_size or struct.unpack_from('<Q', raw, 0)[0] != mb + profile.vtable_rva:
             self.invalidate()
             return None
+        if not _is_filled(raw, 0, offsets):
+            self.invalidate()  # look again next time, because another one may be filled by then
 
         fb = raw[offsets.flags_base:offsets.flags_base + 56]
         flags = 0

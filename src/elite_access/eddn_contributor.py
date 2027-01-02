@@ -69,6 +69,11 @@ _MAX_DEDUP_CACHE = 128
 _UPLOAD_TIMEOUT_S = 10.0
 _BACKOFF_BASE_S = 30.0
 _BACKOFF_MAX_S = 300.0
+_MAX_NOTES = 64
+_MAX_REPLY_CHARS = 300
+_STATION_FILE_EVENTS = frozenset({'Market', 'Outfitting', 'Shipyard'})
+# The only events that say where the ship is. CarrierLocation, StartJump and FSDTarget name other systems.
+_PLACE_EVENTS = frozenset({'Location', 'FSDJump', 'CarrierJump'})
 
 UploadTransport = Callable[[str, bytes, dict[str, str], float], int]
 
@@ -142,6 +147,7 @@ class EddnContributor:
         self._dropped_count = 0
         self._last_error: str | None = None
         self._last_sent_at: str | None = None
+        self._notes: deque[dict[str, Any]] = deque(maxlen=_MAX_NOTES)
 
         if self._enabled:
             if self._journal_dir is not None:
@@ -226,11 +232,9 @@ class EddnContributor:
                     self._gameversion = gv.strip()
                 gb = payload.get('build')
                 if isinstance(gb, str) and gb.strip():
-                    self._gamebuild = gb.strip()
-                if isinstance(payload.get('Odyssey'), bool):
-                    self._odyssey = payload['Odyssey']
-                if isinstance(payload.get('Horizons'), bool):
-                    self._horizons = payload['Horizons']
+                    self._gamebuild = gb  # EDDN wants it unchanged, with its trailing space
+                # Odyssey means something else here than in LoadGame, so EDDN does not want it from here.
+                # A long session goes on in a second file without a LoadGame, so the known flags stay.
             elif ev == 'Commander':
                 ident = payload.get('FID') or payload.get('Name')
                 hashed = anonymize_uploader_id(ident)
@@ -246,25 +250,21 @@ class EddnContributor:
                     self._gameversion = gv.strip()
                 gb = payload.get('build')
                 if isinstance(gb, str) and gb.strip():
-                    self._gamebuild = gb.strip()
-                if isinstance(payload.get('Horizons'), bool):
-                    self._horizons = payload['Horizons']
-                if isinstance(payload.get('Odyssey'), bool):
-                    self._odyssey = payload['Odyssey']
+                    self._gamebuild = gb
+                horizons, odyssey = payload.get('Horizons'), payload.get('Odyssey')
+                self._horizons = horizons if isinstance(horizons, bool) else None
+                self._odyssey = odyssey if isinstance(odyssey, bool) else None
                 gm = payload.get('GameMode')
                 self._game_mode = gm.strip() if isinstance(gm, str) and gm.strip() else None
             elif ev == 'Shutdown':
                 self._game_mode = None
 
-            sys_name = payload.get('StarSystem')
-            if isinstance(sys_name, str) and sys_name.strip():
-                self._star_system = sys_name.strip()
-            spos = payload.get('StarPos')
-            if is_finite_star_pos(spos):
-                self._star_pos = [float(c) for c in spos]
-            saddr = payload.get('SystemAddress')
-            if isinstance(saddr, int) and not isinstance(saddr, bool):
-                self._system_address = saddr
+            if ev in _PLACE_EVENTS:
+                # Name, position and address change together, so that they never mix two systems.
+                name, spos, saddr = (payload.get(key) for key in ('StarSystem', 'StarPos', 'SystemAddress'))
+                self._star_system = name.strip() if isinstance(name, str) and name.strip() else None
+                self._star_pos = [float(c) for c in spos] if is_finite_star_pos(spos) else None
+                self._system_address = saddr if isinstance(saddr, int) and not isinstance(saddr, bool) else None
 
     def on_journal_event(self, payload: Mapping[str, Any] | None) -> bool:
         """Observe a live Journal event; returns True if an EDDN payload was enqueued."""
@@ -323,6 +323,9 @@ class EddnContributor:
                 message = sanitize_shipyard_message(raw_ship, horizons=horizons, odyssey=odyssey)
 
         if schema_ref is None or message is None:
+            if ev_name in ALLOWED_JOURNAL_EVENTS or ev_name in _STATION_FILE_EVENTS:
+                with self._lock:
+                    self._notes.append({'event': ev_name, 'result': 'skipped'})
             return False
 
         header: dict[str, Any] = {
@@ -330,9 +333,8 @@ class EddnContributor:
             'softwareName': self._software_name,
             'softwareVersion': self._software_version,
             'gameversion': gameversion,
+            'gamebuild': gamebuild,
         }
-        if gamebuild:
-            header['gamebuild'] = gamebuild
 
         envelope: dict[str, Any] = {
             '$schemaRef': schema_ref,
@@ -373,7 +375,26 @@ class EddnContributor:
                 return True
             except queue.Full:
                 self._dropped_count += 1
+                self._note_locked(envelope, 'dropped')
                 return False
+
+    def _note_locked(self, envelope: Mapping[str, Any], result: str, detail: str = '') -> None:
+        message = envelope['message']
+        schema = envelope['$schemaRef'].partition('/schemas/')[2]
+        self._notes.append({
+            'schema': schema,
+            'event': message.get('event') or schema.partition('/')[0],
+            'system': message.get('StarSystem') or message.get('systemName'),
+            'result': result,
+            **({'detail': detail} if detail else {}),
+        })
+
+    def drain_notes(self) -> list[dict[str, Any]]:
+        """Return what became of each message since the last call, for the session log."""
+        with self._lock:
+            notes = list(self._notes)
+            self._notes.clear()
+        return notes
 
     def _ensure_thread_locked(self) -> None:
         if self._closed or not self._enabled:
@@ -391,9 +412,12 @@ class EddnContributor:
     def _drain_queue_locked(self) -> None:
         while True:
             try:
-                self._queue.get_nowait()
+                envelope = self._queue.get_nowait()
             except queue.Empty:
                 break
+            if envelope is not None:
+                self._dropped_count += 1
+                self._note_locked(envelope, 'dropped')
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -410,6 +434,7 @@ class EddnContributor:
                     now = self._clock()
                     if now < self._backoff_until:
                         self._dropped_count += 1
+                        self._note_locked(item, 'dropped')
                     else:
                         self._in_flight += 1
                         should_send = True
@@ -440,18 +465,25 @@ class EddnContributor:
                     self._backoff_until = 0.0
                     self._last_error = None
                     self._last_sent_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    self._note_locked(envelope, 'sent')
             else:
-                self._record_failure(f'http_{status_code}', backoff=(status_code == 429 or status_code >= 500))
+                self._record_failure(envelope, f'http_{status_code}', backoff=(status_code == 429 or status_code >= 500))
         except urllib.error.HTTPError as exc:
             code = getattr(exc, 'code', 0)
-            self._record_failure(f'http_{code}', backoff=(code == 429 or code >= 500))
+            try:
+                # EDDN says in its reply which rule a message broke.
+                detail = exc.read(_MAX_REPLY_CHARS).decode('utf-8', 'replace')
+            except Exception:
+                detail = ''
+            self._record_failure(envelope, f'http_{code}', backoff=(code == 429 or code >= 500), detail=detail)
         except Exception as exc:
-            self._record_failure(type(exc).__name__, backoff=True)
+            self._record_failure(envelope, type(exc).__name__, backoff=True)
 
-    def _record_failure(self, err: str, *, backoff: bool) -> None:
+    def _record_failure(self, envelope: Mapping[str, Any], err: str, *, backoff: bool, detail: str = '') -> None:
         with self._lock:
             self._failed_count += 1
             self._last_error = err
+            self._note_locked(envelope, err, detail)
             if backoff:
                 self._consecutive_failures += 1
                 delay = min(_BACKOFF_MAX_S, _BACKOFF_BASE_S * (2 ** min(self._consecutive_failures - 1, 4)))

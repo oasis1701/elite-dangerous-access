@@ -231,6 +231,17 @@ class NewCommanderRootRegistrationTests(unittest.TestCase):
         self.assertIsNotNone(chosen_dlg)
         self.assertEqual(chosen_dlg[1], 'DialogBoxApp')
 
+        # While docked the game draws its questions in a screen of their own, over the station menu (seen on 2026-12-30).
+        chosen_docked = _run_select(
+            rows2,
+            {
+                res1: {'cls': 'Elite4CockpitServicesPanelApp', 'open': True},
+                res2: {'cls': 'StationDialogBoxApp', 'open': True},
+            },
+            gui_focus=5,
+        )
+        self.assertEqual(chosen_docked[1:3], ('StationDialogBoxApp', 'dialog'))
+
         # 3. NewCommanderScreen2App in secondary_rows (target_mask_set=False) is STILL discovered!
         rows3 = [{'resource': hex(res1), 'node': hex(0x50000), 'target_mask_set': False}]
         chosen_sec = _run_select(rows3, {res1: {'cls': 'NewCommanderScreen2App', 'open': True}}, gui_focus=None)
@@ -494,6 +505,13 @@ class TextInputAndWizardExtractorTests(unittest.TestCase):
             self.assertIn('CMDR Tester, Sidewinder', spoken)
 
     def test_dialog_box_app_reads_body_and_tracks_focused_dialog_button_without_repeating_body(self):
+        for root_class in ('DialogBoxApp', 'StationDialogBoxApp'):
+            with self.subTest(root_class=root_class):
+                self._check_dialog(root_class)
+
+    def _check_dialog(self, root_class):
+        label_name = 'labelField' if root_class == 'DialogBoxApp' else 'text'  # the buttons name their label differently
+        # As in the game on 2026-12-28: a nameless container holds the buttons, and _current stays 0 when the focus moves.
         game = {'pid': 10, 'creation': 1, 'path': 'C:/synthetic/Game.exe'}
         session = _StubSession(game)
         nodes = {
@@ -504,17 +522,19 @@ class TextInputAndWizardExtractorTests(unittest.TestCase):
             0x23: _n(0x23, 'dialogButtonList'),
             0x24: _n(0x24, '_content'),
             0x25: _n(0x25, 'btnCancel'),
-            0x26: _n(0x26, 'labelField', kind='text'),
+            0x26: _n(0x26, label_name, kind='text'),
             0x27: _n(0x27, 'btnOK'),
-            0x28: _n(0x28, 'labelField', kind='text'),
+            0x28: _n(0x28, label_name, kind='text'),
+            0x29: _n(0x29),
         }
         ih_obj = {'as3': 0x99000, 'traits': 0x99, 'owner_slot': 0x23, 'class': 'ListLinearFocusInputHandler', 'values': {}}
         objs = {
-            0x10: _o(0x10, 'DialogBoxApp', values={'isOpen': True, 'isClosing': False}),
+            0x10: _o(0x10, root_class, values={'isOpen': True, 'isClosing': False}),
             0x20: _o(0x20, 'components::DialogBox'),
             0x23: _o(0x23, 'components::DialogButtonList', values={'_current': 0}),
             0x25: _o(0x25, 'components::DialogButton'),
             0x27: _o(0x27, 'components::DialogButton'),
+            0x29: _o(0x29, 'core.components::UIComponentContainer'),
         }
         refs = {
             (objs[0x10]['as3'], '_dialogBox'): objs[0x20],
@@ -528,7 +548,8 @@ class TextInputAndWizardExtractorTests(unittest.TestCase):
                 0x10: [nodes[0x20]],
                 0x20: [nodes[0x21], nodes[0x22], nodes[0x23]],
                 0x23: [nodes[0x24]],
-                0x24: [nodes[0x25], nodes[0x27]],
+                0x24: [nodes[0x29]],
+                0x29: [nodes[0x25], nodes[0x27]],
                 0x25: [nodes[0x26]],
                 0x27: [nodes[0x28]],
             },
@@ -540,14 +561,14 @@ class TextInputAndWizardExtractorTests(unittest.TestCase):
             },
             refs_map=refs,
         )
-        chosen = (0, 'DialogBoxApp', 'dialog', '대화상자', g, {'root': '0x10'}, objs[0x10])
+        chosen = (0, root_class, 'dialog', '대화상자', g, {'root': '0x10'}, objs[0x10])
         with use_language('ko'), \
              patch('native.scaleform.focus._select_active_root', return_value=chosen):
             snap_cancel = read_active_ui_focus(session, game=game, gui_focus=None)
             self.assertIsNotNone(snap_cancel)
             self.assertEqual(snap_cancel.popup_label, 'Clear save')
             self.assertEqual(snap_cancel.texts, ('Cancel',))
-            self.assertEqual(snap_cancel.focused_index, 0)
+            self.assertEqual(snap_cancel.control_name, 'dialog_button_0')
             self.assertIn('Are you sure you want to delete', snap_cancel.description)
             first_speech = format_ui_focus(snap_cancel)
             self.assertIn('Clear save', first_speech)
@@ -556,17 +577,19 @@ class TextInputAndWizardExtractorTests(unittest.TestCase):
 
             # Moving focus to OK switches button cleanly WITHOUT repeating the long dialog body!
             refs[(ih_obj['as3'], '_focusedItem')] = objs[0x27]
-            objs[0x23]['values']['_current'] = 1
             snap_ok = read_active_ui_focus(session, game=game, gui_focus=None)
             self.assertIsNotNone(snap_ok)
             self.assertEqual(snap_ok.texts, ('OK',))
-            self.assertEqual(snap_ok.focused_index, 1)
-            move_speech = format_ui_focus(snap_ok, prev_obs=snap_cancel)
-            self.assertIn('OK', move_speech)
-            self.assertNotIn('Are you sure you want to delete', move_speech)
+            self.assertEqual(format_ui_focus(snap_ok, prev_obs=snap_cancel), 'OK')
             # Repeat (full=True) still reads the entire warning body!
             repeat_speech = format_ui_focus(snap_ok, prev_obs=snap_cancel, full=True)
             self.assertIn('Are you sure you want to delete', repeat_speech)
+
+            # A question that has just opened: the handler names no button yet, but the game draws one with the focus.
+            del refs[(ih_obj['as3'], '_focusedItem')]
+            for focused, label in ((0x25, 'Cancel'), (0x27, 'OK')):
+                with patch('native.scaleform.focus.frame_label', side_effect=lambda _g, n: 'focus' if n['address'] == focused else 'idle'):
+                    self.assertEqual(read_active_ui_focus(session, game=game, gui_focus=None).texts, (label,))
 
     def test_try_select_active_root_fast_invalidates_on_target_mask_swap_with_same_count(self):
         import struct

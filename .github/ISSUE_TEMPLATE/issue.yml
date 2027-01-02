@@ -1,138 +1,40 @@
-name: Issue Report (Player, QA & Engineering)
-description: Unified evidence-based template for players, contributors, and QA bots
-title: "[Area] "
+name: Report a problem
+description: Something the mod says wrongly, does not say, or does wrongly
+labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Write sections 1-3 in plain player language first (what is heard in NVDA/audio or blocked during play), avoiding internal class/file names until sections 4-5 or Evidence. Write `N/A` when a section does not apply instead of padding.
-        CLI or automated submissions (`gh issue create`, API, QA bots) must mirror the same 5 numbered headings (`## 1.`-`## 5.`), `## Evidence & Metadata`, `## Acceptance Criteria`, `[Area]` title prefix, and `severity:*` / `area:*` labels.
+        Short answers in your own words are fine. For an idea or a question, open a blank issue instead.
+        Everything here is public, so remove your Windows user name from anything you paste.
 
-  - type: dropdown
-    id: issue_type
+  - type: textarea
+    id: did
     attributes:
-      label: Issue Type
-      options:
-        - Player Bug or Accessibility Gap
-        - New Player Capability
-        - QA Defect (Live or Code QA)
-        - Maintainability or Hardening
-    validations:
-      required: true
-
-  - type: dropdown
-    id: severity
-    attributes:
-      label: Severity
-      options:
-        - severity:block
-        - severity:must
-        - severity:follow-up
-    validations:
-      required: true
-
-  - type: dropdown
-    id: area
-    attributes:
-      label: Area
-      options:
-        - area:launcher
-        - area:menus
-        - area:cockpit-panels
-        - area:dashboard
-        - area:station
-        - area:flight
-        - area:docking
-        - area:combat
-        - area:controls
-        - area:accessibility
-        - area:i18n
-        - area:latency
-        - area:architecture
-        - area:security
-        - area:tests
-        - area:docs
+      label: What did you do?
+      description: Say where you were in the game and which keys you pressed.
     validations:
       required: true
 
   - type: textarea
-    id: q1_player_difficulty
+    id: heard
     attributes:
-      label: "1. What player difficulty does this reflect?"
-      description: >
-        State the concrete in-game situation, key pressed, and verbatim NVDA/audio output (or silence).
-        For internal-only issues, name which player workflow is put at risk.
-      placeholder: |
-        - Situation: Equipping a stored module in Outfitting -> Select slot
-        - Observed: Every slot reads the incoming module preview instead of the currently installed module, so empty, occupied, and incompatible slots sound identical.
+      label: What did you hear?
+      description: Write the words as closely as you remember them, or say that it was silent.
     validations:
       required: true
 
   - type: textarea
-    id: q2_player_benefit
+    id: expected
     attributes:
-      label: "2. What concrete benefit will the player get once resolved?"
-      description: >
-        Write an observable Before -> After comparison in player language. Avoid vague phrases like "better UX".
-      placeholder: |
-        - Before: All slots sound like the incoming module preview.
-        - After: Empty slots announce "Empty, Install here", occupied slots announce "Current <module>, Replace", and incompatible slots announce the installed module + "Incompatible".
+      label: What did you expect to hear?
     validations:
-      required: true
+      required: false
 
-  - type: textarea
-    id: q3_player_capability
+  - type: input
+    id: version
     attributes:
-      label: "3. What will the player be able to do (or do reliably) once resolved?"
-      description: >
-        Name the concrete task or decision unlocked or stabilized. Write "Restores existing workflow" or "N/A (internal only)" if no new action is added.
-      placeholder: "Install or swap stored modules independently without risking accidental replacement of shields or fuel scoops."
+      label: Which version of the mod do you have?
+      description: The day you last updated it is enough. If you don't know, leave this empty.
     validations:
-      required: true
-
-  - type: textarea
-    id: q4_dev_benefit
-    attributes:
-      label: "4. What benefit does resolving this give developers and reviewers?"
-      description: >
-        Name a concrete engineering gain (e.g. removes silent crash, isolates a module, adds deterministic offline fixture, removes ad-hoc workaround), or write "N/A — player-facing only".
-      placeholder: "Replaces fragile TextField scraping with direct AS3 slot fields and adds KO/EN offline regression tests."
-    validations:
-      required: true
-
-  - type: textarea
-    id: q5_robustness
-    attributes:
-      label: "5. How does resolving this improve maintainability and robustness?"
-      description: >
-        Specify the exact failure mode, race condition, coupling, or patch fragility removed—never just "Yes".
-      placeholder: "Eliminates stale itemDetails leaks across frames and keeps slot state fail-closed against verified AS3 fields."
-    validations:
-      required: true
-
-  - type: textarea
-    id: evidence
-    attributes:
-      label: "Evidence & Metadata"
-      description: >
-        Provide repro steps, verbatim utterances, TC IDs (if QA), game build SHA-256 / commit hash, latency/diagnostics, or code locations without PII or raw dumps.
-      placeholder: |
-        - Commit / Game Build SHA-256:
-        - TC IDs (optional):
-        - Reproduction Steps:
-          1.
-        - Verbatim Utterances / Code Locations:
-    validations:
-      required: true
-
-  - type: textarea
-    id: acceptance
-    attributes:
-      label: "Acceptance Criteria"
-      value: |
-        - [ ] Observable Before -> After player outcome is verified by offline regression tests in both `ELITE_ACCESS_LANG=ko` and `en`.
-        - [ ] Scope stays narrow (one root cause / one reviewable PR).
-        - [ ] PR references this issue with `Refs #<issue>` (or `Fixes #<issue>` when authorized).
-        - [ ] Live gameplay / NVDA retest status is stated honestly (completed or pending).
-    validations:
-      required: true
+      required: false

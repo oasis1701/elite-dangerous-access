@@ -455,12 +455,9 @@ class MapUIRootView:
     selected_body_name: str = ''
     route_jumps: int | None = None
     route_destination: str = ''
-    political_summary: str = ''
-    astronomical_summary: str = ''
     market_count: int = 0
     stored_ships_count: int = 0
     missions_count: int = 0
-    powerplay_summary: str = ''
 
 
 @dataclass(frozen=True)

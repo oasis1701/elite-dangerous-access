@@ -23,6 +23,11 @@ from native.ui_button_ownership import BUTTON_GROUP_VTABLE_RVA
 from native.ui_scheduler_registry import REGISTRY_RVA as _SCHEDULER_REGISTRY_RVA
 
 
+def gauges_fit(root: dict, in_srv: bool) -> bool:
+    """Whether these gauges are the pilot's. The ship keeps its own while its SRV is out. They stay loaded, are hidden and stand still."""
+    return not in_srv or root.get('own_visible') is not False
+
+
 def _batch_fields(
     graph: DiscoveryPacket,
     item: dict,

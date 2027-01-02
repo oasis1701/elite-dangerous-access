@@ -155,6 +155,25 @@ class NativeReadSessionCloseTests(unittest.TestCase):
                 self.assertEqual('--metrics' in launched_cmd, metrics_enabled)
 
 
+class CollectorStartErrorTests(unittest.TestCase):
+    def test_a_game_that_runs_as_administrator_is_told_apart_from_other_failures(self):
+        """The provider speaks its advice about administrator rights only for this reason."""
+        for reason, code, expected in (
+            ('open_process_failed', 5, 'open_process_failed'), ('open_process_failed', 87, 'collector_identity_mismatch'),
+            ('image_sha256_mismatch', 0, 'collector_identity_mismatch'),
+        ):
+            with self.subTest(reason=reason, code=code):
+                row = json.dumps({'schema': 1, 'source': 'native', 'kind': 'native_error', 'payload': {'reason': reason, 'win32_error': code}}) + '\n'
+                child = SimpleNamespace(pid=777, stdin=io.StringIO(), stdout=io.StringIO(row),
+                                        poll=Mock(return_value=0), wait=Mock(return_value=0), terminate=Mock())
+                session = NativeReadSession(Path(__file__), {'pid': 42, 'path': 'x', 'creation': 1}, 'a' * 64, output=None, timeout=1)
+                with patch.object(native_client, 'same_process', return_value=True), \
+                     patch.object(native_client, 'process_identity', return_value={'pid': 777, 'creation': 9}), \
+                     patch.object(native_client.subprocess, 'Popen', return_value=child), \
+                     self.assertRaisesRegex(NativeReadError, expected):
+                    session.__enter__()
+
+
 @unittest.skipUnless(os.name == 'nt' and BINARY.is_file(), 'build the Windows native collector first')
 class NativeReadSessionIntegrationTests(unittest.TestCase):
     def setUp(self):

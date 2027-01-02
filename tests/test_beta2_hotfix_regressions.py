@@ -34,6 +34,7 @@ from native.ui_button_ownership import (
     COMPONENT_VTABLE_RVAS,
     MANAGER_VTABLE_RVA,
 )
+from reader_calls import read
 
 CONTEXT = ProductContext(
     pid=4242,
@@ -559,7 +560,6 @@ class Beta2HotfixRegressionTests(unittest.TestCase):
             with self.subTest(lang=lang), use_language(lang):
                 txt = format_route_readiness(
                     system_name='Matet',
-                    destination='Sharur',
                     fuel_main=2.0,
                     fuel_capacity=4.0,
                     supercruise=False,
@@ -577,7 +577,9 @@ class Beta2HotfixRegressionTests(unittest.TestCase):
                     self.assertIn(token, txt)
 
     def test_enhanced_context_and_hotkey_suspend_compass_align_during_sca(self) -> None:
-        class _CtxHarness(EnhancedBeaconSyncMixin):
+        from elite_access.runtime.glide_start import GlideStartMixin
+
+        class _CtxHarness(EnhancedBeaconSyncMixin, GlideStartMixin):
             _owner_thread_id = threading.get_ident()
             dashboard_gate = None
             controller = None
@@ -646,7 +648,7 @@ class Beta2HotfixRegressionTests(unittest.TestCase):
                 return None
 
             def _recent_destination_name(self):
-                return None
+                return 'Otegine'
 
             def _latest_ship_state_snapshot(self):
                 return None
@@ -654,12 +656,15 @@ class Beta2HotfixRegressionTests(unittest.TestCase):
             def record(self, *_a, **_k) -> None:
                 pass
 
-            def deliver(self, _msgs) -> None:
-                pass
+            def deliver(self, msgs) -> None:
+                spoken.extend(m.text for m in msgs)
 
+        spoken: list[str] = []
         hk = _HkHarness()
         hk._handle_compass_beacon_toggle()
         self.assertTrue(hk.compass_align.suspended)
+        self.assertEqual(len(spoken), 1)
+        self.assertNotIn('Otegine', spoken[0])  # Left Alt + D names the destination.
 
     def test_text_input_survives_builtin_sibling_class_lookup_error(self) -> None:
         from unittest.mock import patch
@@ -678,17 +683,13 @@ class Beta2HotfixRegressionTests(unittest.TestCase):
             patch.object(ti, '_cached_class_name', side_effect=_boom),
             patch.object(ti, '_read_node_first_text', return_value='Ship Name'),
             patch.object(ti, '_read_fields_fast', return_value={}),
-            patch.object(ti, '_read_text_ref', return_value=None),
-            patch.object(ti, '_read_ref_or_child_text', return_value=None),
             patch.object(ti, '_read_string_field_fast', return_value=None),
             patch.object(ti, '_read_reference_fast', return_value=None),
             patch.object(ti, '_read_field_fast', return_value=None),
         ):
-            texts, _desc, _val, _editing = ti._extract_text_input_context(
-                graph, node, None, 'core.components::InputField', ((parent, 'Container'),), None,
-                root_class='NewCommanderScreenApp',
-            )
-        self.assertTrue(any('Ship Name' in t for t in texts))
+            reading = read(ti.text_input, graph, node, 'core.components::InputField', ((parent, 'Container'),),
+                           root_class='NewCommanderScreenApp')
+        self.assertTrue(any('Ship Name' in t for t in reading.texts))
 
 
 if __name__ == '__main__':

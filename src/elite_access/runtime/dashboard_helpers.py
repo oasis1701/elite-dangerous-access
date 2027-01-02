@@ -38,6 +38,7 @@ _AVATAR_EDITOR_ROOT_CLASSES = frozenset({
     'CommanderCreatorApp',
     'HumanoidEditorApp',
 })
+KNOWN_BODY_EVENTS = ('FSDJump', 'CarrierJump', 'Location', 'Scan', 'FSSAllBodiesFound')  # for ObjectTrackingMixin._note_known_bodies
 _COCKPIT_VEHICLES = ('ship', 'srv', 'fighter')
 _IN_GAME_VEHICLES = ('ship', 'srv', 'fighter', 'on_foot')
 _NON_BRIDGEABLE_STATUS_INVALIDATION_REASONS = frozenset({
@@ -436,19 +437,6 @@ class DashboardHelpersMixin:
             return pick(pair[0], pair[1])
         return pick('안전 보호 구간', 'safety guard zone')
 
-    def _check_odyssey_on_foot_warning(self, vehicle_ctx: str) -> None:
-        """Speak an immediate one-shot warning whenever the player is on foot in Odyssey."""
-        if vehicle_ctx == 'on_foot':
-            if not self._on_foot_warning_spoken:
-                self._on_foot_warning_spoken = True
-                self.record('system', 'odyssey_on_foot_detected', {'vehicle_context': vehicle_ctx})
-                self.notice(pick(
-                    '현재 Odyssey 도보 상태입니다. 우주선 플레이를 원하시면 게임을 종료하고 Frontier 런처 VERSIONS에서 Elite Dangerous: Horizons를 선택해 실행하세요.',
-                    'You are currently on foot in Odyssey. For ship gameplay, exit the game and select Elite Dangerous: Horizons in the Frontier launcher VERSIONS menu.',
-                ))
-        elif vehicle_ctx in ('ship', 'srv', 'fighter'):
-            self._on_foot_warning_spoken = False
-
     def _build_dashboard_sync_key(
         self,
         *,
@@ -553,7 +541,7 @@ class DashboardHelpersMixin:
             fuel_cap: float | None = None
             with logs[0].open('r', encoding='utf-8', errors='replace') as fh:
                 for line in fh:
-                    if '"Loadout"' not in line and '"LoadGame"' not in line:
+                    if not any(f'"{k}"' in line for k in ('Loadout', 'LoadGame', *KNOWN_BODY_EVENTS)):
                         continue
                     try:
                         ev = json.loads(line)
@@ -562,6 +550,9 @@ class DashboardHelpersMixin:
                     if not isinstance(ev, dict):
                         continue
                     kind = ev.get('event')
+                    note_bodies = getattr(self, '_note_known_bodies', None)
+                    if callable(note_bodies):
+                        note_bodies(kind, ev)
                     if kind in ('Loadout', 'LoadGame'):
                         s = ev.get('Ship')
                         if isinstance(s, str) and s.strip():
@@ -621,6 +612,16 @@ class DashboardHelpersMixin:
     def _poll_dashboard(self):
         if self.dashboard is None or self.dashboard_gate is None or self.engine is None:
             return
+        self._offer_reader_hint(self._sync_line_reader())
+        sync_objects = getattr(self, '_sync_object_keys', None)
+        if callable(sync_objects):
+            sync_objects()
+        sync_walk = getattr(self, '_sync_walk_keys', None)
+        if callable(sync_walk):
+            sync_walk()
+        sync_search = getattr(self, '_sync_nav_search', None)
+        if callable(sync_search):
+            sync_search()
         self.state['dashboard_gate'] = self.dashboard_gate.status()
         while not self.stop.is_set() and not self.dashboard_gate.commands.empty():
             cmd = self.dashboard_gate.commands.get()

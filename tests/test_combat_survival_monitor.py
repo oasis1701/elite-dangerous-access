@@ -90,6 +90,7 @@ def _hud(
     target_shield_state: str | None = None,
     target_shield_pct: float | None = None,
     target_hull_text: str | None = None,
+    weapon_charge: float | None = None,
     target_info_lines=(),
     target_module_name: str | None = None,
     target_module_health=None,
@@ -102,6 +103,7 @@ def _hud(
         target_shield_pct=target_shield_pct,
         target_hull_text=target_hull_text,
         target_info_lines=list(target_info_lines),
+        weapon_charge=weapon_charge,
         target_module_name=target_module_name,
         target_module_health=target_module_health,
         legal_plate_text=legal_plate_text,
@@ -376,6 +378,15 @@ class CombatSurvivalMonitorTests(unittest.TestCase):
             [],
         )
 
+    def test_the_charge_of_the_weapons_is_said_where_it_is_known(self):
+        # 2027-01-01: three lasers ran empty in four seconds, and nothing had told the owner how little was left.
+        with use_language('en'):
+            say = lambda charge, **more: self.mon.format_combat_summary(None, _hud(weapon_charge=charge), fire_group=0, **more)
+            self.assertEqual(say(0.139), 'No target selected. Fire group 1, Weapons charge 14%')
+            self.assertEqual(say(0.0), 'No target selected. Fire group 1, Weapons charge 0%')
+            for silent in (say(None), say(0.5, supercruise=True)):
+                self.assertNotIn('charge', silent)
+
     def test_format_combat_summary_and_english_parity(self):
         hud = _hud(
             target_name='Anaconda',
@@ -395,7 +406,7 @@ class CombatSurvivalMonitorTests(unittest.TestCase):
             missile_locked=True,
         )
         ko_summary = self.mon.format_combat_summary(combat, hud)
-        self.assertIn('표적 Anaconda', ko_summary)
+        self.assertTrue(ko_summary.startswith('Anaconda, '), ko_summary)
         self.assertIn('1.8km', ko_summary)
         self.assertIn('WANTED', ko_summary)
         self.assertIn('보호막 42%', ko_summary)
@@ -409,7 +420,7 @@ class CombatSurvivalMonitorTests(unittest.TestCase):
 
         with use_language('en'):
             en_summary = self.mon.format_combat_summary(combat, hud)
-            self.assertIn('Target Anaconda', en_summary)
+            self.assertTrue(en_summary.startswith('Anaconda, '), en_summary)
             self.assertIn('Shields 42%', en_summary)
             self.assertIn('Hull 78%', en_summary)
             self.assertIn('Subsystem Power Plant 60%', en_summary)

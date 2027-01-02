@@ -107,7 +107,7 @@ class HorizonBeaconTests(unittest.TestCase):
             pan, gain, pitch = backend.calls[-1]
             self.assertLess(pan, -0.9)
             self.assertGreater(gain, 0.05)
-            self.assertLess(pitch, 0.96)
+            self.assertEqual(pitch, 1.0)  # the nose does not change the note
             self.assertTrue(beacon.status()['inverted'])
             self.assertEqual(backend.chimes, 0)
 
@@ -120,7 +120,7 @@ class HorizonBeaconTests(unittest.TestCase):
             self.assertTrue(beacon.status()['is_level'])
             self.assertEqual(backend.calls[-1][1], 0.0)
 
-            # 3. Hysteresis: slight 4.0 deg drift stays silent; 6.5 deg wakes tone again
+            # 3. Hysteresis: slight 4.0 deg drift stays level; an ordinary bank ends that but stays silent
             t_ns += 200_000_000
             beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=4.0, roll_deg=0.5), now_ns=t_ns)
             beacon.step_once(now_ns=t_ns)
@@ -132,8 +132,15 @@ class HorizonBeaconTests(unittest.TestCase):
             for _ in range(12):
                 beacon.step_once(now_ns=t_ns)
             self.assertFalse(beacon.status()['is_level'])
+            self.assertEqual(backend.calls[-1][1], 0.0)
+
+            # Upside down again, so the gates below have a tone to silence
+            t_ns += 200_000_000
+            beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=0.0, roll_deg=-150.0), now_ns=t_ns)
+            for _ in range(12):
+                beacon.step_once(now_ns=t_ns)
             self.assertGreater(backend.calls[-1][0], 0.2)
-            self.assertGreater(backend.calls[-1][1], 0.2)
+            self.assertGreater(backend.calls[-1][1], 0.05)
 
             # 4. Safety silence gates (panel open, landed, stale)
             beacon.update_context(gui_focus=1)
@@ -153,6 +160,103 @@ class HorizonBeaconTests(unittest.TestCase):
         finally:
             beacon.close()
         self.assertTrue(created[0].closed)
+
+    def _fly(self, steps, *, guiding: bool):
+        """Feed (roll, nose) steps and return, for each, whether the tone sounds and how many chimes played so far."""
+        beacon = HorizonAudioBeacon(backend_factory=_FakeHorizonBackend, lazy_init=False)
+        beacon._ensure_thread_locked = lambda: None
+        out = []
+        try:
+            beacon.set_enabled(True)
+            beacon.set_beacon_guiding(guiding)
+            for i, (roll, pitch) in enumerate(steps):
+                t_ns = 1_000_000_000 + i * 140_000_000
+                beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=pitch, roll_deg=roll), now_ns=t_ns)
+                for _ in range(30):
+                    beacon.step_once(now_ns=t_ns)
+                out.append((beacon._backend.calls[-1][1] > 0.0, beacon._backend.chimes))
+        finally:
+            beacon.close()
+        return out
+
+    def test_tone_needs_an_upside_down_ship_not_a_steep_nose_or_a_bank(self):
+        flown = self._fly([(0, -40), (60, -40), (90, 0), (96, 0), (85, 0), (79, 0), (-60, 30)], guiding=True)
+        self.assertEqual([tone for tone, _ in flown], [False, False, False, True, True, False, False])
+
+    def test_level_chime_when_flying_freely(self):
+        # A turn, level again, a small wobble, another turn, level again
+        flown = self._fly([(30, 10), (1, 1), (4, 0), (0, 0), (-25, 0), (0, 0)], guiding=False)
+        self.assertEqual([chimes for _, chimes in flown], [0, 1, 1, 1, 1, 2])
+
+    def test_level_chime_after_being_upside_down_flying_freely_plays_once(self):
+        flown = self._fly([(170, 0), (60, 0), (9, 0), (1, 0), (0, 0)], guiding=False)
+        self.assertEqual([chimes for _, chimes in flown], [0, 0, 0, 1, 1])
+
+    def test_beacon_guiding_leaves_only_the_chime_for_upright_again(self):
+        # Level flight stays silent. After upside down it plays once, even with the nose far down.
+        flown = self._fly([(30, 0), (0, 0), (170, -35), (60, -35), (9, -35), (0, -35), (20, 0), (0, 0)], guiding=True)
+        self.assertEqual([chimes for _, chimes in flown], [0, 0, 0, 0, 1, 1, 1, 1])
+
+    def test_a_missing_roll_does_not_count_as_level_while_upside_down(self):
+        flown = self._fly([(170, 0), (None, 0), (170, 0)], guiding=False)
+        self.assertEqual([chimes for _, chimes in flown], [0, 0, 0])
+
+    def test_first_chime_survives_a_slow_sound_output(self):
+        import time as _t
+        made = []
+
+        def slow(**kw):
+            _t.sleep(0.25)
+            made.append(_FakeHorizonBackend(**kw))
+            return made[-1]
+
+        beacon = HorizonAudioBeacon(backend_factory=slow, lazy_init=True)
+        try:
+            beacon.set_enabled(True)
+            for i in range(8):
+                beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=0.0, roll_deg=40.0 if i == 0 else 0.0))
+                _t.sleep(0.07)
+            self.assertEqual(made[0].chimes, 1)
+        finally:
+            beacon.close()
+
+    def test_worker_passes_on_whether_the_beacon_guides(self):
+        from elite_access.runtime import ProductWorker
+        from elite_access.spatial_beacon import SpatialCompassBeacon
+        compass = SpatialCompassBeacon(backend_factory=lambda **_kw: MagicMock(), lazy_init=False)
+        compass._ensure_thread_locked = lambda: None
+        told = []
+        worker = SimpleNamespace(
+            horizon_beacon=SimpleNamespace(set_beacon_guiding=told.append, update_orbital=lambda _s: None),
+            spatial_beacon=compass, compass_align=None, _orbital_samples=MagicMock(),
+        )
+        target = SimpleNamespace(active=True, in_front=True, vector=(0.0, 1.0, 0.0), elevation_deg=0.0, off_axis_deg=40.0)
+        try:
+            for step in (lambda: compass.set_enabled(True), lambda: compass.update_compass(target),
+                         lambda: compass.update_compass(None), lambda: compass.update_compass(target),
+                         lambda: compass.set_enabled(False)):
+                step()
+                ProductWorker._on_orbital_sample(worker, None)
+            self.assertEqual(told, [False, True, False, True, False])
+            worker.spatial_beacon = None
+            ProductWorker._on_orbital_sample(worker, None)
+            self.assertEqual(told[-1], False)
+        finally:
+            compass.close()
+
+    def test_left_alt_a_off_silences_tone_and_chime(self):
+        beacon = HorizonAudioBeacon(backend_factory=_FakeHorizonBackend, lazy_init=False)
+        beacon._ensure_thread_locked = lambda: None
+        try:
+            beacon.set_enabled(True)
+            beacon.set_enabled(False)
+            for roll in (170, 40, 0):
+                beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=0.0, roll_deg=roll), now_ns=10**9)
+                beacon.step_once(now_ns=10**9)
+            self.assertEqual(beacon._backend.chimes, 0)
+            self.assertFalse(any(gain > 0.0 for _pan, gain, _pitch in beacon._backend.calls))
+        finally:
+            beacon.close()
 
     def test_synthizer_refcount_initializes_once_and_survives_zero_ref_reacquire(self):
         fake_sy = MagicMock()
@@ -273,10 +377,10 @@ class HorizonBeaconTests(unittest.TestCase):
             self.assertTrue(beacon.set_enabled(True))
             backend = created[0]
             t_ns = 1_000_000_000
-            beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=-15.0, roll_deg=35.0), now_ns=t_ns)
+            beacon.update_orbital(SimpleNamespace(active=True, pitch_deg=-15.0, roll_deg=135.0), now_ns=t_ns)
             for _ in range(8):
                 beacon.step_once(now_ns=t_ns)
-            self.assertGreater(beacon.status()['gain'], 0.15)
+            self.assertGreater(beacon.status()['gain'], 0.05)
 
             beacon.notify_terrain_ready()
             with beacon._lock:

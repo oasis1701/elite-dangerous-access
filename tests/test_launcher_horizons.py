@@ -104,31 +104,6 @@ class LauncherHorizonsAndOnFootTests(unittest.TestCase):
         self.assertIn('Live Horizons', notices[0])
         self.assertEqual(records[0][1], 'launcher_horizons_switched')
 
-    def test_on_foot_warning_announces_once_and_resets_when_back_in_ship(self):
-        worker = object.__new__(ProductWorker)
-        worker._on_foot_warning_spoken = False
-        notices: list[str] = []
-        records: list[tuple[str, str, dict]] = []
-        worker.notice = lambda msg: notices.append(msg)
-        worker.record = lambda ch, kind, payload: records.append((ch, kind, payload))
-
-        # Trigger on_foot twice -> only 1 announcement
-        with use_language('ko'):
-            worker._check_odyssey_on_foot_warning('on_foot')
-            worker._check_odyssey_on_foot_warning('on_foot')
-        self.assertEqual(len(notices), 1)
-        self.assertIn('Odyssey 도보', notices[0])
-        self.assertIn('Elite Dangerous: Horizons', notices[0])
-        self.assertEqual(records[0][1], 'odyssey_on_foot_detected')
-
-        # Switch to ship, then back to on_foot in EN -> resets and announces in English
-        worker._check_odyssey_on_foot_warning('ship')
-        with use_language('en'):
-            worker._check_odyssey_on_foot_warning('on_foot')
-        self.assertEqual(len(notices), 2)
-        self.assertIn('on foot in Odyssey', notices[1])
-        self.assertIn('Elite Dangerous: Horizons', notices[1])
-
     def test_ensure_live_horizons_wait_for_play_retries_transient_disabled_play(self):
         desktop = Desktop(_ROOT)
         target = {'pid': 321, 'creation': 654, 'path': r'C:\Games\EDLaunch.exe'}

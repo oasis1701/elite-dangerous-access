@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import struct
-from typing import Any
+from typing import Any, Iterable
 
 from elite_access.native_client import NativeReadError
 from native.menu_discovery import DiscoveryPacket
@@ -537,6 +537,37 @@ def _display_node_with_name(
 _AS3_USER_LIMIT = 1 << 47
 _AS3_DYNAMIC_OBJECT_VTABLE_RVA = 0x04ea6df0
 _AS3_EMPTY_DYNAMIC_TABLE_RVA = 0x05f2cfb0
+_AS3_ARRAY_VTABLE_RVA = 0x04ea7c80
+# AS3 Array on build b1e9c86c: uint32 length, pointer to 32-byte values, and how many are stored there.
+_AS3_ARRAY_LENGTH_OFFSET = 0x40
+_AS3_ARRAY_VALUES_OFFSET = 0x78
+_AS3_ARRAY_DENSE_COUNT_OFFSET = 0x80
+_AS3_ARRAY_SPAN = 0x88
+_MAX_LIST_ROWS = 256
+
+
+def _read_as3_array(io, module_base: int, addr: int, slot: int, count: int | None = None) -> tuple[int, int, bytes] | None:
+    """An AS3 Array as the address of its values, how many were read and the raw 32-byte values. ``count`` asks for the first ones only."""
+    if not module_base or not 0x10000 <= addr < _AS3_USER_LIMIT or addr & 7:
+        return None
+    head = io.read(addr, _AS3_ARRAY_SPAN, slot, addr, _AS3_ARRAY_SPAN)
+    length = struct.unpack_from('<I', head, _AS3_ARRAY_LENGTH_OFFSET)[0]
+    values = struct.unpack_from('<Q', head, _AS3_ARRAY_VALUES_OFFSET)[0]
+    stored = struct.unpack_from('<Q', head, _AS3_ARRAY_DENSE_COUNT_OFFSET)[0]
+    wanted = stored if count is None else count
+    if (struct.unpack_from('<Q', head)[0] != module_base + _AS3_ARRAY_VTABLE_RVA
+            or not 0 < wanted <= stored <= length <= _MAX_LIST_ROWS or not 0x10000 <= values < _AS3_USER_LIMIT or values & 7):
+        return None
+    raw = io.read(values, wanted * 32, addr + _AS3_ARRAY_VALUES_OFFSET, values, wanted * 32)
+    return (values, wanted, raw) if len(raw) == wanted * 32 else None
+
+
+def _array_object(values: int, raw: bytes, i: int) -> tuple[int, int] | None:
+    """Address and slot of the Object in place ``i`` of an array, or None when something else is there."""
+    flags, ptr = struct.unpack_from('<I12xQ', raw, i * 32)
+    if (flags & 0x1F) != 0x0C or flags & 0x200 or not 0x10000 <= ptr < _AS3_USER_LIMIT or ptr & 7:
+        return None
+    return ptr, values + i * 32 + 16
 
 
 def _read_as3_string_node(io, node_ptr: int, owner_slot: int, *, max_bytes: int = 256) -> str | None:
@@ -582,14 +613,37 @@ def _read_as3_string_nodes_batch(
     return out
 
 
+def _read_boxed_string_fast(graph: DiscoveryPacket, item: dict | None, field_name: str, cache: UISessionCache | None) -> str | None:
+    """A text in a field that can hold anything, such as ``Button._iconFrame``. The first word of the box says what is in it."""
+    if item is None:
+        return None
+    io = getattr(graph, 'io', None)
+    if io is None or not hasattr(graph, 'ensure_catalog'):
+        value = (item.get('values') or {}).get(field_name)
+        return value if isinstance(value, str) else None
+    at = _resolve_slot_offset(graph, item, field_name, 'value_inline', cache)
+    if at is None:
+        return None
+    owner = item['as3']
+    kind, target = struct.unpack('<I12xQ8x', io.read(owner + at, 32, item['owner_slot'], owner, at + 32))
+    if kind & 0x1f != 0x0a or not 0 < target < _AS3_USER_LIMIT:
+        return None
+    return _read_as3_string_nodes_batch(io, [(target, owner + at + 16)], max_bytes=256)[0]
+
+
 def _read_dynamic_object_strings(
     graph: DiscoveryPacket,
     item: dict | None,
     field_name: str,
     wanted_keys: tuple[str, ...],
     cache: UISessionCache | None,
-) -> dict[str, str]:
-    """Read named string properties from an AS3 Object slot's own dynamic hash table (e.g. Button._data)."""
+    *, scalars: bool = False, objects: bool = False, raw_text: bool = False, obj_ref: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Read named string (or, with ``scalars``, bool and int) properties from an AS3 Object slot such as Button._data.
+
+    ``objects`` returns the address and slot of nested Objects, to be passed on as ``obj_ref``. ``raw_text``
+    leaves the game's text tokens as they are.
+    """
     if item is None or not wanted_keys:
         return {}
     wanted = set(wanted_keys)
@@ -598,11 +652,13 @@ def _read_dynamic_object_strings(
         vals = item.get('values') if isinstance(item, dict) else None
         raw_obj = vals.get(field_name) if isinstance(vals, dict) else None
         if isinstance(raw_obj, dict):
-            out: dict[str, str] = {}
+            out: dict[str, Any] = {}
             for k in wanted_keys:
                 v = raw_obj.get(k)
-                if isinstance(v, str):
-                    tok = _clean_text_token(v)
+                if scalars and isinstance(v, (bool, int)) or objects and isinstance(v, dict):
+                    out[k] = v
+                elif not scalars and not objects and isinstance(v, str):
+                    tok = v if raw_text else _clean_text_token(v)
                     if tok:
                         out[k] = tok
             return out
@@ -612,9 +668,8 @@ def _read_dynamic_object_strings(
     if not module_base:
         return {}
     s = item['as3']
-    obj_addr = 0
-    obj_slot = 0
-    for st_kind in ('value_inline', 'object_pointer', 'reference_wrapper'):
+    obj_addr, obj_slot = obj_ref or (0, 0)  # obj_ref reads an Object found elsewhere, such as in an Array.
+    for st_kind in () if obj_ref else ('value_inline', 'object_pointer', 'reference_wrapper'):
         off = _resolve_slot_offset(graph, item, field_name, st_kind, cache)
         if off is None:
             continue
@@ -640,75 +695,89 @@ def _read_dynamic_object_strings(
     if not obj_addr or obj_addr & 7 or not (0 < obj_addr < _AS3_USER_LIMIT):
         return {}
 
+    kinds = _SCALARS if scalars else _OBJECTS if objects else _STRINGS
     try:
-        obj_hdr = io.read(obj_addr, 0x38, obj_slot, obj_addr, 0x38)
-        if struct.unpack_from('<Q', obj_hdr, 0)[0] != module_base + _AS3_DYNAMIC_OBJECT_VTABLE_RVA:
-            return {}
-        table = struct.unpack_from('<Q', obj_hdr, 0x30)[0]
-        if not table or table & 7 or table == module_base + _AS3_EMPTY_DYNAMIC_TABLE_RVA:
-            return {}
-        thdr = io.read(table, 64, obj_addr + 0x30, table, 64)
-        count = struct.unpack_from('<I', thdr, 8)[0]
-        bitmap_end = struct.unpack_from('<Q', thdr, 16)[0]
-        capacity = struct.unpack_from('<I', thdr, 24)[0]
-        keys_ptr = struct.unpack_from('<Q', thdr, 32)[0]
-        values_ptr = struct.unpack_from('<Q', thdr, 40)[0]
-        if not (1 <= count <= capacity <= 64) or not keys_ptr or not values_ptr:
-            return {}
-        bitmap_size = ((capacity + 64) // 64) * 8
-        if bitmap_end != table + 0x40 + bitmap_size:
-            return {}
-        bitmap_raw = io.read(table + 0x40, bitmap_size, obj_addr + 0x30, table, 0x40 + bitmap_size)
-        bits = int.from_bytes(bitmap_raw, 'little')
-        if bits >> capacity:
-            return {}
-        if not (0 < keys_ptr < _AS3_USER_LIMIT) or (keys_ptr & 7) or not (0 < values_ptr < _AS3_USER_LIMIT) or (values_ptr & 7):
-            return {}
-        key_rows, val_rows = _io_read_many(io, (
-            (keys_ptr, capacity * 16, table + 0x20, keys_ptr, capacity * 16),
-            (values_ptr, capacity * 32, table + 0x28, values_ptr, capacity * 32),
-        ))
-        # Pre-filter occupied bucket entries on value kind/weak flags BEFORE reading any ASStringNode.
-        candidates: list[tuple[int, int, int, int]] = []
-        for entry in range(capacity):
-            if not (bits & (1 << entry)):
-                continue
-            v_off = entry * 32
-            v_flags = struct.unpack_from('<I', val_rows, v_off)[0]
-            v_kind = v_flags & 0x1f
-            if v_kind not in (0x0a, 5) or (v_flags & 0x200):
-                continue
-            k_node = struct.unpack_from('<Q', key_rows, entry * 16 + 8)[0]
-            v_node = struct.unpack_from('<Q', val_rows, v_off + 16)[0]
-            if (not k_node or (k_node & 7) or not (0 < k_node < _AS3_USER_LIMIT)
-                    or not v_node or (v_node & 7) or not (0 < v_node < _AS3_USER_LIMIT)):
-                continue
-            candidates.append((k_node, keys_ptr + entry * 16 + 8, v_node, values_ptr + v_off + 16))
-        if not candidates:
-            return {}
-
-        k_strs = _read_as3_string_nodes_batch(io, [(kn, ks) for kn, ks, _vn, _vs in candidates], max_bytes=64)
-        matched: list[tuple[str, int, int]] = []
-        seen_matched: set[str] = set()
-        for (_kn, _ks, v_node, v_slot), k_str in zip(candidates, k_strs):
-            if k_str in wanted and k_str not in seen_matched:
-                seen_matched.add(k_str)
-                matched.append((k_str, v_node, v_slot))
-                if len(matched) == len(wanted):
-                    break
-        if not matched:
-            return {}
-        v_strs = _read_as3_string_nodes_batch(io, [(vn, vs) for _k, vn, vs in matched], max_bytes=256)
-        out: dict[str, str] = {}
-        for (k_str, _vn, _vs), v_str in zip(matched, v_strs):
-            tok = _clean_text_token(v_str) if v_str else None
-            if tok:
-                out[k_str] = tok
-        return out
+        found = _read_dynamic_objects(io, module_base, [(obj_addr, obj_slot)], wanted, kinds)[0]
     except (NativeReadError, UIReadAborted, PacketAnchorChanged):
         raise
     except Exception:
         return {}
+    if scalars or objects or raw_text:
+        return found
+    return {k: tok for k, v in found.items() if (tok := _clean_text_token(v))}
+
+
+_SCALARS, _STRINGS, _OBJECTS = frozenset({1, 2, 3}), frozenset({0x0a, 5}), frozenset({0x0c})
+
+
+def _read_dynamic_objects(
+    io, module_base: int, refs: list[tuple[int, int]], wanted: Iterable[str], kinds: frozenset[int],
+) -> list[dict[str, Any]]:
+    """Named properties of many AS3 Objects, each given as address and slot, in few requests.
+
+    ``kinds`` says which kinds of values to return: bool and int, texts as the game stores them, or nested Objects as address and slot.
+    An Object that is laid out in another way comes back empty.
+    """
+    wanted, out = frozenset(wanted), [{} for _ in refs]
+    heads = _read_many_chunked(io, ((at, 0x38, slot, at, 0x38) for at, slot in refs))
+    tables = []
+    for i, head in enumerate(heads):
+        table = struct.unpack_from('<Q', head, 0x30)[0]
+        if (struct.unpack_from('<Q', head)[0] == module_base + _AS3_DYNAMIC_OBJECT_VTABLE_RVA
+                and table and not table & 7 and table != module_base + _AS3_EMPTY_DYNAMIC_TABLE_RVA):
+            tables.append((i, table, refs[i][0] + 0x30))
+    shapes = []
+    for (i, table, slot), head in zip(tables, _read_many_chunked(io, ((t, 64, s, t, 64) for _i, t, s in tables))):
+        count, bitmap_end, capacity = struct.unpack_from('<I4xQI', head, 8)
+        keys, values = struct.unpack_from('<2Q', head, 32)
+        size = ((capacity + 64) // 64) * 8
+        if (1 <= count <= capacity <= 64 and bitmap_end == table + 0x40 + size
+                and all(0 < p < _AS3_USER_LIMIT and not p & 7 for p in (keys, values))):
+            shapes.append((i, table, slot, capacity, size, keys, values))
+    bitmaps = _read_many_chunked(io, ((t + 0x40, size, s, t, 0x40 + size) for _i, t, s, _c, size, _k, _v in shapes))
+    shapes = [(*shape, bits) for shape, raw in zip(shapes, bitmaps) if not (bits := int.from_bytes(raw, 'little')) >> shape[3]]
+    rows = _read_many_chunked(io, (key for _i, t, _s, c, _z, k, v, _b in shapes
+                                   for key in ((k, c * 16, t + 0x20, k, c * 16), (v, c * 32, t + 0x28, v, c * 32))))
+    # Entries of another kind are left out before any name is read.
+    entries: list[tuple[int, int, int, Any]] = []  # which object, the node of the name, its slot, and the value or where it is
+    for n, (i, _t, _s, capacity, _z, keys, values, bits) in enumerate(shapes):
+        key_rows, val_rows = rows[2 * n], rows[2 * n + 1]
+        for entry in range(capacity):
+            flags, node = struct.unpack_from('<I12xQ', val_rows, entry * 32)
+            kind = flags & 0x1f
+            if not bits >> entry & 1 or kind not in kinds or flags & 0x200:
+                continue
+            name = struct.unpack_from('<Q', key_rows, entry * 16 + 8)[0]
+            if not 0 < name < _AS3_USER_LIMIT or name & 7:
+                continue
+            if kind in _SCALARS:  # Boolean fills the low byte and int the low 4 bytes. The rest is stale.
+                if kind != 1 or node & 0xff in (0, 1):
+                    value = bool(node & 1) if kind == 1 else struct.unpack_from('<i' if kind == 2 else '<I', val_rows, entry * 32 + 16)[0]
+                    entries.append((i, name, keys + entry * 16 + 8, value))
+            elif 0 < node < _AS3_USER_LIMIT and not node & 7:
+                entries.append((i, name, keys + entry * 16 + 8, (kind, node, values + entry * 32 + 16)))
+    named: dict[int, int] = {}  # objects of one list share the nodes of their names
+    for _i, name, slot, _v in entries:
+        named.setdefault(name, slot)
+    names = dict(zip(named, _read_as3_string_nodes_batch(io, list(named.items()), max_bytes=64)))
+    texts: list[tuple[int, str, int, int]] = []
+    for i, name, _slot, value in entries:
+        key = names[name]
+        if key not in wanted or key in out[i]:
+            continue
+        if type(value) is not tuple:
+            out[i][key] = value
+        elif value[0] in _OBJECTS:
+            out[i][key] = value[1:]
+        else:
+            out[i][key] = ''  # keeps the place, so that a second one with this name does not count
+            texts.append((i, key, *value[1:]))
+    for (i, key, _n, _s), text in zip(texts, _read_as3_string_nodes_batch(io, [(n, s) for _i, _k, n, s in texts], max_bytes=256)):
+        if text:
+            out[i][key] = text
+        else:
+            del out[i][key]
+    return out
 
 
 def _read_string_field_fast(

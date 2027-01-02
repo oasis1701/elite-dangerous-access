@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from .accessibility import CRITICAL, FOCUS, INFO, WARNING
-from .i18n import pick, plural_en, t
+from .i18n import join_names, pick, plural_en, t
 
 
 # WeaponElement status codes mapped to (alert_key, priority, ko_label, en_label).
@@ -341,7 +341,7 @@ class CombatSurvivalMonitor:
                 continue
             self._last_weapon_alert_at[akey] = now
             uniq = _dedup_preserve(names)
-            label_names = ', '.join(uniq[:3])
+            label_names = join_names(uniq, 3)
             text = t('{names} {state}', '{names} {state}', names=label_names, state=pick(ko_l, en_l))
             alerts.append((text, prio, akey))
 
@@ -633,7 +633,7 @@ class CombatSurvivalMonitor:
 
             t_parts: list[str] = []
             if t_name:
-                t_parts.append(t('표적 {name}', 'Target {name}', name=t_name))
+                t_parts.append(t_name)
             if t_dist:
                 t_parts.append(t_dist)
             if t_shield_pct is not None:
@@ -706,6 +706,9 @@ class CombatSurvivalMonitor:
                 )
             if type(fire_group) is int and fire_group >= 0:
                 c_parts.append(t('사격 그룹 {n}', 'Fire group {n}', n=fire_group + 1))
+            charge = _finite_float(getattr(hud_snap, 'weapon_charge', None))
+            if charge is not None and not supercruise:
+                c_parts.append(t('무기 충전 {pct}%', 'Weapons charge {pct}%', pct=round(charge * 100)))
 
             if combat_snap is not None and not supercruise:
                 raw_weapons = list(getattr(combat_snap, 'weapons', None) or ())
@@ -755,14 +758,14 @@ class CombatSurvivalMonitor:
                             ready_names.append(wname)
 
                     if issue_descs:
-                        c_parts.append(', '.join(_dedup_preserve(issue_descs)[:4]))
+                        c_parts.append(', '.join(_dedup_preserve(issue_descs)))
                     if ready_names:
                         uniq_ready = _dedup_preserve(ready_names)
                         if issue_descs:
                             c_parts.append(t(
                                 '준비 무기: {names}',
                                 'Ready: {names}',
-                                names=', '.join(uniq_ready[:3]),
+                                names=', '.join(uniq_ready),
                             ))
                         else:
                             c_parts.append(t(
@@ -770,7 +773,7 @@ class CombatSurvivalMonitor:
                                 '{weaps} ready: {names}',
                                 cnt=len(raw_weapons),
                                 weaps=plural_en(len(raw_weapons), 'weapon'),
-                                names=', '.join(uniq_ready[:3]),
+                                names=', '.join(uniq_ready),
                             ))
                 elif not raw_weapons and hardpoints is None:
                     c_parts.append(pick('전개된 활성 무기 없음', 'No active weapons deployed'))

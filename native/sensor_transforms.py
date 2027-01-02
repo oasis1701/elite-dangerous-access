@@ -90,6 +90,11 @@ def _read_batch_chunked(
     return out
 
 
+def _farthest_place(distance_m: float) -> float:
+    """In supercruise the places are in meters from our own ship too, so they are as large as the distance."""
+    return max(_MAX_WORLD_COORD_ABS, 2.0 * distance_m)
+
+
 def _parse_xform_payload(
     vt_rva: int,
     raw: bytes,
@@ -98,6 +103,7 @@ def _parse_xform_payload(
     static_vt_rva: int,
     static_pos_off: int,
     dyn_vel_off: int,
+    max_pos: float = _MAX_WORLD_COORD_ABS,
 ) -> tuple[
     str,
     tuple[float, float, float] | None,
@@ -111,7 +117,7 @@ def _parse_xform_payload(
         if len(raw) < need:
             return ('static', None, (0.0, 0.0, 0.0), None, None, None)
         pos = struct.unpack_from('<3f', raw, static_pos_off)
-        if not _finite_vec3(pos):
+        if not _finite_vec3(pos, max_abs=max_pos):
             return ('static', None, (0.0, 0.0, 0.0), None, None, None)
         return ('static', pos, (0.0, 0.0, 0.0), None, None, None)
 
@@ -136,7 +142,7 @@ def _parse_xform_payload(
         fwd = struct.unpack_from('<3f', raw, mat_off + 0x20)
         pos = struct.unpack_from('<3f', raw, mat_off + 0x30)
         vel = struct.unpack_from('<3f', raw, dyn_vel_off)
-        if not (_finite_vec3(pos) and _is_unit_basis_vec(right) and _is_unit_basis_vec(up) and _is_unit_basis_vec(fwd)):
+        if not (_finite_vec3(pos, max_abs=max_pos) and _is_unit_basis_vec(right) and _is_unit_basis_vec(up) and _is_unit_basis_vec(fwd)):
             return ('dynamic', None, (0.0, 0.0, 0.0), None, None, None)
         if not _finite_vec3(vel, max_abs=_MAX_SPEED_MPS):
             vel = (0.0, 0.0, 0.0)
@@ -155,6 +161,7 @@ def _read_xform_component(
     static_vt_rva: int,
     static_pos_off: int,
     dyn_vel_off: int,
+    max_pos: float = _MAX_WORLD_COORD_ABS,
 ) -> tuple[
     str,
     tuple[float, float, float] | None,
@@ -178,7 +185,7 @@ def _read_xform_component(
         return _parse_xform_payload(
             vt_rva, sraw,
             dyn_vt_rva=dyn_vt_rva, static_vt_rva=static_vt_rva,
-            static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off,
+            static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off, max_pos=max_pos,
         )
 
     if vt_rva == dyn_vt_rva:
@@ -187,7 +194,7 @@ def _read_xform_component(
         return _parse_xform_payload(
             vt_rva, xraw,
             dyn_vt_rva=dyn_vt_rva, static_vt_rva=static_vt_rva,
-            static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off,
+            static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off, max_pos=max_pos,
         )
 
     return ('unknown', None, (0.0, 0.0, 0.0), None, None, None)
@@ -338,10 +345,11 @@ def _enrich_contacts_transforms(
     our_fwd: tuple[float, float, float],
     cache: Any | None = None,
     now_mono: float | None = None,
+    schema_off: int = 0x10,
 ) -> dict[int, tuple[bool, float, tuple[float, float, float], tuple[float, float, float], float, float]]:
     """Resolve contact Entity -> TransformComponent in an isolated Phase 2 fast packet.
 
-    Runs serial non-pipelined ``object_fields(base_ptr, ent_vt, ((0x10, 16),))`` first
+    Runs serial non-pipelined ``object_fields(base_ptr, ent_vt, ...)`` first
     to validate each Entity vtable/owner, then batches subsequent owner-anchored
     ECS/transform hops via ``session.read_batch(...)`` when supported.
     """
@@ -390,8 +398,8 @@ def _enrich_contacts_transforms(
             for idx in indices[:max_contacts_budget]:
                 cur_idx = idx
                 _h, _fl, dist_f14, _lk, base_ptr = raw_contacts[idx]
-                efields = session.object_fields(base_ptr, ent_vt, ((0x10, 16),))
-                schema_ptr, comp_arr = struct.unpack('<2Q', efields[(0x10, 16)])
+                efields = session.object_fields(base_ptr, ent_vt, ((schema_off, 16),))
+                schema_ptr, comp_arr = struct.unpack('<2Q', efields[(schema_off, 16)])
                 if _is_plausible_user_ptr(schema_ptr) and _is_plausible_user_ptr(comp_arr):
                     validated_entities.append((idx, dist_f14, base_ptr, schema_ptr, comp_arr))
             cur_idx = None
@@ -405,7 +413,7 @@ def _enrich_contacts_transforms(
                 # Serial per-contact fallback (also identifies exact cur_idx on transient abort)
                 for idx, dist_f14, base_ptr, schema_ptr, comp_arr in validated_entities:
                     cur_idx = idx
-                    scraw = session.read(schema_ptr + 0x30, 8, base_ptr + 0x10, schema_ptr, 0x38)
+                    scraw = session.read(schema_ptr + 0x30, 8, base_ptr + schema_off, schema_ptr, 0x38)
                     if len(scraw) < 8:
                         continue
                     slot_map = struct.unpack_from('<Q', scraw, 0)[0]
@@ -418,7 +426,7 @@ def _enrich_contacts_transforms(
                     if slot_idx >= _MAX_COMPONENT_SLOT:
                         continue
                     xf_raw = session.read(
-                        comp_arr + slot_idx * 8, 8, base_ptr + 0x18, comp_arr, (slot_idx + 1) * 8,
+                        comp_arr + slot_idx * 8, 8, base_ptr + schema_off + 8, comp_arr, (slot_idx + 1) * 8,
                     )
                     if len(xf_raw) < 8:
                         continue
@@ -428,7 +436,7 @@ def _enrich_contacts_transforms(
                     ckind, cpos, cvel, _r, _u, _f = _read_xform_component(
                         session, xf_ptr, comp_arr + slot_idx * 8,
                         module_base=module_base, dyn_vt_rva=dyn_vt, static_vt_rva=static_vt,
-                        static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off,
+                        static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off, max_pos=_farthest_place(dist_f14),
                     )
                     if cpos is None:
                         continue
@@ -444,7 +452,7 @@ def _enrich_contacts_transforms(
 
             # Batched owner-anchored hops across validated contacts:
             # Step B: schema_ptr -> slot_map
-            sc_reqs = [(sp + 0x30, 8, bp + 0x10, sp, 0x38) for _idx, _d, bp, sp, _ca in validated_entities]
+            sc_reqs = [(sp + 0x30, 8, bp + schema_off, sp, 0x38) for _idx, _d, bp, sp, _ca in validated_entities]
             sc_blobs = _read_batch_chunked(session, sc_reqs)
             step_c_items: list[tuple[int, float, int, int, int, int]] = []
             for (idx, dist_f14, bp, sp, ca), scraw in zip(validated_entities, sc_blobs):
@@ -470,7 +478,7 @@ def _enrich_contacts_transforms(
             step_e1_items: list[tuple[int, float, int, int]] = []
             if step_d_items:
                 xf_reqs = [
-                    (ca + slot_idx * 8, 8, bp + 0x18, ca, (slot_idx + 1) * 8)
+                    (ca + slot_idx * 8, 8, bp + schema_off + 8, ca, (slot_idx + 1) * 8)
                     for _i, _d, bp, ca, slot_idx in step_d_items
                 ]
                 xf_blobs = _read_batch_chunked(session, xf_reqs)
@@ -505,7 +513,7 @@ def _enrich_contacts_transforms(
                     ckind, cpos, cvel, _r, _u, _f = _parse_xform_payload(
                         vt_rva, payload,
                         dyn_vt_rva=dyn_vt, static_vt_rva=static_vt,
-                        static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off,
+                        static_pos_off=static_pos_off, dyn_vel_off=dyn_vel_off, max_pos=_farthest_place(dist_f14),
                     )
                     if cpos is None:
                         continue

@@ -7,6 +7,7 @@ from elite_access.native_client import NativeReadError
 from native.menu_discovery import DiscoveryPacket
 from native.menu_watch_probe import PacketAnchorChanged
 from native.scaleform._i18n import _pick, _t
+from native.scaleform.blocks import page_lines
 from native.scaleform.dom import (
     _SLOT_SIZE_RE,
     _collect_structured_texts,
@@ -169,7 +170,7 @@ def _resolve_outfitting_section_context(
         if short_cls == 'ItemSlotGroupButton':
             if equip_mode:
                 lbl = (
-                    _t('슬롯 선택, 장착 대상 {}, 슬롯 그룹', 'Select slot, equipping {}, slot groups', eq_mod)
+                    _t('슬롯 선택, 장착 대상 {}, 슬롯 그룹', 'Select slot for {}, slot groups', eq_mod)
                     if eq_mod
                     else _pick('슬롯 선택, 슬롯 그룹', 'Select slot, slot groups')
                 )
@@ -178,9 +179,9 @@ def _resolve_outfitting_section_context(
         if short_cls == 'ItemSlot':
             if equip_mode:
                 if grp and eq_mod:
-                    lbl = _t('슬롯 선택, {}, 장착 대상 {}', 'Select slot, {}, equipping {}', grp, eq_mod)
+                    lbl = _t('슬롯 선택, {}, 장착 대상 {}', 'Select slot for {1}, {0}', grp, eq_mod)
                 elif eq_mod:
-                    lbl = _t('슬롯 선택, 장착 대상 {}', 'Select slot, equipping {}', eq_mod)
+                    lbl = _t('슬롯 선택, 장착 대상 {}', 'Select slot for {}', eq_mod)
                 elif grp:
                     lbl = _t('슬롯 선택, {}', 'Select slot, {}', grp)
                 else:
@@ -191,12 +192,7 @@ def _resolve_outfitting_section_context(
             return 'outfitting_slots', _pick('슬롯 목록', 'Module slots')
         if node_name in _SLOT_ACTION_BUTTONS:
             if equip_mode:
-                lbl = (
-                    _t('슬롯 선택 모드, 장착 대상 {}', 'Select slot mode, equipping {}', eq_mod)
-                    if eq_mod
-                    else _pick('슬롯 선택 모드', 'Select slot mode')
-                )
-                return f'outfitting_equip_actions:{eq_mod or ""}', lbl
+                return f'outfitting_equip_actions:{eq_mod or ""}', _pick('슬롯 선택 모드', 'Select slot mode')
             return 'outfitting_actions', _pick('보관 및 구매', 'Storage and shop')
         return None, None
 
@@ -208,7 +204,8 @@ def _resolve_outfitting_section_context(
         sbs_obj = _safe_from_display(graph, sbs_node)
         sbs_title: str | None = None
         try:
-            sbs_title = _read_ref_or_child_text(graph, sbs_obj, sbs_node, 'titleLabel', cache, max_depth=3)
+            sbs_title = (_read_ref_or_child_text(graph, sbs_obj, sbs_node, 'titleLabel', cache, max_depth=3)
+                         or _read_ref_or_child_text(graph, sbs_obj, None, 'categoryName', cache))
         except (NativeReadError, UIReadAborted, PacketAnchorChanged):
             raise
         except Exception:
@@ -232,6 +229,8 @@ def _peek_shop_item_details(
     include_slot_info: bool = True,
     expected_item_name: str | None = None,
     only_panel: str | None = None,
+    panel: bool = True,
+    with_stats: bool = True,
 ) -> dict[str, Any]:
     """Read price, slot compatibility, warnings, and module specs from Outfitting3App sibling panels."""
     result: dict[str, Any] = {
@@ -396,7 +395,7 @@ def _peek_shop_item_details(
             if raw_credits:
                 result['credits'] = raw_credits
 
-        if ib_obj is None:
+        if ib_obj is None or not panel:
             return result
 
         # Verify that the sibling details panel matches the currently focused module
@@ -522,6 +521,11 @@ def _peek_shop_item_details(
                 ('additionalInfo', 'effectName', 'effectDescription', 'actionDisabledLabel', 'itemDescription'),
                 cache, max_depth=2,
             )
+            # The box for an experimental effect is hidden as a whole on a module without one, and still
+            # holds the text of an example inside.
+            effect_box = _read_references_fast(graph, ib_obj, ('effectDetails',), cache).get('effectDetails')
+            if effect_box is not None and effect_box.get('own_visible') is False:
+                detail_txts['effectName'] = detail_txts['effectDescription'] = None
             extra_parts: list[str] = []
             for efld in ('additionalInfo', 'effectName', 'effectDescription', 'actionDisabledLabel'):
                 val = detail_txts[efld]
@@ -534,6 +538,9 @@ def _peek_shop_item_details(
             raise
         except Exception:
             pass
+
+        if not with_stats:
+            return result
 
         # Read module specs from itemStatsScrollPane (ShopBrowserScreen) or itemStats (SlotsScreen).
         stats_node: dict | None = None
@@ -571,11 +578,11 @@ def _peek_shop_item_details(
 
         if stats_node is not None:
             try:
-                stat_rows, _ = _collect_structured_texts(graph, stats_node, max_nodes=120)
+                stat_rows = page_lines(graph, stats_node, cache, strict=False)
                 clean_stats = tuple(
                     s for s in stat_rows
                     if s and s.lower() not in ('statistics', 'stats', 'module stats', 'no stats', '-')
-                )[:12]
+                )
                 result['stats'] = clean_stats
             except (NativeReadError, UIReadAborted, PacketAnchorChanged):
                 raise

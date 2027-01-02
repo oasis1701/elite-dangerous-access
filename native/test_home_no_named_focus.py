@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from native import registered_ui_probe as probe, test_registered_ui_probe as registered_fixture
 from native.menu_watch_probe import WatchReads
 from native.test_home_discovery import HomeMemory
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 
 class VerifiedEndSession(Session):

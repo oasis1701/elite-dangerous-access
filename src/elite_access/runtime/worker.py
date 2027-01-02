@@ -14,11 +14,12 @@ import time
 from pathlib import Path
 
 from .. import i18n, runtime_common as common
+from ..alarm_settle import AlarmSettle
 from ..attitude_monitor import AttitudeSpeechMonitor
 from ..combat_survival_monitor import CombatSurvivalMonitor
 from ..combat_tactical_monitor import CombatTacticalMonitor
 from ..docking_monitor import ManualDockingMonitor
-from ..enhanced_beacon import EnhancedBeaconRouter, TurnCountdownMonitor
+from ..enhanced_beacon import EnhancedBeaconRouter, PlanetGuide, TurnCountdownMonitor
 from ..flight_monitor import CompassWhisperGate, FlightStateMonitor
 from ..fuel_estimate import FuelBurnEstimator
 from ..i18n import pick
@@ -37,16 +38,31 @@ from .constants import PRODUCT_ACTIVE, PRODUCT_RECOVERY, PRODUCT_STOPPED
 from .dashboard_helpers import DashboardHelpersMixin
 from .dashboard_sync import DashboardSyncMixin
 from .dashboard_tactical_sync import DashboardTacticalSyncMixin
+from .assist_line import AssistLineMixin
+from .beacon_line import BeaconLineMixin
+from .beacon_switch import BeaconSwitchMixin
+from .fss_sync import FssSyncMixin
+from .glide_start import GlideStartMixin
+from .drive_prompt import DrivePromptMixin
 from .enhanced_beacon_sync import EnhancedBeaconSyncMixin
 from .game_attach import GameAttachMixin
+from .galaxy_walk_keys import GalaxyWalkMixin
+from .nav_search_keys import NavSearchMixin
 from .hotkeys import HotkeysMixin
 from .lifecycle import LifecycleMixin
+from .landing import LandingMixin
+from .scooping import ScoopingMixin
+from .mission_offers import MissionOffersMixin
 from .monitors_flight import FlightMonitorsMixin
 from .monitors_tactical import TacticalMonitorsMixin
 from .poll_loop import PollLoopMixin
 from .radar_compass import RadarCompassMixin
 from .session_bootstrap import SessionBootstrapMixin
+from .object_tracking import ObjectTrackingMixin
+from .on_foot import OnFootMixin
 from .speech_delivery import SpeechDeliveryMixin
+from .srv_drive import SrvDriveMixin
+from .system_walk_keys import SystemWalkMixin
 
 
 class ProductWorker(
@@ -64,6 +80,21 @@ class ProductWorker(
     SpeechDeliveryMixin,
     FlightMonitorsMixin,
     TacticalMonitorsMixin,
+    GlideStartMixin,
+    BeaconLineMixin,
+    BeaconSwitchMixin,
+    AssistLineMixin,
+    DrivePromptMixin,
+    MissionOffersMixin,
+    FssSyncMixin,
+    OnFootMixin,
+    ObjectTrackingMixin,
+    SystemWalkMixin,
+    GalaxyWalkMixin,
+    NavSearchMixin,
+    SrvDriveMixin,
+    LandingMixin,
+    ScoopingMixin,
 ):
     JOURNAL_POLL_INTERVAL_S = 0.15
     STATUS_POLL_INTERVAL_S = 0.05
@@ -152,6 +183,9 @@ class ProductWorker(
         self.proximity_beacon = None
         self._horizon_beacon_enabled = init_settings.horizon_beacon_enabled
         self._proximity_audio_enabled = init_settings.proximity_audio_enabled
+        self._srv_route_always = init_settings.srv_route_always
+        self._stick_key_settings = init_settings.stick_keys
+        self.stick_keys = None
         self._seamless_post_jump_beacon = init_settings.seamless_post_jump_beacon
         self._horizon_error_announced = False
         self._docking_error_announced = False
@@ -165,6 +199,7 @@ class ProductWorker(
         self._pending_settings_ops: queue.SimpleQueue = queue.SimpleQueue()
         self.flight_monitor = FlightStateMonitor()
         self.ship_computer_monitor = ShipComputerMonitor()
+        self.alarm_settle = AlarmSettle()
         self.attitude_monitor = AttitudeSpeechMonitor()
         self.planetary_monitor = PlanetaryFlightMonitor()
         self.docking_monitor = ManualDockingMonitor()
@@ -178,6 +213,8 @@ class ProductWorker(
         self._enhanced_lock = threading.RLock()
         self._latest_enhanced_solution = None
         self._latest_raw_compass_snap = None
+        self._latest_scoop_reference = None
+        self._scoop_filter_beacon = self._scoop_filter_alerts = None
         self._latest_collision_snap = None
         self._latest_collision_snap_mono = 0.0
         self._latest_hud_speed_text: str | None = None
@@ -195,6 +232,7 @@ class ProductWorker(
         self._flight_hud_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._ship_computer_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._orbital_samples: queue.SimpleQueue = queue.SimpleQueue()
+        self._fss_speech: queue.SimpleQueue = queue.SimpleQueue()
         self._docking_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._combat_survival_samples: queue.SimpleQueue = queue.SimpleQueue()
         self._collision_samples: queue.SimpleQueue = queue.SimpleQueue()
@@ -213,6 +251,7 @@ class ProductWorker(
         self._docking_monitor_active = False
         self._docking_monitor_interval_s = 0.35
         self._docking_granted_active = False
+        self._forget_supercruise_left()
         self._docking_pad_number: int | None = None
         self._docking_pad_live = False
         self._cs_monitor_active = False
@@ -232,6 +271,12 @@ class ProductWorker(
         self._last_orbital_body_name: str | None = None
         self._current_approach_body_id: int | None = None
         self._status_dest_body_id: int | None = None
+        self._status_planet_radius_m: float | None = None
+        self.planet_guide = PlanetGuide()
+        self._planet_stage: str | None = None
+        self._planet_guiding = False
+        self._beacon_overruled = False
+        self._planet_texts: list[tuple[float, str]] = []
         self._last_generic_hud_message: str | None = None
         self._prev_fsd_jump_flag = False
         self._hyperspace_jump_in_progress = False
@@ -250,6 +295,7 @@ class ProductWorker(
         self._escape_align_is_jump = False
         self._escape_probe_active = False
         self._manual_beacon_enabled = False
+        self._beacon_default_done = False
         self._scoop_auto_beacon_active = False
         self._scoop_auto_suppressed = False
         self._latest_radar_target_pos: tuple[float, float, float] | None = None
@@ -283,7 +329,6 @@ class ProductWorker(
         self._last_dashboard_sync_key = None
         self._toggle_binding_cache: dict = {}
         self._launcher_horizons_checked: set[tuple[int, ...]] = set()
-        self._on_foot_warning_spoken: bool = False
         self._owner_thread_id = threading.get_ident()
         self._owner_live_lock = threading.Lock()
         self._owner_live_snapshot = None
@@ -373,6 +418,10 @@ class ProductWorker(
                         first_failure = self.state.get('last_error') != str(error) or self.state['product_running']
                         self.state['last_error'] = str(error)
                         if first_failure:
+                            try:
+                                self._note_broken_part('poll', error)
+                            except Exception as record_error:
+                                self.state['stop_record_error'] = type(record_error).__name__
                             self.pause(reason='runtime_failed')
                             if self.state['phase'] != PRODUCT_RECOVERY:
                                 self.publish('failed', required=False)

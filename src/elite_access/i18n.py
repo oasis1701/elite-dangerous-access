@@ -19,7 +19,7 @@ import ctypes
 import locale
 import os
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 import weakref
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = ('ko', 'en')
@@ -170,6 +170,38 @@ def plural_en(count: int, singular: str, plural: str | None = None) -> str:
     """Format an English singular/plural noun phrase."""
     noun = singular if abs(count) == 1 else (plural if plural is not None else f'{singular}s')
     return f'{count} {noun}'
+
+
+# A spoken line may have at most 4096 characters, and SpeechMessage refuses a longer one.
+_JOINED_NAMES_MAX_CHARS = 3500
+
+
+def join_names(
+    names: Iterable[str],
+    limit: int | None = None,
+    *,
+    sep: str = ', ',
+    total: int | None = None,
+    lang: str | None = None,
+) -> str:
+    """Join names for one spoken line and say how many are missing, such as ', and 3 more'.
+
+    Without a limit every name is spoken, unless the line would get too long to speak.
+    Pass total when there are more things than names.
+    """
+    items = list(names)
+    shown = items if limit is None else items[:limit]
+    length = 0
+    for index, name in enumerate(shown):
+        length += len(name) + len(sep)
+        if index and length > _JOINED_NAMES_MAX_CHARS:
+            shown = shown[:index]
+            break
+    missing = max(len(items), total or 0) - len(shown)
+    text = sep.join(shown)
+    if missing <= 0:
+        return text
+    return text + t(' 외 {n}개', ', and {n} more', n=missing, lang=lang)
 
 
 def position_text(index_1based: int, total: int, *, lang: str | None = None) -> str:

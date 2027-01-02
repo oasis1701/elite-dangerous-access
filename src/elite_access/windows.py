@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import threading
 import time
+from typing import Callable
 
 from .i18n import t
 
@@ -134,7 +135,8 @@ class InputGuard:
         if user.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT)) != 1:
             raise OSError('Windows가 입력을 수락하지 않았습니다.')
 
-    def press(self, key: str, modifiers: list[str] | None = None, seconds: float = 0.08):
+    def press(self, key: str, modifiers: list[str] | None = None, seconds: float = 0.08, until: Callable[[], bool] | None = None):
+        """Hold the key for ``seconds``, or only until ``until`` says so."""
         keys = [*(modifiers or []), key]
         if any(k not in KEYS for k in keys):
             raise ValueError('지원하지 않는 키 바인딩입니다. 입력하지 않았습니다.')
@@ -147,7 +149,7 @@ class InputGuard:
                 self._send(item)
                 self.held.append(item)
             deadline = time.monotonic() + seconds
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and not (until is not None and until()):
                 if self.stop.wait(min(0.01, max(0, deadline - time.monotonic()))) or foreground_pid() != self.target['pid']:
                     raise RuntimeError('키 입력 도중 중지 또는 전경 변경을 감지했습니다.')
         finally:

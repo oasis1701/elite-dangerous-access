@@ -44,7 +44,48 @@ FLIGHT_HOTKEY_MAP: dict[str, str] = {
     'b': 'radar_status',
     'f': 'star_status',
     'e': 'hostile_status',
+    'q': 'beacon_switch',
+    'n': 'flat_ground',
 }
+
+# Left Alt + arrows step through the open Details text or the Fire Groups summary. They are claimed only while there is
+# text to read, so everywhere else the game still receives them.
+LINE_READER_VK_MAP: dict[int, str] = {
+    VK_UP: 'line_previous',
+    VK_DOWN: 'line_next',
+}
+
+
+VK_PRIOR, VK_NEXT, VK_END, VK_HOME = 0x21, 0x22, 0x23, 0x24
+# The object list, by key and whether Ctrl or Shift is held. Claimed only in the cockpit, so panels and maps still get them.
+OBJECT_KEY_MAP: dict[tuple[int, str], str] = {
+    (VK_NEXT, ''): 'object_next', (VK_PRIOR, ''): 'object_previous',
+    (VK_NEXT, 'ctrl'): 'object_category_next', (VK_PRIOR, 'ctrl'): 'object_category_previous',
+    (VK_PRIOR, 'shift'): 'object_range_up', (VK_NEXT, 'shift'): 'object_range_down',
+    (VK_HOME, ''): 'object_track', (VK_END, ''): 'object_where',
+}
+
+# Walking from star to star, with Ctrl. Claimed only while the Galaxy Map is open and nobody types there.
+WALK_KEY_MAP: dict[tuple[int, str], str] = {
+    (VK_UP, 'ctrl'): 'walk_centre', (VK_DOWN, 'ctrl'): 'walk_rim',
+    (VK_LEFT, 'ctrl'): 'walk_left', (VK_RIGHT, 'ctrl'): 'walk_right',
+    (VK_PRIOR, 'ctrl'): 'walk_up', (VK_NEXT, 'ctrl'): 'walk_down',
+    (VK_HOME, 'ctrl'): 'walk_ship', (VK_END, 'ctrl'): 'walk_where',
+    (VK_RETURN, 'ctrl'): 'walk_go',
+}
+
+
+# The search on the Navigation tab. While it is open the letters are for the search, although the panel would use them as W, A, S and D.
+VK_BACK, VK_F = 0x08, ord('F')
+SEARCH_KEY_MAP: dict[int, str] = {VK_BACK: 'back', VK_UP: 'up', VK_DOWN: 'down', VK_RETURN: 'go', VK_ESCAPE: 'cancel'}
+SEARCH_CHARS: dict[int, str] = {
+    VK_SPACE: ' ', 0xBD: '-', 0x6D: '-', **{vk: chr(vk).lower() for vk in (*range(0x30, 0x3A), *range(0x41, 0x5B))},
+    **{0x60 + n: str(n) for n in range(10)},
+}
+# Keys that belong to Windows or the screen reader: Pause, Caps Lock, Print Screen, Insert, the Windows keys, F1 to F24, the locks, media keys.
+SEARCH_PASSES = frozenset({0x13, 0x14, 0x2C, 0x2D, 0x5B, 0x5C, 0x5D, *range(0x70, 0x92), *range(0xA6, 0xB8)})
+SEARCH_GOING_S = 25.0  # our own choice: longer than any walk, so that a fault never keeps the keyboard
+SEARCH_CLOSING_S = 1.0  # our own choice: when the panel closes by itself, the player goes on typing until "Search closed" is heard
 
 
 class DashboardKeyGate:
@@ -58,6 +99,14 @@ class DashboardKeyGate:
         self._open = False
         self._in_game_blocked = False
         self._text_input_blocked = False
+        self._line_reader_active = False
+        self._object_keys_active = False
+        self._walk_keys_active = False
+        self._search_ready = False
+        self._search: str | None = None  # 'typing', 'going' or 'closing'
+        self._passed_down: set[int] = set()  # held keys that the game got, so it has to get their repeats and their release too
+        self._search_until = 0.0
+        self.search_stop = threading.Event()  # set by any key while the mod goes to a row
         self._toggle_vk = toggle_vk
         self._require_alt = require_alt
         self._held_modifiers: set[int] = set()
@@ -86,6 +135,10 @@ class DashboardKeyGate:
                 'require_alt': self._require_alt,
                 'in_game_blocked': self._in_game_blocked,
                 'text_input_blocked': self._text_input_blocked,
+                'line_reader_active': self._line_reader_active,
+                'object_keys_active': self._object_keys_active,
+                'walk_keys_active': self._walk_keys_active,
+                'search': self._search,
                 'toggle_attempts': self._toggle_attempts,
                 'last_reject_reason': self._last_reject_reason,
                 'boost_guard_enabled': self._boost_guard_enabled,
@@ -105,8 +158,17 @@ class DashboardKeyGate:
 
     def configure(self, *, toggle_vk: int | None = None, require_alt: bool | None = None,
                   text_input_blocked: bool | None = None,
-                  in_game_blocked: bool | None = None) -> None:
+                  in_game_blocked: bool | None = None,
+                  line_reader_active: bool | None = None,
+                  object_keys_active: bool | None = None,
+                  walk_keys_active: bool | None = None) -> None:
         with self._lock:
+            if object_keys_active is not None:
+                self._object_keys_active = bool(object_keys_active)
+            if walk_keys_active is not None:
+                self._walk_keys_active = bool(walk_keys_active)
+            if line_reader_active is not None:
+                self._line_reader_active = bool(line_reader_active)
             if toggle_vk is not None:
                 self._toggle_vk = toggle_vk
             if require_alt is not None:
@@ -118,6 +180,47 @@ class DashboardKeyGate:
                     self._boost_override_until = 0.0
             if text_input_blocked is not None:
                 self._text_input_blocked = bool(text_input_blocked)
+
+    def set_search(self, *, ready: bool | None = None, state: str | None = '') -> None:
+        """``ready`` lets Ctrl+F open the search. ``state`` is 'typing', 'going', 'closing' or None. Losing the front does not close it."""
+        with self._lock:
+            if ready is not None:
+                self._search_ready = bool(ready)
+            if state != '':
+                self._search = state
+                self._search_until = self._clock() + (SEARCH_CLOSING_S if state == 'closing' else SEARCH_GOING_S)
+
+    def _search_key(self, vk: int, alt_down: bool, ctrl_down: bool, shift_down: bool) -> bool | None:
+        """Whether the search takes this key. None when the key is none of its business."""
+        if ctrl_down and vk == VK_F and not alt_down and not shift_down and self._search != 'going' and (self._search or self._search_ready):
+            if vk not in self._suppressed_vks:
+                self._suppressed_vks.add(vk)
+                self._search = 'typing'
+                self._enqueue('hud:nav:open')
+            return True
+        if self._search is None or alt_down or ctrl_down or vk in SEARCH_PASSES or vk in self._passed_down:
+            return None
+        if self._search != 'typing' and self._clock() > self._search_until:
+            self._search = None
+            return None
+        if vk in self._suppressed_vks:  # a held key counts once
+            return True
+        self._suppressed_vks.add(vk)
+        if self._search == 'going':
+            self.search_stop.set()
+        if self._search != 'typing':
+            return True
+        what = SEARCH_KEY_MAP.get(vk)
+        if what == 'go':  # what is typed from here on would come too late
+            self._search, self._search_until = 'going', self._clock() + SEARCH_GOING_S
+            self.search_stop.clear()
+        elif what == 'cancel':
+            self._search = None
+        if what is not None:
+            self._enqueue(f'hud:nav:{what}')
+        elif vk in SEARCH_CHARS:
+            self._enqueue(f'hud:nav:char:{SEARCH_CHARS[vk]}')
+        return True
 
     def configure_boost_guard(
         self,
@@ -185,7 +288,10 @@ class DashboardKeyGate:
             self._held_modifiers.clear()
             self._suppressed_vks.clear()
             self._held_flight_repeat_vks.clear()
+            self._passed_down.clear()
             self._flight_repeat_active = False
+            self._line_reader_active = False
+            self._object_keys_active = self._walk_keys_active = False
             self._boost_override_until = 0.0
         if was_open:
             self.commands.put('force_close')
@@ -205,6 +311,15 @@ class DashboardKeyGate:
         self.commands.put(command)
         self.wake_event.set()
 
+    def press_mod_key(self, letter: str) -> bool:
+        """Do what Left Alt and this letter do, for a button of a stick. Whether the game is in front is for the caller to check."""
+        with self._lock:
+            topic = FLIGHT_HOTKEY_MAP.get(letter)
+            if topic is None or self._open or self._in_game_blocked or self._text_input_blocked:
+                return False
+            self._enqueue(f'hud:{topic}')
+            return True
+
     def _is_toggle_vk(self, vk: int) -> bool:
         if vk == self._toggle_vk:
             return True
@@ -214,6 +329,15 @@ class DashboardKeyGate:
                    live_modifiers: tuple[bool, bool, bool] | None = None,
                    alt_sides: tuple[bool, bool] | None = None) -> bool:
         """Return True iff the key event should be consumed by the dashboard or flight hotkeys."""
+        taken = self._takes(vk, is_down, live_modifiers, alt_sides)
+        with self._lock:
+            if is_down and not taken:
+                self._passed_down.add(vk)
+            elif not is_down:
+                self._passed_down.discard(vk)
+        return taken
+
+    def _takes(self, vk: int, is_down: bool, live_modifiers: tuple[bool, bool, bool] | None, alt_sides: tuple[bool, bool] | None) -> bool:
         with self._lock:
             if vk in _VK_MODIFIERS:
                 if is_down:
@@ -242,12 +366,29 @@ class DashboardKeyGate:
                 left_alt_down = _VK_LEFT_ALT in self._held_modifiers
                 right_alt_down = _VK_RIGHT_ALT in self._held_modifiers
 
+            if not self._open:
+                taken = self._search_key(vk, alt_down, ctrl_down, shift_down)
+                if taken is not None:
+                    return taken
+
             is_toggle = self._is_toggle_vk(vk)
             if is_toggle and vk in self._suppressed_vks:
                 # Suppress OS key-repeat while the initial toggle press is still held.
                 return True
             if is_toggle:
                 self._toggle_attempts += 1
+
+            # Letters are always left to the Galaxy Map, so there the walk's own flag says whether somebody types.
+            special_keys = (WALK_KEY_MAP if self._walk_keys_active
+                            else OBJECT_KEY_MAP if self._object_keys_active and not self._text_input_blocked else None)
+            if (special_keys and not self._open and not alt_down and not (ctrl_down and shift_down)
+                    and not self._in_game_blocked):
+                topic = special_keys.get((vk, 'ctrl' if ctrl_down else 'shift' if shift_down else ''))
+                if topic is not None:
+                    if vk not in self._suppressed_vks:  # a held key counts once
+                        self._suppressed_vks.add(vk)
+                        self._enqueue(f'hud:{topic}')
+                    return True
 
             # Never interfere with Ctrl+Alt+* global hotkeys or arbitrary Ctrl chords.
             if ctrl_down:
@@ -283,11 +424,14 @@ class DashboardKeyGate:
                     # (e.g. Space/Enter held across worker auto-close, Escape,
                     # Left Alt + letter flight hotkeys, or blocked boost Tab).
                     return True
-                # One-stroke flight telemetry hotkeys: Left Alt + letter.
-                if (left_alt_down and not right_alt_down and not shift_down
-                        and not self._in_game_blocked
-                        and not self._text_input_blocked and 0x41 <= vk <= 0x5A):
-                    topic = FLIGHT_HOTKEY_MAP.get(chr(vk).lower())
+                # One-stroke flight telemetry hotkeys: Left Alt + letter, or an arrow while Details text is open.
+                if left_alt_down and not right_alt_down and not shift_down and not self._in_game_blocked:
+                    if not 0x41 <= vk <= 0x5A:
+                        # The arrows type nothing, so they also work on the Galaxy Map, where letters are left alone.
+                        # There is nothing to read line by line while a text field has the focus.
+                        topic = LINE_READER_VK_MAP.get(vk) if self._line_reader_active else None
+                    else:
+                        topic = None if self._text_input_blocked else FLIGHT_HOTKEY_MAP.get(chr(vk).lower())
                     if topic is not None:
                         self._suppressed_vks.add(vk)
                         self._enqueue(f'hud:{topic}')

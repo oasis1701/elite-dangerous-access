@@ -287,7 +287,8 @@ class CargoAndLtsOffsetTests(unittest.TestCase):
                     self.assertEqual(snap.nav_target.locked_target_id, 4242)
                     self.assertEqual(snap.nav_target.body_address, 0x0D0014E25FFE4B78)
                     self.assertEqual(snap.nav_target.target_radius_m, 12345.0)
-                    self.assertEqual(snap.nav_target.target_type_name, 'starport')
+                    # +0x184 was 1 for a surface port and for a Coriolis on 4.5.0.2, so it is not read as a kind.
+                    self.assertIsNone(snap.nav_target.target_type_code)
 
                     csess = _build_cargo_items_session(
                         BUILD_4502,
@@ -383,6 +384,35 @@ class CargoAndLtsOffsetTests(unittest.TestCase):
         missing_prof = validate_profile_dict(missing)
         self.assertIsNone(resolve_cargo_bay_offsets(BUILD_4502, profile=missing_prof))
         self.assertIsNone(resolve_location_targeting_offsets(BUILD_4502, profile=missing_prof))
+
+    def test_a_hold_of_700_tons_is_read(self) -> None:
+        sess = _build_cargo_items_session(BUILD_4502, vec_count_off=0x428)
+        big = bytearray(700 * 0x60)
+        for idx in range(700):
+            struct.pack_into('<Q', big, idx * 0x60 + 0x18, 0x20EC3000100)
+        sess.put_heap(0x20EC2000000, big)
+        struct.pack_into('<Q', sess._heap[0x20EC1000000], INST_OFFSET + 0x428, 700)
+        items = NativeLoadoutCargoReader().read_cargo_items_in_packet(sess, sess.game, build_id=BUILD_4502, player_ship_entity=SHIP_ENTITY)
+        self.assertEqual([(i.name, i.count) for i in items], [('gold', 700)])
+
+    def test_another_ships_hold_is_never_read_as_ours(self) -> None:
+        sess = _build_cargo_items_session(BUILD_4502, vec_count_off=0x428)
+        slab, stride, ours = sess._heap[0x20EC1000000], 0x800, 0x20EB0009000
+        slab.extend(bytes(0x2000 - len(slab)))  # as big as a real list, so that it is searched
+        struct.pack_into('<Q', slab, 0x48, 0x2000)
+        reader = NativeLoadoutCargoReader()
+
+        def tons():
+            items = reader.read_cargo_items_in_packet(sess, sess.game, build_id=BUILD_4502, player_ship_entity=ours)
+            return None if items is None else sum(i.count for i in items)
+
+        self.assertIsNone(tons())  # only the hold of another ship is there yet, as right after a jump
+        self.assertIsNone(tons())
+        second = INST_OFFSET + stride
+        slab[second:second + 0x40] = slab[INST_OFFSET:INST_OFFSET + 0x40]
+        struct.pack_into('<Q', slab, second + 0x38, ours)
+        struct.pack_into('<QQ', slab, second + 0x428, 1, 0x20EC2000000)
+        self.assertEqual(tons(), 1)  # ours, found although the other one is still the first
 
 
 if __name__ == '__main__':

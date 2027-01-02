@@ -6,6 +6,7 @@ import re
 from elite_access.native_client import NativeReadError
 from native.menu_discovery import DiscoveryPacket
 from native.menu_watch_probe import PacketAnchorChanged
+from native.scaleform.cuts import note_limit
 from native.scaleform.focus_format import (
     _clean_text_token,
     _looks_like_description_sentence,
@@ -13,7 +14,7 @@ from native.scaleform.focus_format import (
     _sanitize_scaleform_text,
     _text_priority,
 )
-from native.scaleform.labels import ICON_CLASS_LABELS, _short_class_name
+from native.scaleform.labels import ICON_CLASS_LABELS, _short_class_name, _split_words
 from native.scaleform import memory as _mem
 from native.scaleform.models import UIReadAborted, UISessionCache
 
@@ -34,7 +35,7 @@ def _label_from_slot_metadata(
         ):
             stem = short[:-4]
             if stem:
-                return re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', stem)
+                return _split_words(stem)
     group_raw = _mem._read_string_field_fast(graph, obj, '_groupName', cache)
     if group_raw:
         cleaned = group_raw.strip().strip('$').rstrip(';')
@@ -142,9 +143,13 @@ def _collect_structured_texts(
     def _walk(cur: dict, inherited_name: str, depth: int) -> tuple[list[tuple[str, str]], list[str]]:
         """Return (raw_leaf_pairs, formatted_rows)."""
         addr = cur['address']
-        if depth > 14 or len(visited) >= max_nodes or addr in visited:
+        if addr in visited or cur.get('own_visible') is False:
             return [], []
-        if cur.get('own_visible') is False:
+        if depth > 14:
+            note_limit('structured_depth', node, 14)
+            return [], []
+        if len(visited) >= max_nodes:
+            note_limit('structured_texts', node, max_nodes)
             return [], []
         cname = cur.get('name') or ''
         if cname in _STRUCTURED_SKIP_NAMES:
@@ -182,11 +187,12 @@ def _collect_structured_texts(
 
         direct_pairs: list[tuple[str, str]] = []
         child_results: list[tuple[list[tuple[str, str]], list[str]]] = []
-        for ch in children[:48]:
-            if len(visited) >= max_nodes:
-                break
+        for ch in children:
             if ch.get('own_visible') is False:
                 continue
+            if len(visited) >= max_nodes:
+                note_limit('structured_texts', node, max_nodes)
+                break
             ch_name = ch.get('name') or ''
             if ch_name in _STRUCTURED_SKIP_NAMES:
                 continue
@@ -296,7 +302,9 @@ def _collect_structured_texts(
     return tuple(deduped), description
 
 
-def _collect_named_texts(graph: DiscoveryPacket, node: dict, *, max_nodes: int = 48) -> list[tuple[str, str]]:
+def _collect_named_texts(
+    graph: DiscoveryPacket, node: dict, *, max_nodes: int = 48, note: bool = True,
+) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     queue = [node]
     seen: set[int] = set()
@@ -327,9 +335,11 @@ def _collect_named_texts(graph: DiscoveryPacket, node: dict, *, max_nodes: int =
                 raise
             except Exception:
                 children = ()
-            for ch in children[:32]:
-                if ch['address'] not in seen:
+            for ch in children:
+                if ch['address'] not in seen and ch.get('own_visible') is not False:
                     queue.append(ch)
+    if note and queue:
+        note_limit('named_texts', node, max_nodes)
     return out
 
 
@@ -365,7 +375,7 @@ def _find_icon_labels(
                 ):
                     stem = short[:-4]
                     if stem:
-                        generic_candidate = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', stem)
+                        generic_candidate = _split_words(stem)
                 elif generic_candidate is None and short.startswith('RP_') and len(short) > 3:
                     generic_candidate = short[3:].replace('_', ' ').strip() or None
             except (NativeReadError, UIReadAborted, PacketAnchorChanged):
@@ -383,21 +393,6 @@ def _find_icon_labels(
                 if ch['address'] not in seen:
                     queue.append(ch)
     return None, generic_candidate
-
-
-def _find_icon_label(
-    graph: DiscoveryPacket,
-    node: dict,
-    cache: UISessionCache | None,
-    *,
-    max_nodes: int = 24,
-    exact_only: bool = False,
-) -> str | None:
-    """Resolve an icon-only button's label from its embedded *Icon Flash asset class."""
-    exact, generic = _find_icon_labels(graph, node, cache, max_nodes=max_nodes)
-    if exact is not None:
-        return exact
-    return None if exact_only else generic
 
 
 def _find_descendant_visible(graph: DiscoveryPacket, node: dict, target_name: str, *, max_nodes: int = 24) -> bool | None:
@@ -664,7 +659,7 @@ def _read_node_first_text(graph: DiscoveryPacket, node: dict | None, *, max_node
             raise
         except Exception:
             return None
-    texts, _ = _order_and_clean_texts(_collect_named_texts(graph, node, max_nodes=max_nodes))
+    texts, _ = _order_and_clean_texts(_collect_named_texts(graph, node, max_nodes=max_nodes, note=False))
     return texts[0] if texts else None
 
 

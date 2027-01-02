@@ -14,7 +14,7 @@ from native.focus_manager_domain import VT
 from native.test_abc_original_body import ABCMemory, enc
 from native.test_current_enabled_contract import EnabledContractTests
 from native.test_registered_ui_probe import RegisteredProbeTests
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 
 class SignalMemory(ABCMemory):

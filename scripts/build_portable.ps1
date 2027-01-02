@@ -220,6 +220,7 @@ try {
         'access.py',
         'access_gui.py',
         'EliteDangerousAccess.bat',
+        'StartMod.bat',
         'pyproject.toml',
         'README.md',
         'README-kr.md',

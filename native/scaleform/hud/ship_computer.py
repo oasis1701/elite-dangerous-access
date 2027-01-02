@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from elite_access.native_client import NativeReadError
@@ -9,6 +10,7 @@ from native.current_menu_probe import BUILD_ID, Limits, identity_key, number
 from native.menu_discovery import DiscoveryPacket
 from native.menu_watch_probe import PacketAnchorChanged
 from native.module_watch import ModuleWatchReads
+from native.scaleform._i18n import _pick
 from native.scaleform.dom import (
     _clean_hud_text,
     _collect_named_texts,
@@ -22,19 +24,11 @@ from native.scaleform.hud._fast_root import (
     capture_hud_fast_entry,
     validate_hud_roots_fast,
 )
-from native.scaleform.hud._ship_computer_helpers import (  # noqa: F401
-    _UNSET,
-    _dedup_adjacent_brackets,
-    _is_check_item_completed as _impl_is_check_item_completed,
-    _read_headlocked_text_app as _impl_read_headlocked_text_app,
-    _read_log_entry_text as _impl_read_log_entry_text,
-    _read_notification_queue_text as _impl_read_notification_queue_text,
-    _read_objectives_panel as _impl_read_objectives_panel,
-    _read_tutorial_app as _impl_read_tutorial_app,
-)
+from native.scaleform.labels import _short_class_name
 from native.scaleform.memory import (
     _cached_class_name,
     _display_node_with_name,
+    _read_dynamic_object_strings,
     _read_field_fast,
     _read_reference_fast,
     _read_string_field_fast,
@@ -47,61 +41,473 @@ from native.scaleform.resources import (
     _sort_resources_for_classes,
     _validate_group_non_target_holders,
 )
+from native.scaleform.screens._batch import parts_by_name, text_below, texts_by_name
 from native.ui_scheduler_discovery import read_ui_scheduler_components
 
 
-_SHIP_COMPUTER_APP_CLASSES = frozenset({
-    'CockpitInfoPanelApp',
-    'HeadlockedTextApp',
-    'TutorialApp',
+_OVERLAY_CLASSES = frozenset({'HeadlockedTextApp', 'TutorialApp', 'HumanoidHUDApp', 'HumanoidMarkersApp'})  # the last two are there only on foot
+_SHIP_COMPUTER_APP_CLASSES = _OVERLAY_CLASSES | {'CockpitInfoPanelApp'}
+
+
+_DUP_BRACKET_RE = re.compile(r'(\[[^\[\]]+\])(?:\s+\1)+', re.IGNORECASE)
+_LABEL_PARTS = ('objectName', 'objectState', 'state', 'action', 'binding')
+_CHECK_ITEM_DONE_NAMES = frozenset({
+    'check', 'checkmark', 'checked', 'tick', 'tickicon',
+    'complete', 'completed', 'completeicon', 'completedicon', 'done', 'successicon',
 })
+_CHECK_ITEM_DONE_CLASS_TOKENS = ('tick', 'checkmark', 'completeicon', 'completedicon', 'successicon')
 
 
-def _read_notification_queue_text(graph, content, field_name, cache, *, q_ref=_UNSET):
-    return _impl_read_notification_queue_text(
-        graph, content, field_name, cache, q_ref=q_ref,
-        read_field_fn=_read_field_fast, read_ref_fn=_read_reference_fast,
-        display_node_for_ref_fn=_display_node_for_ref,
+_UNSET = object()
+
+
+def _dedup_adjacent_brackets(text: str) -> str:
+    return _DUP_BRACKET_RE.sub(r'\1', text)
+
+
+def _with_pauses(pieces: list[str]) -> str:
+    """The separate texts of a banner as one line, with a comma before a number and a full stop before anything else."""
+    line = pieces[0]
+    for piece in pieces[1:]:
+        line += (', ' if piece.isdigit() else ' ' if line[-1] in '.,:;!?' else '. ') + piece
+    return line
+
+
+def _read_notification_queue_text(
+    graph: DiscoveryPacket,
+    content: dict,
+    field_name: str,
+    cache: UISessionCache | None,
+    *,
+    q_ref: Any = _UNSET,
+) -> str | None:
+    """Read active text from a NotificationQueue ONLY while visibly showing a message."""
+    if q_ref is _UNSET:
+        q_ref = _read_reference_fast(graph, content, field_name, cache)
+    if q_ref is None or q_ref.get('own_visible') is not True:
+        return None
+    showing = _read_field_fast(graph, q_ref, '_showingMessage', 'boolean', cache)
+    if showing is not True:
+        return None
+    cur_ref = _read_reference_fast(graph, q_ref, '_currentNotification', cache)
+    if cur_ref is None or cur_ref.get('own_visible') is not True:
+        return None
+    cur_node = _display_node_for_ref(graph, cur_ref)
+    if cur_node is None:
+        return None
+    pairs = _collect_named_texts(graph, cur_node, max_nodes=24)
+    total = None
+    if any(name == 'discoveryAmountField' for name, _raw in pairs):
+        # The number on a Codex banner still shows the old total at first, so take the new one from the message.
+        total = _read_dynamic_object_strings(
+            graph, cur_ref, '_data', ('totalCollected',), cache, scalars=True).get('totalCollected')
+    seen_vals: list[str] = []
+    for fname, raw in pairs:
+        if fname == 'discoveryAmountField' and type(total) is int:
+            raw = str(total)
+        elif fname == 'descriptionField':  # one fact to a line
+            raw = ', '.join(part.strip() for part in raw.splitlines() if part.strip())
+        cleaned = _clean_hud_text(raw)
+        if cleaned and not cleaned.startswith('&') and cleaned not in seen_vals:
+            seen_vals.append(cleaned)
+    return _with_pauses(seen_vals) if seen_vals else None
+
+
+def _read_log_entry_text(
+    graph: DiscoveryPacket,
+    child_node: dict,
+    cache: UISessionCache | None,
+) -> str | None:
+    """Read the complete raw text of a components::LogEntry (preferring _entryText)."""
+    try:
+        entry_obj = graph.from_display(child_node['address'], child_node['owner_slot'])
+        raw = _read_string_field_fast(graph, entry_obj, '_entryText', cache)
+        cleaned = _clean_hud_text(raw)
+        if cleaned:
+            return cleaned
+    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+        raise
+    except Exception:
+        pass
+    try:
+        for _fname, txt in _collect_named_texts(graph, child_node, max_nodes=6):
+            cleaned = _clean_hud_text(txt)
+            if cleaned:
+                return cleaned
+    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+        raise
+    except Exception:
+        pass
+    return None
+
+
+def _read_objectives_panel(
+    graph: DiscoveryPacket,
+    content: dict,
+    cache: UISessionCache | None,
+    *,
+    nps_ref: Any = _UNSET,
+) -> tuple[dict[str, Any], ...]:
+    """Read live tutorial/scenario objectives from CockpitInfoPanelApp.notificationPanelStack.objectivesPanel."""
+    try:
+        if nps_ref is _UNSET:
+            nps_ref = _read_reference_fast(graph, content, 'notificationPanelStack', cache)
+        if nps_ref is None or nps_ref.get('own_visible') is not True:
+            return ()
+        op_ref = _read_reference_fast(graph, nps_ref, 'objectivesPanel', cache)
+        if op_ref is None or op_ref.get('own_visible') is not True:
+            return ()
+        dp_ref = _read_reference_fast(graph, op_ref, '_dataPane', cache)
+        if dp_ref is not None and dp_ref.get('own_visible') is False:
+            return ()
+        start_node = (
+            _display_node_for_ref(graph, dp_ref)
+            if dp_ref is not None
+            else _display_node_for_ref(graph, op_ref)
+        )
+        if start_node is None:
+            return ()
+
+        items: list[dict[str, Any]] = []
+        stack: list[tuple[dict, int]] = [(start_node, 0)]
+        seen_addrs: set[int] = set()
+        visited = 0
+        while stack and visited < 96 and len(items) < 16:
+            node, depth = stack.pop()
+            addr = node.get('address')
+            if not addr or addr in seen_addrs:
+                continue
+            seen_addrs.add(addr)
+            if node.get('own_visible') is False or node.get('kind') != 'container':
+                continue
+            visited += 1
+
+            obj = None
+            cls_n: str | None = None
+            try:
+                obj = graph.from_display(addr, node['owner_slot'])
+                cls_n = _cached_class_name(graph, obj, cache)
+            except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+                raise
+            except Exception:
+                obj = None
+                cls_n = None
+
+            if cls_n == 'elite.skins::ScrollPaneSkin':
+                continue
+            if cls_n == 'components.notificationPanels::ObjectiveItemRenderer' and obj is not None:
+                label = _read_text_ref(graph, obj, 'labelField', cache)
+                if not label or label.startswith('&'):
+                    continue
+                orefs = _batch_refs(
+                    graph, obj, ('childIcon', 'successIcon', 'failureIcon', 'progressCounter'),
+                    cache, single_fn=_read_reference_fast,
+                )
+                child_ref = orefs.get('childIcon')
+                is_child = bool(child_ref is not None and child_ref.get('own_visible') is True)
+                succ_ref = orefs.get('successIcon')
+                succeeded = bool(succ_ref is not None and succ_ref.get('own_visible') is True)
+                fail_ref = orefs.get('failureIcon')
+                failed = bool(fail_ref is not None and fail_ref.get('own_visible') is True)
+                outcome = _read_text_ref(graph, obj, 'outcomeField', cache)
+                if outcome and outcome.startswith('&'):
+                    outcome = None
+                time_rem = _read_text_ref(graph, obj, 'timeRemainingField', cache)
+                if time_rem and time_rem.startswith('&'):
+                    time_rem = None
+                progress: str | None = None
+                pc_ref = orefs.get('progressCounter')
+                if pc_ref is not None and pc_ref.get('own_visible') is True:
+                    pc_node = _display_node_for_ref(graph, pc_ref)
+                    if pc_node is not None:
+                        pc_vals: list[str] = []
+                        for _fn, raw_pc in _collect_named_texts(graph, pc_node, max_nodes=8):
+                            c_pc = _clean_hud_text(raw_pc)
+                            if c_pc and not c_pc.startswith('&') and c_pc not in pc_vals:
+                                pc_vals.append(c_pc)
+                        if pc_vals:
+                            progress = ' '.join(pc_vals)
+                items.append({
+                    'label': label,
+                    'is_child': is_child,
+                    'progress': progress,
+                    'time_remaining': time_rem,
+                    'outcome': outcome,
+                    'succeeded': succeeded,
+                    'failed': failed,
+                })
+                continue
+
+            if depth < 6:
+                try:
+                    children = graph.menu.children(node)
+                except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+                    raise
+                except Exception:
+                    children = []
+                for ch in reversed(children):
+                    stack.append((ch, depth + 1))
+
+        return tuple(items)
+    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+        raise
+    except Exception:
+        return ()
+
+
+def _read_headlocked_text_app(
+    graph: DiscoveryPacket,
+    root: dict,
+    root_addr: int,
+    cache: UISessionCache | None,
+) -> str | None:
+    """Read center-screen prompt from HeadlockedTextApp.content.displayBox ONLY when visibly shown."""
+    try:
+        root_node = graph.nodes.get(root_addr, {})
+        if root_node.get('own_visible') is not True:
+            return None
+        content = _read_reference_fast(graph, root, 'content', cache)
+        if content is None or content.get('own_visible') is not True:
+            return None
+        db = _read_reference_fast(graph, content, 'displayBox', cache)
+        if db is None or db.get('own_visible') is not True:
+            return None
+        intr = _read_reference_fast(graph, db, 'interior', cache)
+        if intr is None or intr.get('own_visible') is False:
+            return None
+        txt = _read_text_ref(graph, intr, 'textField', cache)
+        if not txt:
+            intr_node = _display_node_for_ref(graph, intr)
+            if intr_node is not None:
+                for _fn, raw in _collect_named_texts(graph, intr_node, max_nodes=8):
+                    cleaned = _clean_hud_text(raw)
+                    if cleaned and not cleaned.startswith('&'):
+                        txt = cleaned
+                        break
+        if txt and not txt.startswith('&'):
+            return txt
+        return None
+    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+        raise
+    except Exception:
+        return None
+
+
+def _read_foot_prompt(graph: DiscoveryPacket, root: dict, root_addr: int) -> str | None:
+    """What the display on foot offers now, such as "Sidewinder, Press [E] to Board Ship"."""
+    node = _display_node_with_name(graph, root_addr, path=[])
+    if node is None or node.get('own_visible') is False or root.get('own_visible') is False:
+        return None
+    stack = parts_by_name(graph, node, ('notificationsStack',), depth=6).get('notificationsStack')
+    lines = texts_by_name(graph, stack)
+    return ', '.join(lines[name] for name in ('titleField', 'messageField') if lines.get(name)) or None
+
+
+def _read_foot_label(graph: DiscoveryPacket, root: dict, root_addr: int) -> str | None:
+    """The label beside the thing that the player can use now: its name, its state, what a key does and the key, such as "Express Lift, Interact, [E]"."""
+    node = _display_node_with_name(graph, root_addr, path=[])
+    if node is None or node.get('own_visible') is False or root.get('own_visible') is False:
+        return None
+    parts = parts_by_name(graph, node, _LABEL_PARTS, depth=8)
+    if 'objectName' not in parts or 'action' not in parts:
+        return None
+    return ', '.join(text for name in _LABEL_PARTS if (text := text_below(graph, parts.get(name)))) or None
+
+
+def _check_bool_int_flags(
+    graph: DiscoveryPacket,
+    obj: dict,
+    fields: tuple[str, ...],
+    cache: UISessionCache | None,
+) -> bool | None:
+    bvals = _batch_fields(
+        graph, obj, tuple((f, 'boolean') for f in fields), cache, single_fn=_read_field_fast,
     )
-
-
-def _read_log_entry_text(graph, child_node, cache):
-    return _impl_read_log_entry_text(
-        graph, child_node, cache, read_string_fn=_read_string_field_fast,
+    for f in fields:
+        bv = bvals.get(f)
+        if bv is True:
+            return True
+        if bv is False:
+            return False
+    ivals = _batch_fields(
+        graph, obj, tuple((f, 'int32') for f in fields), cache, single_fn=_read_field_fast,
     )
+    for f in fields:
+        iv = ivals.get(f)
+        if type(iv) is int:
+            if iv == 1:
+                return True
+            if iv == 0:
+                return False
+    return None
 
 
-def _read_objectives_panel(graph, content, cache, *, nps_ref=_UNSET):
-    return _impl_read_objectives_panel(
-        graph, content, cache, nps_ref=nps_ref,
-        read_ref_fn=_read_reference_fast, read_text_fn=_read_text_ref,
-        class_name_fn=_cached_class_name, display_node_for_ref_fn=_display_node_for_ref,
+def _is_check_item_completed(
+    graph: DiscoveryPacket,
+    node: dict,
+    obj: dict,
+    cache: UISessionCache | None,
+) -> bool:
+    """Fail-closed check for an explicitly verified completed/checked indicator on CheckItemRenderer."""
+    direct = _check_bool_int_flags(
+        graph, obj, ('_checked', 'checked', '_completed', 'completed'), cache,
     )
+    if direct is not None:
+        return direct
+
+    data_ref = _read_reference_fast(graph, obj, '_data', cache)
+    if isinstance(data_ref, dict):
+        nested = _check_bool_int_flags(
+            graph, data_ref, ('checked', 'completed', '_checked', '_completed'), cache,
+        )
+        if nested is not None:
+            return nested
+
+    queue: list[tuple[dict, int]] = [(node, 0)]
+    seen: set[int] = set()
+    while queue and len(seen) < 16:
+        cur, depth = queue.pop(0)
+        addr = cur.get('address')
+        if not addr or addr in seen:
+            continue
+        seen.add(addr)
+        if cur.get('own_visible') is False:
+            continue
+        if addr != node.get('address'):
+            cname = (cur.get('name') or '').strip().lower()
+            if cname in _CHECK_ITEM_DONE_NAMES and cur.get('own_visible') is True:
+                return True
+            if cur.get('kind') == 'container' and cur.get('own_visible') is True:
+                try:
+                    cobj = graph.from_display(addr, cur['owner_slot'])
+                    ccls = _short_class_name(_cached_class_name(graph, cobj, cache)).lower()
+                except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+                    raise
+                except Exception:
+                    ccls = ''
+                if ccls and any(tok in ccls for tok in _CHECK_ITEM_DONE_CLASS_TOKENS):
+                    return True
+        if depth < 3 and cur.get('kind') == 'container':
+            try:
+                children = graph.menu.children(cur)
+            except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+                raise
+            except Exception:
+                children = ()
+            for ch in children[:16]:
+                ch_addr = ch.get('address')
+                if ch_addr and ch_addr not in seen:
+                    queue.append((ch, depth + 1))
+    return False
 
 
-def _read_headlocked_text_app(graph, root, root_addr, cache):
-    return _impl_read_headlocked_text_app(
-        graph, root, root_addr, cache,
-        read_ref_fn=_read_reference_fast, read_text_fn=_read_text_ref,
-        display_node_for_ref_fn=_display_node_for_ref,
-    )
+def _read_tutorial_app(
+    graph: DiscoveryPacket,
+    root: dict,
+    root_addr: int,
+    cache: UISessionCache | None,
+) -> tuple[tuple[str, ...], str | None]:
+    """Read Training Simulation TutorialApp._content (checklistPanel + controlInfoPanel) when visible."""
+    try:
+        root_node = graph.nodes.get(root_addr, {})
+        if root_node.get('own_visible') is not True:
+            return (), None
+        crefs = _batch_refs(graph, root, ('_content', 'content'), cache, single_fn=_read_reference_fast)
+        content = crefs.get('_content') or crefs.get('content')
+        if content is None or content.get('own_visible') is not True:
+            return (), None
 
+        panel_refs = _batch_refs(
+            graph, content, ('checklistPanel', 'controlInfoPanel'), cache, single_fn=_read_reference_fast,
+        )
+        checklist: list[str] = []
+        cp_ref = panel_refs.get('checklistPanel')
+        if cp_ref is not None and cp_ref.get('own_visible') is True:
+            title = _read_text_ref(graph, cp_ref, 'titleField', cache)
+            if title and not title.startswith('&'):
+                checklist.append(title)
+            cp_node = _display_node_for_ref(graph, cp_ref)
+            if cp_node is not None:
+                stack: list[tuple[dict, int]] = [(cp_node, 0)]
+                seen_addrs: set[int] = set()
+                visited = 0
+                while stack and visited < 96 and len(checklist) < 20:
+                    node, depth = stack.pop()
+                    addr = node.get('address')
+                    if not addr or addr in seen_addrs:
+                        continue
+                    seen_addrs.add(addr)
+                    if node.get('own_visible') is False or node.get('kind') != 'container':
+                        continue
+                    visited += 1
+                    obj = None
+                    cls_n: str | None = None
+                    try:
+                        obj = graph.from_display(addr, node['owner_slot'])
+                        cls_n = _cached_class_name(graph, obj, cache)
+                    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+                        raise
+                    except Exception:
+                        obj = None
+                        cls_n = None
+                    if cls_n == 'components::HeaderItemRenderer' and obj is not None:
+                        lbl = _read_text_ref(graph, obj, 'labelField', cache)
+                        if lbl and not lbl.startswith('&') and lbl not in checklist:
+                            checklist.append(lbl)
+                        continue
+                    if cls_n == 'components::CheckItemRenderer' and obj is not None:
+                        lbl = _read_text_ref(graph, obj, 'labelField', cache)
+                        bind = _read_text_ref(graph, obj, 'bindingField', cache)
+                        if lbl and lbl.startswith('&'):
+                            lbl = None
+                        if bind and bind.startswith('&'):
+                            bind = None
+                        if lbl:
+                            lbl = _dedup_adjacent_brackets(lbl)
+                        if bind:
+                            bind = _dedup_adjacent_brackets(bind)
+                        entry = None
+                        if lbl and bind and bind.casefold() not in lbl.casefold():
+                            entry = f'{lbl}: {bind}'
+                        elif lbl:
+                            entry = lbl
+                        elif bind:
+                            entry = bind
+                        if entry:
+                            entry = _dedup_adjacent_brackets(entry)
+                            if _is_check_item_completed(
+                                graph, node, obj, cache,
+                            ):
+                                entry = f"{entry}, {_pick('완료', 'completed')}"
+                            if entry not in checklist:
+                                checklist.append(entry)
+                        continue
+                    if depth < 6:
+                        try:
+                            children = graph.menu.children(node)
+                        except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+                            raise
+                        except Exception:
+                            children = []
+                        for ch in reversed(children):
+                            stack.append((ch, depth + 1))
 
-def _is_check_item_completed(graph, node, obj, cache):
-    return _impl_is_check_item_completed(
-        graph, node, obj, cache,
-        read_field_fn=_read_field_fast, read_ref_fn=_read_reference_fast,
-        class_name_fn=_cached_class_name,
-    )
+        control_info: str | None = None
+        cip_ref = panel_refs.get('controlInfoPanel')
+        if cip_ref is not None and cip_ref.get('own_visible') is True:
+            parts: list[str] = []
+            for fld in ('titleField', 'buttonPressedField', 'boundToField', 'descriptionField'):
+                val = _read_text_ref(graph, cip_ref, fld, cache)
+                if val and not val.startswith('&') and val not in parts:
+                    parts.append(val)
+            if parts:
+                control_info = ', '.join(parts)
 
-
-def _read_tutorial_app(graph, root, root_addr, cache):
-    return _impl_read_tutorial_app(
-        graph, root, root_addr, cache,
-        read_field_fn=_read_field_fast, read_ref_fn=_read_reference_fast,
-        read_text_fn=_read_text_ref, class_name_fn=_cached_class_name,
-        display_node_for_ref_fn=_display_node_for_ref,
-    )
+        return tuple(checklist), control_info
+    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+        raise
+    except Exception:
+        return (), None
 
 
 def read_ship_computer_hud(
@@ -148,6 +554,7 @@ def read_ship_computer_hud(
     alarm_text: str | None = None
     flight_alarm_text: str | None = None
     generic_message: str | None = None
+    drive_prompt: str | None = None
     life_support_visible = False
     life_support_time: str | None = None
     life_support_label: str | None = None
@@ -162,12 +569,14 @@ def read_ship_computer_hud(
     headlocked_text: str | None = None
     tutorial_checklist: tuple[str, ...] = ()
     tutorial_control_info: str | None = None
+    foot_prompt: str | None = None
+    foot_label: str | None = None
     packet_end = None
     failed = False
 
     def _read_info_panel_root(graph: DiscoveryPacket, root: dict) -> None:
         nonlocal log_last_index, log_num_added, log_any_visible
-        nonlocal middle_notif, right_notif, alarm_text, flight_alarm_text, generic_message
+        nonlocal middle_notif, right_notif, alarm_text, flight_alarm_text, generic_message, drive_prompt
         nonlocal life_support_visible, life_support_time, life_support_label, danger_visible
         nonlocal nav_alarm_state, prox_alarm_state, missile_alarm_state, flight_alarm_state
         nonlocal alarm_active, flight_alarm_active, objectives
@@ -212,7 +621,7 @@ def read_ship_computer_hud(
             graph,
             content,
             ('dangerIndicator', 'lifeSupportAlarm', 'middleNotification',
-             'rightNotification', 'notificationPanelStack', 'logPanel'),
+             'rightNotification', 'notificationPanelStack', 'logPanel', 'hyperspaceTimer'),
             cache,
             single_fn=_read_reference_fast,
         )
@@ -233,6 +642,11 @@ def read_ship_computer_hud(
                     _pick_first_text(ls_texts, 'timeAlert', 'time')
                     or next((_clean_hud_text(v) for _n, v in ls_texts if ':' in (v or '')), None)
                 )
+
+        # The jump and Supercruise Assist prompt. The game hides the whole part when there is none.
+        timer_ref = sub_refs.get('hyperspaceTimer')
+        if timer_ref is not None and timer_ref.get('own_visible') is not False:
+            drive_prompt = _read_text_ref(graph, timer_ref, 'label', cache)
 
         # Active NotificationQueue banners (strictly gated on vis + _showingMessage).
         middle_notif = _read_notification_queue_text(
@@ -297,7 +711,15 @@ def read_ship_computer_hud(
                                     new_log_entries.append(txt)
 
     def _apply_overlay_root(cls_n: str, graph_o: DiscoveryPacket, root_o: dict, root_addr_o: int) -> None:
-        nonlocal headlocked_text, tutorial_checklist, tutorial_control_info, found_overlay
+        nonlocal headlocked_text, tutorial_checklist, tutorial_control_info, found_overlay, foot_prompt, foot_label
+        if cls_n == 'HumanoidHUDApp':
+            foot_prompt = _read_foot_prompt(graph_o, root_o, root_addr_o)
+            found_overlay = True  # also without a prompt, so that one that is gone is known to be gone
+            return
+        if cls_n == 'HumanoidMarkersApp':
+            foot_label = _read_foot_label(graph_o, root_o, root_addr_o)
+            found_overlay = True
+            return
         if cls_n == 'HeadlockedTextApp':
             hl = _read_headlocked_text_app(graph_o, root_o, root_addr_o, cache)
             if hl:
@@ -364,7 +786,7 @@ def read_ship_computer_hud(
             if fast_hit is not None:
                 for tgt in fast_hit['targets']:
                     cls_t, graph_t, root_t, r_addr_t = tgt['cls'], tgt['graph'], tgt['root'], tgt['root_addr']
-                    if cls_t in ('HeadlockedTextApp', 'TutorialApp'):
+                    if cls_t in _OVERLAY_CLASSES:
                         _apply_overlay_root(cls_t, graph_t, root_t, r_addr_t)
                     elif cls_t == 'CockpitInfoPanelApp' and not found_info:
                         found_info = True
@@ -395,7 +817,7 @@ def read_ship_computer_hud(
                     idx0 = cache.info_component_index
                     order = [idx0] + [i for i in order if i != idx0]
                 target_classes = (
-                    frozenset(('HeadlockedTextApp', 'TutorialApp'))
+                    _OVERLAY_CLASSES
                     if found_info
                     else _SHIP_COMPUTER_APP_CLASSES
                 )
@@ -448,7 +870,7 @@ def read_ship_computer_hud(
                             scan_clean = False
                             continue
 
-                        if cls in ('HeadlockedTextApp', 'TutorialApp'):
+                        if cls in _OVERLAY_CLASSES:
                             fast_targets.append({
                                 'comp_idx': comp_idx, 'res': res, 'node_addr': number(row['node']),
                                 'mgr': mgr, 'expected_root': root_addr, 'expected_holder': holder_addr,
@@ -478,7 +900,7 @@ def read_ship_computer_hud(
                     if hud_key == 'ship_computer_all':
                         missing_opt = not _SHIP_COMPUTER_APP_CLASSES.issubset(seen_cls)
                     elif hud_key == 'ship_computer_overlays':
-                        missing_opt = not {'HeadlockedTextApp', 'TutorialApp'}.issubset(seen_cls)
+                        missing_opt = not _OVERLAY_CLASSES.issubset(seen_cls)
                     else:
                         missing_opt = False
                     entry = capture_hud_fast_entry(
@@ -509,6 +931,7 @@ def read_ship_computer_hud(
         alarm_text=alarm_text,
         flight_alarm_text=flight_alarm_text,
         generic_message=generic_message,
+        drive_prompt=drive_prompt,
         life_support_visible=life_support_visible,
         life_support_time=life_support_time,
         life_support_label=life_support_label,
@@ -523,6 +946,8 @@ def read_ship_computer_hud(
         headlocked_text=headlocked_text,
         tutorial_checklist=tutorial_checklist,
         tutorial_control_info=tutorial_control_info,
+        foot_prompt=foot_prompt,
+        foot_label=foot_label,
         validated=True,
         elapsed_ms=packet_end.get('elapsed_ms', 0),
         request_count=io.count,

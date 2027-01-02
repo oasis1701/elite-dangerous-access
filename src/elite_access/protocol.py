@@ -178,6 +178,9 @@ class SpeechLease:
         return cls(**dict(value))
 
 
+FOLLOWS = ':follows'  # the end of the key of a menu line that adds to the one before and must not cut it off
+
+
 @dataclass(frozen=True)
 class SpeechMessage:
     text: str

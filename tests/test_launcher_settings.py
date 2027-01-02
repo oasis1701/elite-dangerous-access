@@ -90,6 +90,7 @@ class LauncherSettingsTests(unittest.TestCase):
             self.assertEqual(loaded_legacy.install_root, r'C:\Legacy\Elite')
             self.assertEqual(loaded_legacy.language, 'auto')
             self.assertTrue(loaded_legacy.proximity_audio_enabled)
+            self.assertFalse(loaded_legacy.srv_route_always)
 
     def test_proximity_audio_enabled_default_roundtrip_and_normalization(self):
         with tempfile.TemporaryDirectory() as td:
@@ -107,6 +108,14 @@ class LauncherSettingsTests(unittest.TestCase):
                 with self.subTest(bad_prox=bad):
                     norm = LauncherSettings.from_mapping({'proximity_audio_enabled': bad})
                     self.assertTrue(norm.proximity_audio_enabled)
+
+    def test_srv_route_always_is_off_until_it_is_switched_on(self):
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td)
+            self.assertFalse(load_launcher_settings(project).srv_route_always)
+            save_launcher_settings(project, LauncherSettings(srv_route_always=True))
+            self.assertTrue(load_launcher_settings(project).srv_route_always)
+            self.assertFalse(LauncherSettings.from_mapping({'srv_route_always': 'yes'}).srv_route_always)
 
     def test_eddn_enabled_defaults_false_roundtrips_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 import time
 from typing import Any
 
 from elite_access.native_client import NativeReadError
 from native.datastore_bridge import DataStoreBridge
 from native.menu_watch_probe import PacketAnchorChanged
+from native.scaleform.cuts import note_limit
 from native.status_bridge import LiveStatusSnapshot, NativeStatusBridge
 
 from .datastore_views import (
@@ -19,12 +21,16 @@ from .datastore_views import (
     parse_missions_view,
 )
 from .entity_readers import NativeEntityContext, NativeEntityContextReader
+from .galaxy_map_reader import NativeGalaxyMapReader
+from .route_end import RouteEndReader
+from .system_map_reader import NativeSystemMapReader
 from .loadout_readers import NativeLoadoutCargoReader
 from .mission_reader import NativeActiveMissionsReader
 from .models import (
     CargoItemView,
     DataFlowEvent,
     DataFlowSnapshot,
+    GalaxyMapSnapshot,
     MissionItemView,
     ModuleItemView,
     RouteHop,
@@ -52,6 +58,8 @@ _ROOT_SUBTREE_DEPTH: dict[str, int] = {
     'StarportMenu': 2,
     'ServerStatus': 2,
 }
+# One or two failures in a row are normal when the game moves things. More go into the session log (our own choice).
+_FAILED_READS_TO_NOTE = 3
 
 
 class DataFlowHub:
@@ -71,6 +79,7 @@ class DataFlowHub:
         loadout_reader: NativeLoadoutCargoReader | None = None,
         mission_reader: NativeActiveMissionsReader | None = None,
         route_reader: NativeRouteReader | None = None,
+        galaxy_map_reader: NativeGalaxyMapReader | None = None,
     ) -> None:
         self.datastore = datastore_bridge or DataStoreBridge()
         self.status_bridge = status_bridge or NativeStatusBridge()
@@ -78,6 +87,9 @@ class DataFlowHub:
         self.loadout_reader = loadout_reader or NativeLoadoutCargoReader()
         self.mission_reader = mission_reader or NativeActiveMissionsReader()
         self.route_reader = route_reader or NativeRouteReader()
+        self.galaxy_map_reader = galaxy_map_reader or NativeGalaxyMapReader()
+        self.system_map_reader = NativeSystemMapReader()
+        self.route_end_reader = RouteEndReader()
         self._identity: tuple[int | None, str | None, str, int] | None = None
         self._generation: int = 0
         self._latest: DataFlowSnapshot | None = None
@@ -90,14 +102,21 @@ class DataFlowHub:
         self._prev_hull_bucket: int | None = None
         self._events: deque[DataFlowEvent] = deque(maxlen=128)
         self._zero_frame_drops: int = 0
+        self._failed_reads: int = 0  # in a row
+
+    def _forget_places(self) -> None:
+        """Look for everything that is read in the one packet again, because its places move and go."""
+        for part in (self.datastore, self.entity_reader, self.loadout_reader, self.mission_reader, self.route_reader):
+            part.invalidate()
+        self.route_end_reader.forget_places()
 
     def invalidate(self) -> None:
-        self.datastore.invalidate()
+        self._forget_places()
+        self._failed_reads = 0
         self.status_bridge.invalidate()
-        self.entity_reader.invalidate()
-        self.loadout_reader.invalidate()
-        self.mission_reader.invalidate()
-        self.route_reader.invalidate()
+        self.galaxy_map_reader.invalidate()
+        self.system_map_reader.invalidate()
+        self.route_end_reader.invalidate()
         self._identity = None
         self._latest = None
         self._cached_subtrees.clear()
@@ -312,7 +331,7 @@ class DataFlowHub:
                     observed_mono=now_mono,
                 ))
 
-        # 1b-2. Silent native Missions snapshot event (syncs AccessibilityEngine._active_missions)
+        # 1b-2. Silent native Missions snapshot event (for MissionBook in elite_access/missions.py)
         missions_sig = tuple(
             (m.mission_id, m.name, m.destination_system, m.destination_station, m.reward)
             for m in cur.missions.active
@@ -344,7 +363,7 @@ class DataFlowHub:
             self._events.append(DataFlowEvent(
                 kind='Missions',
                 domain='missions',
-                payload={'event': 'Missions', 'Active': active_entries},
+                payload={'event': 'Missions', 'FromMemory': True, 'Active': active_entries},
                 observed_mono=now_mono,
             ))
 
@@ -452,6 +471,7 @@ class DataFlowHub:
         native_cargo_items: tuple[CargoItemView, ...] | None = None
         native_missions: tuple[MissionItemView, ...] | None = None
         native_route_hops: tuple[RouteHop, ...] | None = None
+        route_end: tuple[int, int] | None = None
         ship_ent_addr = getattr(ship_snapshot, 'ship_entity_addr', 0) if ship_snapshot is not None else 0
         packet_open = False
         try:
@@ -518,18 +538,17 @@ class DataFlowHub:
             native_route_hops = self.route_reader.read_in_packet(
                 session, game, build_id=build_id,
             )
+            if native_route_hops:
+                route_end = self.route_end_reader.read_in_packet(session, game, build_id=build_id)
 
             end_fn = getattr(session, 'end_retry', None) or getattr(session, 'end', None)
             end_res = end_fn() if callable(end_fn) else None
             packet_open = False
             if isinstance(end_res, dict) and end_res.get('validated', True) is not True:
-                self.loadout_reader.invalidate()
-                self.route_reader.invalidate()
-                return self._latest
-        except (PacketAnchorChanged, NativeReadError, ValueError, KeyError):
-            self.loadout_reader.invalidate()
-            self.route_reader.invalidate()
-            return self._latest
+                return self._read_failed('end of the packet')
+        except (PacketAnchorChanged, NativeReadError, ValueError, KeyError) as exc:
+            inside = exc.__traceback__.tb_next if exc.__traceback__ is not None else None
+            return self._read_failed(inside.tb_frame.f_code.co_qualname if inside is not None else 'read_snapshot')
         finally:
             if packet_open and getattr(session, 'packet_id', None) is not None:
                 discard = getattr(session, 'discard', None)
@@ -539,6 +558,7 @@ class DataFlowHub:
                     except Exception:
                         pass
 
+        self._failed_reads = 0
         # Commit staged subtree updates/evictions atomically only after packet validation.
         for ctx_name in evicted_roots:
             self._cached_subtrees.pop(ctx_name, None)
@@ -566,13 +586,14 @@ class DataFlowHub:
             native_route_hops=native_route_hops,
             prev=(prev.location_route if prev is not None else None),
         )
+        location_route = replace(location_route, route_end=self.route_end_reader.judge(
+            route_end, location_route.route_hops, prev.location_route.route_end if prev is not None else None))
         inventory_modules = parse_inventory_modules_view(
             _cached('PlayerData'),
             _cached('Spaceship'),
             _cached('CommanderMenuData'),
             ship_snapshot=ship_snapshot,
             status_snapshot=eff_status,
-            entity_ctx=entity_ctx,
             native_modules=native_modules,
             native_cargo_items=native_cargo_items,
             prev=(prev.inventory_modules if prev is not None else None),
@@ -607,3 +628,23 @@ class DataFlowHub:
         self._emit_deltas(prev, snap, ship_snapshot=ship_snapshot, status_snapshot=eff_status, now_mono=now)
         self._latest = snap
         return snap
+
+    def _read_failed(self, part: str) -> DataFlowSnapshot | None:
+        """Keep the snapshot from before. Whoever gets it can tell by ``captured_mono`` how old it is."""
+        self._forget_places()
+        self._failed_reads += 1
+        if self._failed_reads == _FAILED_READS_TO_NOTE:
+            note_limit('reader_failed', {'name': f'DataFlowHub: {part}'}, 0)
+        return self._latest
+
+    def read_system_map(self, session, game: dict[str, Any] | None):
+        """Read the open System Map (fail-closed by build)."""
+        ok, bid = self._ensure_identity(session, game)
+        shown = self.system_map_reader.read(session, {**(game or {}), 'build_id': bid}) if ok else None
+        self.route_end_reader.learn_from_map(shown)
+        return shown
+
+    def read_galaxy_map(self, session, game: dict[str, Any] | None, **wanted) -> GalaxyMapSnapshot | None:
+        """Read the Galaxy Map's camera and the stars around a place (fail-closed by build)."""
+        ok, bid = self._ensure_identity(session, game)
+        return self.galaxy_map_reader.read_galaxy_map(session, {'build_id': bid, **(game or {})}, **wanted) if ok else None

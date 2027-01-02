@@ -396,8 +396,8 @@ class ScaleformRootHudPerfTests(unittest.TestCase):
                 cache = UISessionCache(mem.module_base)
 
                 def _fake_from_display(self_g, addr: int, slot: int) -> dict:
-                    self_g.nodes[addr] = {'address': addr, 'owner_slot': slot, 'own_visible': False, 'kind': 'container'}
-                    return {'as3': addr + 0x100, 'traits': 0x777, 'display': addr, 'owner_slot': slot, 'own_visible': False}
+                    self_g.nodes[addr] = {'address': addr, 'owner_slot': slot, 'own_visible': True, 'kind': 'container'}
+                    return {'as3': addr + 0x100, 'traits': 0x777, 'display': addr, 'owner_slot': slot, 'own_visible': True}
 
                 with patch(f'{mod_path}.read_ui_scheduler_components', side_effect=lambda *_a, **_k: mem.registry_dict()), \
                      patch('native.menu_discovery.DiscoveryPacket.from_display', _fake_from_display), \

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from native.build_support import supported_features
@@ -17,6 +18,7 @@ from ..official_ingress import (
     official_diagnostic_breaks_continuity,
     ordered_official_batch,
 )
+from ..planetary_monitor import planet_here
 from ..product_provider import MenuObservation
 from ..ui import UIProvider
 from ..windows import HotkeyConflictError
@@ -24,7 +26,30 @@ from .constants import PRODUCT_RECOVERY, PRODUCT_STOPPED
 from .lifecycle import validate_product_command
 
 
+# When one of these breaks, everything else goes on. The mod would fall silent in flight otherwise.
+MAY_BREAK = ('_poll_srv_drive', '_poll_landing', '_poll_scooping', '_poll_on_foot')
+
+
+def note_eddn_uploads(worker) -> None:
+    """Write the result of each EDDN upload into the session log. The uploader's own thread only collects them."""
+    eddn = getattr(worker, 'eddn_contributor', None)
+    notes = eddn.drain_notes() if eddn is not None else ()
+    for note in notes:
+        worker.record('system', 'eddn_upload', note)
+    if notes:
+        worker.state['eddn'] = eddn.status()
+
+
 class PollLoopMixin:
+    def _note_broken_part(self, name: str, exc: Exception) -> None:
+        """Write each fault into the log once."""
+        seen = self.__dict__.setdefault('_broken_parts', set())
+        frames = traceback.extract_tb(exc.__traceback__)
+        where = f'{Path(frames[-1].filename).name}:{frames[-1].lineno}' if frames else ''
+        if (name, where) not in seen:
+            seen.add((name, where))
+            self.record('system', 'part_failed', {'part': name, 'error': repr(exc)[:300], 'where': where})
+
     def _reset_session_runtime_state(
         self,
         *,
@@ -34,6 +59,7 @@ class PollLoopMixin:
         """Clear cross-session docking, hyperspace, monitor, beacon, and queue state."""
         self._awaiting_cockpit_location = awaiting_cockpit_location
         self._ship_destroyed = ship_destroyed
+        self._forget_supercruise_left()
         self._docking_computer_active = False
         self._star_blocks_forward_path = False
         self.ship_computer_monitor.reset()
@@ -210,6 +236,7 @@ class PollLoopMixin:
         self.state['menus'] = self.provider.status()
         menu_reason = self.state['menus'].get('reason') if isinstance(self.state['menus'], dict) else None
         self._announce_access_limits(menu_reason)
+        note_eddn_uploads(self)
         now_mono = time.monotonic()
         for source, reader in self.readers:
             if self.stop.is_set():
@@ -262,6 +289,11 @@ class PollLoopMixin:
                         self._status_dest_body_id = st_dest['Body']
                     else:
                         self._status_dest_body_id = None
+                    radius = st_payload.get('PlanetRadius')
+                    self._status_planet_radius_m = (
+                        float(radius) if isinstance(radius, (int, float)) and not isinstance(radius, bool) and radius > 0.0
+                        else None
+                    )
                 if source == 'journal' and isinstance(event, dict):
                     ev_kind = event.get('kind')
                     ev_payload = event.get('payload') or {}
@@ -276,11 +308,17 @@ class PollLoopMixin:
                             eddn.on_journal_event(ev_payload)
                         except Exception:
                             pass
+                    self._planet_here_id = planet_here(getattr(self, '_planet_here_id', None), ev_kind, ev_payload)
+                    self._note_scanned_pilot(ev_kind, ev_payload)
                     self._release_fsd_charge_gap_hold(ev_kind)
                     if ev_kind in ('LoadGame', 'Died', 'Resurrect'):
                         coalesce = getattr(self, '_coalesce_last_mono', None)
                         if isinstance(coalesce, dict):
                             coalesce.clear()
+                    settle = getattr(self, 'alarm_settle', None)
+                    if settle is not None:
+                        settle.on_journal_event(ev_kind, time.monotonic())
+                    self.flight_monitor.on_flight_mode_event(ev_kind)
                     if ev_kind == 'SupercruiseDestinationDrop':
                         self._last_sc_destination_drop = True
                     elif ev_kind in ('LoadGame', 'Died', 'Resurrect', 'Docked', 'SupercruiseEntry', 'FSDJump'):
@@ -355,6 +393,7 @@ class PollLoopMixin:
                             self._hyperspace_jump_in_progress = False
                             self._pending_jump_star_class = None
                     elif ev_kind == 'SupercruiseExit':
+                        self._note_supercruise_left(ev_payload.get('BodyType'))
                         self._hyperspace_jump_in_progress = False
                         self._pending_jump_star_class = None
                         self._last_generic_hud_message = None
@@ -380,6 +419,7 @@ class PollLoopMixin:
                     elif ev_kind in ('SupercruiseEntry', 'FSDJump', 'Docked', 'LeaveBody'):
                         self._near_body_for_escape = False
                         if ev_kind in ('SupercruiseEntry', 'FSDJump', 'Docked'):
+                            self._forget_supercruise_left()
                             self._awaiting_cockpit_location = False
                             self._hyperspace_jump_in_progress = False
                             if ev_kind in ('SupercruiseEntry', 'Docked'):
@@ -419,9 +459,12 @@ class PollLoopMixin:
                                 self.proximity_beacon.update_proximity(0, impact=False, suppressed=True)
                             if ev_kind == 'Docked':
                                 self.ship_computer_monitor.clear_runtime_faults()
-                        if ev_kind in ('FSDJump', 'Docked', 'LeaveBody'):
+                        if ev_kind == 'LeaveBody':  # still near the planet, so what was said about it stays said
+                            self.planetary_monitor.leave_orbit()
+                        elif ev_kind in ('FSDJump', 'Docked'):
                             self.attitude_monitor.reset()
                             self.planetary_monitor.reset()
+                        if ev_kind in ('FSDJump', 'Docked', 'LeaveBody'):
                             self._orbital_hud_live = False
                             self._last_orbital_pitch_deg = None
                             self._orbital_hold_level = False
@@ -473,6 +516,10 @@ class PollLoopMixin:
                     ev_gui = st_payload.get('GuiFocus') if isinstance(st_payload, dict) else None
                     if type(ev_gui) is int and ev_gui in (1, 2, 3, 4, 5):
                         consumed_msgs = [m for m in consumed_msgs if m.key != 'status:gui_focus']
+                consumed_msgs = self._sort_exit_words(
+                    event.get('kind') if isinstance(event, dict) else getattr(event, 'kind', None), consumed_msgs)
+                if source == 'journal' and isinstance(event, dict) and hasattr(self, '_without_srv_echo'):
+                    consumed_msgs = self._without_srv_echo(event.get('kind'), event.get('payload') or {}, consumed_msgs)
                 official_messages.extend(consumed_msgs)
             if official_messages:
                 self.deliver(official_messages)
@@ -482,6 +529,10 @@ class PollLoopMixin:
         self._poll_companions(now_mono)
         self._drain_pending_settings()
         self._sync_dashboard_context()
+        self._poll_glide_start()
+        beacon_default = getattr(self, '_switch_beacon_on_by_default', None)
+        if callable(beacon_default):
+            beacon_default()
         self._poll_dashboard()
         self._poll_collision_monitor()
         self._poll_radar_monitor()
@@ -489,11 +540,21 @@ class PollLoopMixin:
         self._poll_flight_monitor()
         self._poll_attitude_monitor()
         self._poll_docking_monitor()
+        self._poll_fss_speech()
         self._poll_combat_survival_monitor()
         self._poll_combat_tactical_monitor()
         self._poll_escape_aligned()
         self._poll_post_jump_complete()
         self._poll_compass_angle_whisper()
+        for name in ('_poll_target_status', '_poll_srv_drive', '_poll_landing', '_poll_scooping', '_poll_on_foot', '_poll_tracking', '_poll_beacon_choice', '_poll_beacon_line', '_poll_assist_line', '_poll_drive_prompt', '_poll_mission_offers'):
+            line = getattr(self, name, None)
+            if callable(line):
+                try:
+                    line()
+                except Exception as exc:
+                    if name not in MAY_BREAK:
+                        raise
+                    self._note_broken_part(name, exc)
         if self.stop.is_set():
             self._drain_current_menu_records()
             return
@@ -521,7 +582,7 @@ class PollLoopMixin:
             event = self.record('native', observation.kind, observation.payload, observed_at=observation.received_at)
             menu_messages.extend(self.controller.consume(event))
         if self._is_managed_ui_provider(self.provider):
-            menu_messages.extend(self.provider.poll_messages())
+            menu_messages.extend(self._menu_messages())
         # Consume the whole menu batch before transport. Each later focus or
         # lifetime invalidates earlier leases, including a final unknown/exit.
         self.deliver(menu_messages)

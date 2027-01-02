@@ -325,6 +325,7 @@ class PostJumpAvoidanceStateMachineTests(unittest.TestCase):
             key_sender=lambda k, m, d: (sent.append((k, d)), True)[1],
             clock_ns=clk,
         )
+        align._ensure_thread_locked = lambda: None  # only this test sends pulses, not the background thread
         align.set_enabled(True)
         align.update_context(docked=False, gui_focus=0, dashboard_open=False, foreground=True, suspended=True)
         snap = SimpleNamespace(active=True, in_front=True, off_axis_deg=15.0, azimuth_deg=15.0, elevation_deg=0.0)

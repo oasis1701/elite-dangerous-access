@@ -24,6 +24,7 @@ from native.scaleform.labels import (
 )
 from native.scaleform.memory import _cached_class_name
 from native.scaleform.models import UIReadAborted, UISessionCache
+from native.scaleform.reading import Focus, Reading
 
 
 def _read_fire_group_column_labels(graph: DiscoveryPacket, ancestors: tuple[tuple[dict, str | None], ...],
@@ -108,7 +109,7 @@ def _peek_dialog_panel_shim(
                         pass
             break
     ordered_parts = body_parts + footer_parts
-    desc = ' '.join(ordered_parts[:8]) if ordered_parts else None
+    desc = ' '.join(ordered_parts) if ordered_parts else None
     return btn_label, desc
 
 
@@ -147,21 +148,24 @@ def _peek_role_panel_screen_title(
     return None
 
 
-def _peek_internal_panel_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    short_cls: str,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-) -> tuple[str | None, tuple[str, ...], str | None]:
+def refinery_item(focus: Focus, reading: Reading) -> None:
+    """'Bin 1, Bertrandite, 16%' or 'Hopper, Coltan, 20%'. The same mineral can be in both, and Vent belongs to the hopper."""
+    if focus.short_cls == 'RefineryButton':
+        part = _pick('호퍼', 'Hopper')
+    elif reading.focused_index is None:
+        part = _pick('저장칸', 'Bin')
+    else:
+        part, reading.focused_index = _t('저장칸 {}', 'Bin {}', reading.focused_index + 1), None
+    reading.texts = (part, *reading.texts)
+
+
+def internal_panel(focus: Focus, reading: Reading) -> None:
     """Extract CockpitInternalPanelApp AudioPanel.autoRemoveToggle, AudioPlayer.nowPlayingLabel, CargoTransfer*Popup, Perks."""
+    graph, node, short_cls, ancestors, cache = focus.graph, focus.node, focus.short_cls, focus.ancestors, focus.cache
     node_name = node.get('name') or ''
 
     # 1. AudioPanel.autoRemoveToggle -> sibling TextArea inside parent HBox
-    if node_name == 'autoRemoveToggle' and not texts and ancestors:
+    if node_name == 'autoRemoveToggle' and not reading.texts and ancestors:
         parent_node = ancestors[-1][0]
         if parent_node.get('kind') == 'container':
             try:
@@ -170,13 +174,13 @@ def _peek_internal_panel_context(
                         continue
                     sib_txt = _read_node_first_text(graph, sib, max_nodes=12)
                     if sib_txt:
-                        texts = (sib_txt,)
+                        reading.texts = (sib_txt,)
                         break
             except (NativeReadError, UIReadAborted, PacketAnchorChanged):
                 raise
             except Exception:
                 pass
-        return popup_label, texts, description
+        return
 
     # 2. AudioPanel / AudioPlayer nowPlayingLabel
     ap = _find_ancestor(ancestors, classes=('AudioPlayer', 'AudioPanel'), names=('audioPlayer', 'audioPanel'))
@@ -186,9 +190,9 @@ def _peek_internal_panel_context(
         np_txt = _read_ref_or_child_text(graph, ap_obj, ap_node, 'nowPlayingLabel', cache, max_depth=3)
         if not np_txt:
             np_txt = _read_ref_or_child_text(graph, ap_obj, ap_node, 'emptyLabel', cache, max_depth=3)
-        if np_txt and np_txt not in texts:
-            description = _merge_desc(description, [np_txt])
-        return popup_label, texts, description
+        if np_txt and np_txt not in reading.texts:
+            reading.description = _merge_desc(reading.description, [np_txt])
+        return
 
     # 3. CargoTransferSwitchPopup / CargoTransferWarningPopup / CargoTransferPopup
     ct_warn = _find_ancestor(ancestors, classes=('CargoTransferWarningPopup',), names=('warningPopup',))
@@ -198,9 +202,10 @@ def _peek_internal_panel_context(
         wparts: list[str] = []
         for fld in ('warningHeader', 'warningLabel'):
             wt = _read_ref_or_child_text(graph, w_obj, w_node, fld, cache, max_depth=2)
-            if wt and wt not in texts and wt not in wparts:
+            if wt and wt not in reading.texts and wt not in wparts:
                 wparts.append(wt)
-        return popup_label, texts, _merge_desc(description, wparts)
+        reading.description = _merge_desc(reading.description, wparts)
+        return
 
     ct_sw = _find_ancestor(ancestors, classes=('CargoTransferSwitchPopup',), names=('switchPopup',))
     if ct_sw is not None:
@@ -209,15 +214,16 @@ def _peek_internal_panel_context(
         sparts: list[str] = []
         for fld in ('titleLabel', 'descriptionLabel'):
             st = _read_ref_or_child_text(graph, s_obj, s_node, fld, cache, max_depth=2)
-            if st and st not in texts and st not in sparts:
+            if st and st not in reading.texts and st not in sparts:
                 sparts.append(st)
-        return popup_label, texts, _merge_desc(description, sparts)
+        reading.description = _merge_desc(reading.description, sparts)
+        return
 
     ct = _find_ancestor(ancestors, classes=('CargoTransferPopup',), names=('cargoTransferPopup',))
     if ct is not None:
         c_node, _ = ct
         c_obj = _safe_from_display(graph, c_node)
-        merged = list(texts)
+        merged = list(reading.texts)
         if not merged:
             tt = _read_ref_or_child_text(graph, c_obj, c_node, 'toggleTooltip', cache, max_depth=2)
             if tt:
@@ -227,7 +233,8 @@ def _peek_internal_panel_context(
             ft = _read_ref_or_child_text(graph, c_obj, c_node, fld, cache, max_depth=2)
             if ft and ft not in merged and ft not in cparts:
                 cparts.append(ft)
-        return popup_label, tuple(merged), _merge_desc(description, cparts[:4])
+        reading.texts, reading.description = tuple(merged), _merge_desc(reading.description, cparts)
+        return
 
     # 4. Perks (Synthesis) popup: moduleLabel + recipeInfo
     perks = _find_ancestor(ancestors, classes=('Perks',))
@@ -236,12 +243,13 @@ def _peek_internal_panel_context(
         pk_obj = _safe_from_display(graph, pk_node)
         mlbl = _read_ref_or_child_text(graph, pk_obj, pk_node, 'moduleLabel', cache, max_depth=2)
         if mlbl:
-            popup_label = mlbl
-        rtexts, rdesc = _read_ref_or_child_all_texts(graph, pk_obj, pk_node, 'recipeInfo', cache, max_depth=2, max_nodes=64, structured=True)
-        rparts = [t0 for t0 in rtexts if t0 not in texts][:6]
+            reading.popup_label = mlbl
+        rtexts, rdesc = _read_ref_or_child_all_texts(graph, pk_obj, pk_node, 'recipeInfo', cache, max_depth=2, max_nodes=160, structured=True)
+        rparts = [t0 for t0 in rtexts if t0 not in reading.texts]
         if rdesc:
             rparts.append(rdesc)
-        return popup_label, texts, _merge_desc(description, rparts)
+        reading.description = _merge_desc(reading.description, rparts)
+        return
 
     # 5. EjectCargoPopup: announce selected cargo header (popupHeader) and item descriptionText.
     eject_pop = _find_ancestor(ancestors, classes=('EjectCargoPopup',), names=('ejectCargoPopup',))
@@ -251,14 +259,14 @@ def _peek_internal_panel_context(
         ep_base = POPUP_LABELS['EjectCargoPopup']
         ep_hdr = _read_ref_or_child_text(graph, ep_obj, ep_node, 'popupHeader', cache, max_depth=2)
         if ep_hdr:
-            popup_label = f'{ep_base}: {ep_hdr}'
-        elif popup_label is None or popup_label == POPUP_LABELS['InfoPopup']:
-            popup_label = ep_base
-        if not description:
+            reading.popup_label = f'{ep_base}: {ep_hdr}'
+        elif reading.popup_label is None or reading.popup_label == POPUP_LABELS['InfoPopup']:
+            reading.popup_label = ep_base
+        if not reading.description:
             ep_desc = _read_ref_or_child_text(graph, ep_obj, ep_node, 'descriptionText', cache, max_depth=2)
-            if ep_desc and ep_desc not in texts:
-                description = ep_desc
-        return popup_label, texts, description
+            if ep_desc and ep_desc not in reading.texts:
+                reading.description = ep_desc
+        return
 
     # 6. CargoListRow / CargoListRowOdyssey: read label, quantity, cost, and detail cleanly in semantic order.
     if short_cls in ('CargoListRow', 'CargoListRowOdyssey'):
@@ -279,25 +287,16 @@ def _peek_internal_panel_context(
                     c_parts.append(_t('평균가 {} CR', 'Avg {} CR', c_cost))
                 else:
                     c_parts.append(c_cost)
-            texts = tuple(c_parts)
+            reading.texts = tuple(c_parts)
             if c_detail:
-                description = c_detail
-        return popup_label, texts, description
-
-    return popup_label, texts, description
+                reading.description = c_detail
+        return
 
 
-def _peek_help_popup_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    section_label: str | None,
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-) -> tuple[str | None, str | None, tuple[str, ...], str | None]:
+
+def help_popup(focus: Focus, reading: Reading) -> None:
     """Extract HelpPopupApp Content headerLabel, helpTextTitle, helpTextLabel, and pageIndexLabel."""
+    graph, node, ancestors, cache = focus.graph, focus.node, focus.ancestors, focus.cache
     content = _find_ancestor(ancestors, classes=('Content',))
     if content is None and ancestors:
         content = ancestors[0]
@@ -310,39 +309,30 @@ def _peek_help_popup_context(
     page_txt = _read_ref_or_child_text(graph, c_obj, c_node, 'pageIndexLabel', cache, max_depth=3)
 
     if header_txt and title_txt and header_txt.casefold() != title_txt.casefold():
-        section_label = header_txt
-        popup_label = title_txt
+        reading.section_label = header_txt
+        reading.popup_label = title_txt
     elif header_txt or title_txt:
-        popup_label = title_txt or header_txt
+        reading.popup_label = title_txt or header_txt
 
-    if not texts:
+    if not reading.texts:
         cname = node.get('name') or ''
         if cname == 'previousButton':
-            texts = ('Previous',)
+            reading.texts = ('Previous',)
         elif cname == 'nextButton':
-            texts = ('Next',)
+            reading.texts = ('Next',)
         elif cname == 'closeButton':
-            texts = ('Close',)
+            reading.texts = ('Close',)
 
     desc_parts: list[str] = []
     for part in (page_txt, body_txt):
-        if part and part not in texts and part not in desc_parts:
+        if part and part not in reading.texts and part not in desc_parts:
             desc_parts.append(part)
-    description = _merge_desc(description, desc_parts)
-    return section_label, popup_label, texts, description
+    reading.description = _merge_desc(reading.description, desc_parts)
 
 
-def _peek_landing_popup_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    section_label: str | None,
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-) -> tuple[str | None, str | None, tuple[str, ...], str | None]:
+def landing_popup(focus: Focus, reading: Reading) -> None:
     """Extract LandingPopupApp LandingPopup and TutorialPopup titles and body fields."""
+    graph, ancestors, cache = focus.graph, focus.ancestors, focus.cache
     tp = _find_ancestor(ancestors, classes=('TutorialPopup',), names=('tutorialPopup',))
     if tp is not None:
         tp_node, _ = tp
@@ -353,16 +343,17 @@ def _peek_landing_popup_context(
         desc_txt = _read_ref_or_child_text(graph, tp_obj, tp_node, 'description', cache, max_depth=3)
 
         if role_lbl and title_txt and role_lbl.casefold() != title_txt.casefold():
-            section_label = role_lbl
-            popup_label = title_txt
+            reading.section_label = role_lbl
+            reading.popup_label = title_txt
         elif title_txt or role_lbl:
-            popup_label = title_txt or role_lbl
+            reading.popup_label = title_txt or role_lbl
 
         body_parts: list[str] = []
         for part in (sub_txt, desc_txt):
-            if part and part not in texts and part not in body_parts:
+            if part and part not in reading.texts and part not in body_parts:
                 body_parts.append(part)
-        return section_label, popup_label, texts, _merge_desc(description, body_parts)
+        reading.description = _merge_desc(reading.description, body_parts)
+        return
 
     lp = _find_ancestor(ancestors, classes=('LandingPopup',), names=('landingPopup',))
     if lp is not None:
@@ -371,19 +362,19 @@ def _peek_landing_popup_context(
         mode_txt = _read_ref_or_child_text(graph, lp_obj, lp_node, 'mode', cache, max_depth=3)
         mm_txt = _read_ref_or_child_text(graph, lp_obj, lp_node, 'matchmakingType', cache, max_depth=3)
         if mode_txt and mm_txt and mode_txt.casefold() != mm_txt.casefold():
-            section_label = mode_txt
-            popup_label = mm_txt
+            reading.section_label = mode_txt
+            reading.popup_label = mm_txt
         elif mode_txt or mm_txt:
-            popup_label = mode_txt or mm_txt
+            reading.popup_label = mode_txt or mm_txt
 
         skip_lower = {
-            s.casefold() for s in (section_label, popup_label, *texts) if isinstance(s, str) and s
+            s.casefold() for s in (reading.section_label, reading.popup_label, *reading.texts) if isinstance(s, str) and s
         }
         body_parts = []
         for fld in ('desc', 'crimeDescLabel', 'commanderName', 'commanderRank', 'shipName', 'shipType'):
             val = _read_ref_or_child_text(graph, lp_obj, lp_node, fld, cache, max_depth=3)
             if val and val.casefold() not in skip_lower and val not in body_parts:
                 body_parts.append(val)
-        return section_label, popup_label, texts, _merge_desc(description, body_parts)
+        reading.description = _merge_desc(reading.description, body_parts)
+        return
 
-    return section_label, popup_label, texts, description

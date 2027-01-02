@@ -12,7 +12,7 @@ from native.focus_manager_domain import VT
 from native.module_watch import ModuleWatchReads
 from native.test_abc_original_body import ABCMemory, enc
 from native.test_registered_ui_probe import RegisteredProbeTests
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 BASE_ABI = {(3598108, 56): '00e236001ee2360034e236004ae236009de23600c2e23600e6e236000ae3360032e3360079e33600dae3360002e43600bee6360002e43600',
  (3600990, 26): '488b4f28e8396106008d4b01448bc149c1e0054c034008458b08',

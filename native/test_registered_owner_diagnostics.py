@@ -11,7 +11,7 @@ from native import registered_ui_probe as probe
 from native import current_button_dispatch as button
 from native import current_world_activity as world
 from native import test_registered_ui_probe as fixtures
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 from native.ui_scheduler_registry import REGISTRY_RVA
 
 

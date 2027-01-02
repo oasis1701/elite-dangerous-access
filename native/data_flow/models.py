@@ -50,6 +50,14 @@ class RouteHop:
 
 
 @dataclass(frozen=True)
+class RouteEnd:
+    """A station, settlement, carrier, planet or moon where the plotted route ends."""
+
+    system_address: int
+    name: str = ''  # empty when it is not known
+
+
+@dataclass(frozen=True)
 class LocationRouteView:
     """Live location, station, nav-target destination, and plotted route hops."""
 
@@ -66,6 +74,7 @@ class LocationRouteView:
     destination_body_id: int | None = None
     route_hops: tuple[RouteHop, ...] = ()
     route_remaining_jumps: int = 0
+    route_end: RouteEnd | None = None  # None when the route ends at the system itself
 
     @property
     def route_destination(self) -> str:
@@ -117,6 +126,7 @@ class InventoryModulesView:
     ship_type: str = ''
     ship_name: str = ''
     ship_ident: str = ''
+    cargo_reads_failed: int = 0  # how many times in a row the list of the cargo could not be read
 
 
 @dataclass(frozen=True)
@@ -156,6 +166,84 @@ class CommsNotificationsView:
     new_messages: tuple[str, ...] = ()
     server_status_message: str = ''
     starport_news: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GalaxyMapCameraView:
+    """Where the Galaxy Map's camera looks, and the systems under its centre and picked."""
+
+    yaw_deg: float = 0.0
+    zoom: float = 0.0
+    pivot_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    hovered_system_address: int | None = None
+    selected_system_address: int | None = None
+
+
+@dataclass(frozen=True)
+class GalaxyMapStarView:
+    """One star system of the Galaxy Map with 3-tier native name resolution."""
+
+    system_address: int
+    star_system: str
+    star_class: str = ''
+    star_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    name_source: str = 'unknown'
+
+
+@dataclass(frozen=True)
+class GalaxyMapSnapshot:
+    """The Galaxy Map's camera with the stars around a place, the ship's system, and the systems that were asked for, hovered or picked."""
+
+    captured_mono: float = 0.0
+    build_id: str = ''
+    camera: GalaxyMapCameraView = GalaxyMapCameraView()
+    ship_system: int | None = None  # the address of the system the ship is in
+    around: tuple[float, float, float] | None = None
+    stars: tuple[GalaxyMapStarView, ...] = ()
+    all_loaded: bool = False  # whether the game had loaded all of the space that was asked for
+    systems: tuple[GalaxyMapStarView, ...] = ()
+
+
+@dataclass(frozen=True)
+class MapPlace:
+    """One place on the System Map, with what belongs to it and what stands on its ground."""
+
+    key: int  # stays the same while the map is open
+    # star, centre, planet, moon, belt, station, installation, megaship, titan, colony_ship, construction, slot, carrier, squadron, carriers or
+    # squadrons, on the ground port, settlement or depot, and unknown
+    kind: str
+    name: str | None = None
+    x: float = 0.0
+    y: float = 0.0
+    number: int = 0  # the system's number with the body's number from bit 55 on. Carriers and the ground have that of their planet
+    count: int = 0  # how many carriers a group has
+    children: tuple[MapPlace, ...] = ()
+    ground: tuple[MapPlace, ...] = ()
+    inside: tuple[MapPlace, ...] = ()  # the carriers of a group, which the map draws as one
+    face: tuple[float, float] | None = None  # on the ground: how far east and north on the globe, in radians, as the view around the planet turns
+    type: str = ''  # the game's type of an unknown place, for the log
+
+
+@dataclass(frozen=True)
+class SystemMapSnapshot:
+    """The open System Map."""
+
+    captured_mono: float
+    system: int
+    name: str
+    top: MapPlace | None  # None while the map loads
+    pointer: tuple[float, float]
+    under: int = 0  # the key of the place under the pointer
+    view: str = 'map'  # or orrery, where the places are drawn as they are in space. There is no pointer to move then
+    opened: int = 0  # the key of the place whose card is open
+    destination: int = 0  # the number of the body or station where the ship's route ends
+    destination_record: int = 0  # the number of the station, settlement or carrier there, 0 for a star or planet
+    destination_name: str | None = None  # its name
+    around: int = 0  # the key of the planet that the view turns around after zooming in. The keys then turn the view and move no pointer
+    face: tuple[float, float] = (0.0, 0.0)  # where the view stands around it, east and north. The game picks what is within 8 degrees
+    ship_system: int = 0  # the number of the system the ship is in
+    cut: bool = False  # there were more places than the reader takes
+    loading: bool = False  # the map is open and has no places yet
 
 
 @dataclass(frozen=True)
@@ -222,6 +310,8 @@ class DataFlowSnapshot:
             'Vessel': 'Ship',
             'Count': int(count),
             'Inventory': items,
+            # One or two missed readings keep the list from before (our own choice).
+            'ListUnread': inv.cargo_reads_failed >= 3 or bool(inv.cargo_reads_failed and not items),
         }
 
     def to_nav_route_dict(self) -> dict[str, Any]:
@@ -238,9 +328,11 @@ class DataFlowSnapshot:
             if hop.distance_ly is not None:
                 entry['Distance'] = hop.distance_ly
             hops.append(entry)
+        end = self.location_route.route_end
         return {
             'event': 'NavRoute',
             'Route': hops,
+            **({'End': {'SystemAddress': end.system_address, 'Name': end.name}} if end is not None else {}),
         }
 
     def to_modules_info_dict(self) -> dict[str, Any]:

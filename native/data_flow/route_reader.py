@@ -24,10 +24,11 @@ Pure read-only ``ModuleWatchSession`` reads only; fail-closed on unknown or unve
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import struct
-from typing import Any
+from typing import Any, Callable
 
 from elite_access.native_client import NativeReadError
 from native.datastore_bridge import _is_plausible_user_ptr
@@ -86,7 +87,36 @@ def route_sentinel_offset(build_id: str | None) -> int | None:
 _SOL_ORIGIN = (49985.0, 40985.0, 24105.0)
 _ROUTE_HDR_SIZE = 0x20  # head_next(+0), head_prev(+8), companion_set(+16), count(+24)
 _ROUTE_NODE_SIZE = 0x38
-_MAX_ROUTE_HOPS = 128
+_MAX_ROUTE_HOPS = 128  # one read or two for each hop, all in one packet; a longer route comes from the game's own file
+_MAX_LONG_ROUTE_HOPS = 20_000
+
+
+def read_nav_route_file() -> list[dict[str, Any]]:
+    """The route the game wrote to NavRoute.json when it was plotted."""
+    from elite_access.environment import journal_directory
+
+    route = json.loads((journal_directory() / 'NavRoute.json').read_text(encoding='utf-8')).get('Route')
+    return [hop for hop in route if isinstance(hop, dict)] if isinstance(route, list) else []
+
+
+def long_route_hops(route: list[dict[str, Any]], first_system: int, last_system: int, hop_count: int) -> tuple[RouteHop, ...] | None:
+    """The hops from ``first_system`` on. None unless both ends and the number fit what the game holds, so an old file never counts."""
+    start = next((i for i, hop in enumerate(route) if hop.get('SystemAddress') == first_system), None)
+    if start is None or len(route) - start != hop_count or route[-1].get('SystemAddress') != last_system:
+        return None
+    out: list[RouteHop] = []
+    before: tuple[float, float, float] | None = None
+    for hop in route[start:]:
+        name, pos = hop.get('StarSystem'), hop.get('StarPos')
+        if not isinstance(name, str) or not name:
+            return None
+        place = tuple(float(v) for v in pos) if isinstance(pos, list) and len(pos) == 3 else None
+        out.append(RouteHop(
+            star_system=name, star_class=str(hop.get('StarClass') or ''),
+            distance_ly=round(math.dist(before, place), 2) if before is not None and place is not None else None,
+            system_address=hop['SystemAddress'] if type(hop.get('SystemAddress')) is int else None, star_pos=place))
+        before = place or before
+    return tuple(out)
 
 
 def decode_star_class(enum_val: int) -> str:
@@ -143,7 +173,9 @@ class NativeRouteReader:
         self,
         pools_by_build: dict[str, tuple[CobraComponentPoolSpec, ...]] | None = None,
         sentinel_offsets_by_build: dict[str, int] | None = None,
+        route_file: Callable[[], list[dict[str, Any]]] = read_nav_route_file,
     ) -> None:
+        self._route_file = route_file
         self._pools_by_build = (
             pools_by_build if pools_by_build is not None else KNOWN_ROUTE_POOLS_BY_BUILD
         )
@@ -184,6 +216,25 @@ class NativeRouteReader:
                 reason,
                 f' {detail}' if detail else '',
             )
+
+    def _read_long_route(self, session, key: tuple[int, int, int, int], sentinel: int, *, build_id: str) -> tuple[RouteHop, ...] | None:
+        _inst, first_node, last_node, hop_count = key
+        try:
+            ends = [struct.unpack_from('<Q', session.read(node, _ROUTE_NODE_SIZE, slot, node, _ROUTE_NODE_SIZE + 0x20), 16)[0]
+                    for node, slot in ((first_node, sentinel), (last_node, sentinel + 8))]
+        except (NativeReadError, PacketAnchorChanged, ValueError, struct.error) as exc:
+            _rethrow_if_packet_dead(session, exc)
+            return None
+        try:
+            hops = long_route_hops(self._route_file(), *ends, hop_count)
+        except (OSError, ValueError, TypeError, AttributeError):
+            hops = None  # the game may be writing it right now
+        if hops is None:
+            self._record_reject(build_id, 'long_route_file', f'count={hop_count}')
+            return None
+        self.last_reject_reason = None
+        self._cache_key, self._cached_hops = key, hops
+        return hops
 
     def read_in_packet(
         self,
@@ -241,7 +292,7 @@ class NativeRouteReader:
 
         if (
             hop_count == 0
-            or hop_count > _MAX_ROUTE_HOPS
+            or hop_count > _MAX_LONG_ROUTE_HOPS
             or head_next == sentinel
             or head_prev == sentinel
             or not _is_plausible_user_ptr(head_next)
@@ -258,6 +309,9 @@ class NativeRouteReader:
         if self._cache_key == key:
             self.last_reject_reason = None
             return self._cached_hops
+
+        if hop_count > _MAX_ROUTE_HOPS:
+            return self._read_long_route(session, key, sentinel, build_id=build_id)
 
         raw_entries: list[tuple[str, int, tuple[float, float, float] | None, int]] = []
         seen: set[int] = set()

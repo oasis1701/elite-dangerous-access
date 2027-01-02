@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import tempfile
+from dataclasses import replace
 import unittest
 from types import SimpleNamespace
 
@@ -12,6 +13,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'src'))
 
 from elite_access.combat_audio import (
+    CrosshairState,
+    compute_lock_pan,
     CROSSHAIR_LOCK_GAIN,
     PURSUIT_ELEV_PULSE_HZ,
     SOUND_KEYS,
@@ -33,12 +36,16 @@ class _FakeCombatBackend:
         self.wavs = dict(wavs)
         self.crosshair_calls: list[tuple[float, float, float]] = []
         self.pulse_calls: list[tuple[str, float, float, float]] = []
+        self.tail_calls: list[tuple[float, float]] = []
         self.hostile_calls: list[list] = []
         self.oneshots: list[tuple[str, float]] = []
         self.closed = False
 
     def set_crosshair(self, *, pan: float, gain: float, pitch_bend: float) -> None:
         self.crosshair_calls.append((pan, gain, pitch_bend))
+
+    def set_tail_note(self, *, pan: float, gain: float) -> None:
+        self.tail_calls.append((pan, gain))
 
     def play_crosshair_pulse(self, key: str, *, pan: float, gain: float, pitch_bend: float = 1.0) -> None:
         self.pulse_calls.append((key, pan, gain, pitch_bend))
@@ -208,7 +215,7 @@ class CombatAudioCrosshairTests(unittest.TestCase):
             self.assertEqual(bank2.get_wav('hit_confirm'), custom_wav)
 
             exported = export_audition_wavs(tmp_path / 'audition', bank=CombatSoundBank())
-            self.assertEqual(len(exported), len(SOUND_KEYS) + 1)
+            self.assertEqual(len(exported), len(SOUND_KEYS))
             for p in exported:
                 self.assertTrue(p.is_file() and p.stat().st_size > 100)
 
@@ -226,7 +233,7 @@ class CombatAudioCrosshairTests(unittest.TestCase):
             self.assertEqual(len(backends), 1)
             bk = backends[0]
 
-            # Directional chirp pulses fire during crosshair tracking
+            # Outside the firing cone this layer is silent. The beacon's ticks guide there.
             up_st = compute_crosshair_state(
                 azimuth_deg=-30.0, elevation_deg=25.0, off_axis_deg=39.0,
                 in_front=True, in_range=True,
@@ -234,7 +241,7 @@ class CombatAudioCrosshairTests(unittest.TestCase):
             eng.update_crosshair(up_st)
             for _ in range(15):
                 eng.step_once(dt_s=0.05)
-            self.assertTrue(any(p[0] == 'crosshair_pulse_up' and p[1] < -0.5 for p in bk.pulse_calls))
+            self.assertFalse(any(gain > 0.0 for _pan, gain, _pitch in bk.crosshair_calls))
 
             down_st = compute_crosshair_state(
                 azimuth_deg=30.0, elevation_deg=-25.0, off_axis_deg=39.0,
@@ -243,7 +250,8 @@ class CombatAudioCrosshairTests(unittest.TestCase):
             eng.update_crosshair(down_st)
             for _ in range(15):
                 eng.step_once(dt_s=0.05)
-            self.assertTrue(any(p[0] == 'crosshair_pulse_down' and p[1] > 0.5 for p in bk.pulse_calls))
+            self.assertFalse(any(gain > 0.0 for _pan, gain, _pitch in bk.crosshair_calls))
+            self.assertEqual(bk.pulse_calls, [])
 
             lock_st = compute_crosshair_state(
                 azimuth_deg=0.0, elevation_deg=0.0, off_axis_deg=1.0,
@@ -269,6 +277,41 @@ class CombatAudioCrosshairTests(unittest.TestCase):
             eng.close()
         self.assertTrue(backends[0].closed)
 
+    def test_lock_tone_moves_to_the_target_and_gains_a_note_on_its_tail(self):
+        self.assertEqual([round(compute_lock_pan(a), 2) for a in (0.0, 8.0, -8.0, 22.0, -40.0)], [0.0, 0.49, -0.49, 1.0, -1.0])
+        backends: list[_FakeCombatBackend] = []
+
+        def _factory(*, wavs):
+            backends.append(_FakeCombatBackend(wavs=wavs))
+            return backends[-1]
+
+        eng = CombatAudioEngine(backend_factory=_factory, lazy_init=False)
+        try:
+            eng.set_enabled(True)
+            eng._stop.set()  # step by hand
+            with eng._cond:
+                eng._cond.notify_all()
+            eng._thread.join(1.0)
+            bk = backends[0]
+
+            def play(state, steps=12):
+                eng.update_crosshair(state)
+                for _ in range(steps):
+                    eng.step_once(dt_s=0.016)
+                return bk.crosshair_calls[-1], bk.tail_calls[-1]
+
+            head_on = CrosshairState(phase='lock', locked=True, pan=-0.8, gain=0.38)
+            (pan, gain, _pitch), (_tp, tail) = play(head_on)
+            self.assertAlmostEqual(pan, -0.8, places=2)
+            self.assertAlmostEqual(gain, 0.38, places=2)
+            self.assertEqual(tail, 0.0)
+            (_pan, _gain, _pitch), (tail_pan, tail) = play(replace(head_on, pan=0.5, on_tail=True))
+            self.assertAlmostEqual(tail_pan, 0.5, places=2)
+            self.assertGreater(tail, 0.4)
+            self.assertEqual(play(None)[1][1], 0.0)
+        finally:
+            eng.close()
+
     def test_spatial_beacon_combat_pursuit_and_crosshair_yield(self):
         backends: list[_FakeSpatialBackend] = []
 
@@ -286,8 +329,8 @@ class CombatAudioCrosshairTests(unittest.TestCase):
                 elevation_deg=0.0, off_axis_deg=2.0,
             )
 
-            # In combat_pursuit: stays audible even at 2 deg off-axis, zero nav chime!
-            beacon.set_combat_state(pursuit=True, yield_to_crosshair=False)
+            # Aiming in weapon range: stays audible even at 2 deg off-axis, zero nav chime!
+            beacon.set_combat_state(pursuit=True, aim_cone_deg=3.5)
             beacon.update_compass(aligned_snap)
             for _ in range(5):
                 beacon.step_once()

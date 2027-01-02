@@ -1,26 +1,33 @@
-"""Mode-managed 3-slot keyboard-only preset for Elite Dangerous Live 4.x.
+"""Mode-managed keyboard-only preset for Elite Dangerous Live 4.x.
 
 Generates a non-destructive custom ``.binds`` preset (``EliteAccessKeyboard``)
 in the user's official Elite Dangerous Options/Bindings directory based on the
 active ship bindings (or ``KeyboardMouseOnly.binds``), activating it for the
-``general``, ``ship``, and ``srv`` slots while leaving ``on_foot`` untouched
-and backing up ``StartPreset.4.start`` for one-command restoration.
+``general``, ``ship``, and ``srv`` slots and backing up ``StartPreset.4.start``
+for one-command restoration. ``on_foot`` joins them with its keys unchanged when
+it uses a layout that comes with the game, because other programs such as
+EDCoPilot only find layouts that are files in the Bindings directory. A player's
+own layout for ``on_foot`` stays in use.
 
 Covers ship flight/combat/navigation, FSS/DSS exploration, SRV driving/turret
 controls, NVDA key-conflict removal (Insert / Numpad), safety unbinds for
-cargo jettison, and mouse-drift axis disabling.
+cargo jettison, and mouse-drift axis disabling. Stick, throttle and gamepad
+inputs are kept, and the preset file is backed up before it is replaced.
 
 Never modifies game installation files.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
 from . import i18n
-from .environment import bindings_directory, discover_install, read_bindings
+from .environment import bindings_directory, discover_install, layout_files, read_bindings
+from .preset_controllers import ControllerInputs, collect_controller_inputs, restore_controller_inputs
 
 
 PRESET_NAME = 'EliteAccessKeyboard'
@@ -29,9 +36,10 @@ PRESET_MINOR = '2'
 PRESET_FILENAME = f'{PRESET_NAME}.{PRESET_MAJOR}.{PRESET_MINOR}.binds'
 BACKUP_FILENAME = 'StartPreset.4.start.elite-access-backup'
 
-# Slots in StartPreset.4.start: 0=general, 1=ship, 2=srv, 3=on_foot (untouched).
+# Slots in StartPreset.4.start: 0=general, 1=ship, 2=srv, 3=on_foot (see _on_foot_actions).
 MANAGED_CONTEXTS: tuple[str, ...] = ('general', 'ship', 'srv')
 _MANAGED_SLOT_INDICES: tuple[int, ...] = (0, 1, 2)
+_ON_FOOT_SLOT = 3
 
 # Mouse axis modes cleared to '' so cursor movement or accidental trackpad touch
 # never causes continuous virtual-joystick drift in keyboard-only play.
@@ -67,14 +75,15 @@ class PresetBindingSpec:
 
 # Curated zero-conflict keyboard-only v2 layout over KeyboardMouseOnly across
 # general (UI/FSS/DSS/maps), ship (flight/combat/SLF), and srv contexts.
-# Design: right-hand 3-axis rotation (I/K Pitch, J/L Yaw, U/O Roll), left-hand
+# Design: right-hand 3-axis rotation (K/I Pitch up/down, J/L Yaw, U/O Roll), left-hand
 # 3-axis thrust & throttle (W/S, A/D, R/F, X, Tab), panels 1..4 stock, left-hand
 # combat/throttle chords on Left Shift, right-hand FSD & deployment toggles on
 # Left Ctrl (eliminating dogfight Left Shift + U/O/J/K/L accidental triggers).
 KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
     # --- Right-hand 3-axis rotation & left-hand 3-axis lateral thrust ---
-    PresetBindingSpec('PitchUpButton', 'Key_I', '기수 올리기 (Pitch Up)', 'I', label_en='Pitch Up'),
-    PresetBindingSpec('PitchDownButton', 'Key_K', '기수 내리기 (Pitch Down)', 'K', label_en='Pitch Down'),
+    # As on a flight stick: the lower key pulls the nose up.
+    PresetBindingSpec('PitchUpButton', 'Key_K', '기수 올리기 (Pitch Up)', 'K', label_en='Pitch Up'),
+    PresetBindingSpec('PitchDownButton', 'Key_I', '기수 내리기 (Pitch Down)', 'I', label_en='Pitch Down'),
     PresetBindingSpec('YawLeftButton', 'Key_J', '왼쪽 요 (Yaw Left)', 'J', label_en='Yaw Left'),
     PresetBindingSpec('YawRightButton', 'Key_L', '오른쪽 요 (Yaw Right)', 'L', label_en='Yaw Right'),
     PresetBindingSpec('RollLeftButton', 'Key_U', '왼쪽 롤 (Roll Left)', 'U', label_en='Roll Left'),
@@ -87,8 +96,8 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         modifiers=('Key_LeftShift',), label_en='Set Speed 25%',
     ),
     PresetBindingSpec(
-        'SetSpeed50', 'Key_2', '스로틀 50% (블루존)', 'Shift+2',
-        modifiers=('Key_LeftShift',), label_en='Set Speed 50% (Blue Zone)',
+        'SetSpeed50', 'Key_2', '스로틀 50%', 'Shift+2',
+        modifiers=('Key_LeftShift',), label_en='Set Speed 50%',
     ),
     PresetBindingSpec(
         'SetSpeed75', 'Key_3', '스로틀 75% (슈퍼크루즈 7초 감속)', 'Shift+3',
@@ -131,9 +140,10 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         modifiers=('Key_LeftControl',), label_en='Deploy / Retract Hardpoints',
     ),
     PresetBindingSpec(
-        'OpenCodexGoToDiscovery', 'Key_O', '코덱스 열기', 'Ctrl+O',
+        # The game takes this key only while its message about a new discovery is on the screen.
+        'OpenCodexGoToDiscovery', 'Key_O', '새 코덱스 발견 열기', 'Ctrl+O',
         context='general',
-        modifiers=('Key_LeftControl',), label_en='Open Codex',
+        modifiers=('Key_LeftControl',), label_en='Open New Codex Discovery',
     ),
     # --- Left-hand system toggles & safety locks (Left Shift) ---
     PresetBindingSpec(
@@ -180,7 +190,8 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         label_en='Open Galaxy Map',
     ),
     PresetBindingSpec(
-        'SystemMapOpen', 'Key_BackSlash', '성계 지도 열기', '\\',
+        # The game ignores backslash for this action (tried while docked and in flight on 2026-12-31).
+        'SystemMapOpen', 'Key_F8', '성계 지도 열기', 'F8',
         context='general',
         label_en='Open System Map',
     ),
@@ -306,10 +317,10 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         label_en='Unbind SRV Headlights (visual-only / frees L for turret yaw)',
     ),
     PresetBindingSpec(
-        'MicrophoneMute', '', '마이크 음소거 해제 (성계 지도 \\ 충돌 방지)', 'Unbound',
+        'MicrophoneMute', '', '마이크 음소거 해제 (\\ 키)', 'Unbound',
         context='general',
         unbind=True,
-        label_en='Unbind Microphone Mute (avoids System Map backslash conflict)',
+        label_en='Unbind Microphone Mute (backslash)',
     ),
     PresetBindingSpec(
         'EjectAllCargo', '', '모든 화물 투하 해제 (실수 방지)', 'Unbound',
@@ -323,7 +334,7 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         unbind=True,
         label_en='Unbind SRV Eject All Cargo (safety guard)',
     ),
-    # --- General FSS / DSS mouse-only blocker fixes (IJKL camera matches ship rotation) ---
+    # --- General FSS / DSS mouse-only blocker fixes (IJKL camera; in the FSS, I looks down and K up, like the ship's nose) ---
     PresetBindingSpec(
         'ExplorationFSSDiscoveryScan', 'Key_Space', 'FSS 탐색 스캔 (마우스3 대체)', 'Space',
         preserve_primary_as_secondary=True,
@@ -343,14 +354,14 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         label_en='FSS Zoom Out (replaces Mouse 2)',
     ),
     PresetBindingSpec(
-        'ExplorationFSSCameraPitchIncreaseButton', 'Key_I', 'FSS 카메라 위로', 'I',
+        'ExplorationFSSCameraPitchIncreaseButton', 'Key_I', 'FSS 카메라 아래로', 'I',
         context='general',
-        label_en='FSS Camera Pitch Up',
+        label_en='FSS Camera Look Down',
     ),
     PresetBindingSpec(
-        'ExplorationFSSCameraPitchDecreaseButton', 'Key_K', 'FSS 카메라 아래로', 'K',
+        'ExplorationFSSCameraPitchDecreaseButton', 'Key_K', 'FSS 카메라 위로', 'K',
         context='general',
-        label_en='FSS Camera Pitch Down',
+        label_en='FSS Camera Look Up',
     ),
     PresetBindingSpec(
         'ExplorationFSSCameraYawDecreaseButton', 'Key_J', 'FSS 카메라 왼쪽', 'J',
@@ -363,10 +374,31 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         label_en='FSS Camera Yaw Right',
     ),
     PresetBindingSpec(
-        'ExplorationSAAChangeScannedAreaViewToggle', 'Key_Space', 'DSS 스캔 면 전환 (마우스3 대체)', 'Space',
+        # Not Space: that fires the probes, and each shot would also turn the view.
+        'ExplorationSAAChangeScannedAreaViewToggle', 'Key_V', 'DSS 스캔 면 전환 (마우스3 대체)', 'V',
         preserve_primary_as_secondary=True,
         context='general',
         label_en='DSS Toggle Front/Back View (replaces Mouse 3)',
+    ),
+    PresetBindingSpec(
+        'SAAThirdPersonPitchUpButton', 'Key_I', 'DSS 조준 위로', 'I',
+        context='general',
+        label_en='DSS Aim Up',
+    ),
+    PresetBindingSpec(
+        'SAAThirdPersonPitchDownButton', 'Key_K', 'DSS 조준 아래로', 'K',
+        context='general',
+        label_en='DSS Aim Down',
+    ),
+    PresetBindingSpec(
+        'SAAThirdPersonYawLeftButton', 'Key_J', 'DSS 조준 왼쪽', 'J',
+        context='general',
+        label_en='DSS Aim Left',
+    ),
+    PresetBindingSpec(
+        'SAAThirdPersonYawRightButton', 'Key_L', 'DSS 조준 오른쪽', 'L',
+        context='general',
+        label_en='DSS Aim Right',
     ),
     # --- SRV ground driving, air pitch, turret & utilities (WASD drive + IJKL turret/pitch) ---
     PresetBindingSpec(
@@ -386,12 +418,12 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         label_en='SRV Decelerate / Reverse',
     ),
     PresetBindingSpec(
-        'BuggyPitchUpButton', 'Key_I', 'SRV 공중 피치 위로', 'I',
+        'BuggyPitchUpButton', 'Key_K', 'SRV 공중 피치 위로', 'K',
         context='srv',
         label_en='SRV Air Pitch Up',
     ),
     PresetBindingSpec(
-        'BuggyPitchDownButton', 'Key_K', 'SRV 공중 피치 아래로', 'K',
+        'BuggyPitchDownButton', 'Key_I', 'SRV 공중 피치 아래로', 'I',
         context='srv',
         label_en='SRV Air Pitch Down',
     ),
@@ -418,6 +450,23 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         preserve_primary_as_secondary=True,
         context='srv',
         label_en='SRV Select Target Ahead',
+    ),
+    PresetBindingSpec(
+        'BuggyCycleFireGroupNext', 'Key_N', 'SRV 다음 화기군 선택', 'N',
+        context='srv',
+        label_en='SRV Cycle Next Fire Group',
+    ),
+    PresetBindingSpec(
+        'BuggyCycleFireGroupPrevious', 'Key_N', 'SRV 이전 화기군 선택', 'Shift+N',
+        context='srv',
+        modifiers=('Key_LeftShift',),
+        label_en='SRV Cycle Previous Fire Group',
+    ),
+    PresetBindingSpec(
+        'PlayerHUDModeToggle_Buggy', 'Key_M', 'SRV HUD 전투/분석 모드 전환', 'Shift+M',
+        context='srv',
+        modifiers=('Key_LeftShift',),
+        label_en='SRV Switch Cockpit Mode (Combat / Analysis)',
     ),
     PresetBindingSpec(
         'BuggyToggleReverseThrottleInput', 'Key_R', 'SRV 후진 전환', 'R',
@@ -454,7 +503,7 @@ KEYBOARD_PRESET_SPECS: tuple[PresetBindingSpec, ...] = (
         label_en='SRV Open Galaxy Map',
     ),
     PresetBindingSpec(
-        'SystemMapOpen_Buggy', 'Key_BackSlash', 'SRV 성계 지도 열기', '\\',
+        'SystemMapOpen_Buggy', 'Key_F8', 'SRV 성계 지도 열기', 'F8',
         context='srv',
         label_en='SRV Open System Map',
     ),
@@ -644,8 +693,74 @@ def keyboard_preset_status(*, directory: Path | None = None, install_root: Path 
     }
 
 
+def _own_preset_files(directory: Path) -> list[Path]:
+    """The preset's files, with the current generation first and then the newest older one."""
+    pattern = re.compile(re.escape(PRESET_NAME) + r'\.4\.(\d+)\.binds')
+    found = [(match, path) for path in directory.glob(f'{PRESET_NAME}.4.*.binds')
+             if (match := pattern.fullmatch(path.name))]
+    found.sort(key=lambda item: (item[1].name == PRESET_FILENAME, int(item[0].group(1))), reverse=True)
+    return [path for _match, path in found]
+
+
+def _controllers_from_own_preset(files: list[Path]) -> ControllerInputs:
+    for path in files:
+        try:
+            inputs = collect_controller_inputs(ET.fromstring(path.read_bytes().decode('utf-8-sig')))
+        except (ET.ParseError, UnicodeDecodeError):
+            continue  # A damaged file has nothing to carry over; it is still backed up.
+        if inputs:
+            return inputs
+    return ControllerInputs()
+
+
+def _on_foot_actions(layout: str, directory: Path, install_root: Path, own_files: list[Path]) -> list[ET.Element] | None:
+    """The controls on foot as they are now, or None when the player has an own layout for them, which stays in use."""
+    files = own_files if layout == PRESET_NAME else layout_files(layout, directory, install_root)
+    if layout != PRESET_NAME and (not files or files[0].parent == directory):
+        return None
+    for path in files:
+        try:
+            root = ET.fromstring(path.read_bytes().decode('utf-8-sig'))
+        except (ET.ParseError, UnicodeDecodeError):
+            continue
+        return [action for action in root if 'Humanoid' in action.tag]
+    return [] if layout == PRESET_NAME else None
+
+
+def _put_on_foot_actions(root: ET.Element, actions: list[ET.Element]) -> None:
+    """The file is built from the layout of the ship, which may have other keys on foot."""
+    if not actions:
+        return
+    wanted = {action.tag: action for action in actions}
+    for old in [action for action in root if 'Humanoid' in action.tag]:
+        new = wanted.pop(old.tag, None)
+        if new is None:
+            root.remove(old)
+        else:
+            root[list(root).index(old)] = deepcopy(new)
+    root.extend(deepcopy(list(wanted.values())))
+
+
+def _backup_preset_file(path: Path) -> Path:
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    target = path.with_name(f'{path.name}.before-apply-{stamp}.bak')
+    number = 2
+    while target.exists():
+        target = path.with_name(f'{path.name}.before-apply-{stamp}-{number}.bak')
+        number += 1
+    _atomic_write_bytes(target, path.read_bytes())
+    return target
+
+
+def _action_label(action: str) -> str:
+    for spec in KEYBOARD_PRESET_SPECS:
+        if spec.action == action:
+            return i18n.pick(spec.label_kr, spec.label_en or spec.label_kr)
+    return action
+
+
 def apply_keyboard_preset(*, directory: Path | None = None, install_root: Path | None = None) -> dict:
-    """Create EliteAccessKeyboard.4.2.binds and activate it for general/ship/srv contexts with backup."""
+    """Create EliteAccessKeyboard.4.2.binds and activate it with a backup, on foot only in place of a layout of the game."""
     directory = directory or bindings_directory()
     if install_root is None:
         install_root = Path(discover_install()['install_root'])
@@ -660,30 +775,48 @@ def apply_keyboard_preset(*, directory: Path | None = None, install_root: Path |
     if 'SortOrder' not in root.attrib:
         root.set('SortOrder', '0')
 
+    # The layout in use wins. The stock layout has no controller, so then take the inputs
+    # from the preset file that is about to be replaced.
+    own_files = _own_preset_files(directory)
+    controllers = collect_controller_inputs(root)
+    controllers_in_base = bool(controllers)
+    if not controllers:
+        controllers = _controllers_from_own_preset(own_files)
+
     for spec in KEYBOARD_PRESET_SPECS:
         _set_keyboard_binding(root, spec)
     # Disable mouse flight / FSS / DSS / SRV / turret axes so cursor position or
     # accidental trackpad touch never causes continuous virtual-joystick drift.
     for axis_tag in MOUSE_DRIFT_AXIS_TAGS:
         _set_value_element(root, axis_tag, '')
+    lost = restore_controller_inputs(
+        root, controllers,
+        preset_actions={spec.action for spec in KEYBOARD_PRESET_SPECS},
+        already_in_root=controllers_in_base,
+    )
+    selector = directory / 'StartPreset.4.start'
+    slots = _read_selector_slots(selector)
+    on_foot = _on_foot_actions(slots[_ON_FOOT_SLOT], directory, install_root, own_files)
+    _put_on_foot_actions(root, on_foot or [])
 
-    # Remove any older EliteAccessKeyboard.4.*.binds so read_bindings sees exactly one generation.
-    for old in directory.glob(f'{PRESET_NAME}.4.*.binds'):
-        if old.name != PRESET_FILENAME and re.fullmatch(re.escape(PRESET_NAME) + r'\.4\.\d+\.binds', old.name):
-            old.unlink()
-
-    xml_bytes = b'\xef\xbb\xbf<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding='utf-8')
+    # No byte order mark: EDCoPilot reads no key at all from a file that starts with one.
+    xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding='utf-8')
     preset_path = directory / PRESET_FILENAME
+    backups = [_backup_preset_file(old) for old in own_files if old.read_bytes() != xml_bytes]
+    # Remove any older EliteAccessKeyboard.4.*.binds so read_bindings sees exactly one generation.
+    for old in own_files:
+        if old != preset_path:
+            old.unlink()
     _atomic_write_bytes(preset_path, xml_bytes)
 
-    selector = directory / 'StartPreset.4.start'
     backup = directory / BACKUP_FILENAME
     if selector.is_file() and not backup.is_file():
         _atomic_write_bytes(backup, selector.read_bytes())
 
-    slots = _read_selector_slots(selector)
     for idx in _MANAGED_SLOT_INDICES:
-        slots[idx] = PRESET_NAME  # general (0), ship (1), srv (2); leave on_foot (3) untouched
+        slots[idx] = PRESET_NAME
+    if on_foot is not None:
+        slots[_ON_FOOT_SLOT] = PRESET_NAME
     selector_text = '\n'.join(slots) + '\n'
     _atomic_write_bytes(selector, selector_text.encode('utf-8'))
 
@@ -701,6 +834,9 @@ def apply_keyboard_preset(*, directory: Path | None = None, install_root: Path |
     st = keyboard_preset_status(directory=directory, install_root=install_root)
     st['applied'] = True
     st['base_file'] = str(base_file)
+    st['controller_actions_kept'] = len(controllers.actions)
+    st['controller_buttons_replaced'] = [_action_label(action) for action in lost]
+    st['preset_file_backups'] = [str(path) for path in backups]
     st['restart_note'] = i18n.pick(
         '게임이 이미 실행 중이면 재시작하거나 설정에서 EliteAccessKeyboard 프리셋을 선택하면 적용됩니다.',
         'If the game is already running, restart it or select the EliteAccessKeyboard preset in Options to apply.',

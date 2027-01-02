@@ -1,11 +1,12 @@
 """Persistent user settings for the Elite Dangerous accessibility launcher."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
 from . import runtime_common as common
+from .stick_input import stick_keys
 
 
 VALID_VERBOSITIES: tuple[str, ...] = ('quiet', 'normal', 'verbose')
@@ -25,6 +26,8 @@ class LauncherSettings:
     seamless_post_jump_beacon: bool = True
     eddn_enabled: bool = False
     auto_check_updates: bool = True
+    srv_route_always: bool = False
+    stick_keys: dict[str, str] = field(default_factory=dict)  # see stick_input.stick_keys
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> LauncherSettings:
@@ -43,6 +46,7 @@ class LauncherSettings:
         seamless_jump = raw.get('seamless_post_jump_beacon')
         eddn = raw.get('eddn_enabled')
         auto_check = raw.get('auto_check_updates')
+        srv_route = raw.get('srv_route_always')
         return cls(
             verbosity=verbosity,
             horizon_beacon_enabled=horizon if isinstance(horizon, bool) else True,
@@ -54,6 +58,8 @@ class LauncherSettings:
             seamless_post_jump_beacon=seamless_jump if isinstance(seamless_jump, bool) else True,
             eddn_enabled=eddn if isinstance(eddn, bool) else False,
             auto_check_updates=auto_check if isinstance(auto_check, bool) else True,
+            srv_route_always=srv_route if isinstance(srv_route, bool) else False,
+            stick_keys=stick_keys(raw.get('stick_keys')),
         )
 
     def to_dict(self) -> dict[str, Any]:

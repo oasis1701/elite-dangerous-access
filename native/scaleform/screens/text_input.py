@@ -9,8 +9,6 @@ from native.scaleform.dom import (
     _find_ancestor,
     _read_node_first_text,
     _read_ref_or_child_node,
-    _read_ref_or_child_text,
-    _read_text_ref,
     _safe_from_display,
 )
 from native.scaleform.focus_format import _clean_text_token
@@ -23,6 +21,7 @@ from native.scaleform.memory import (
     _read_string_field_fast,
 )
 from native.scaleform.models import UIReadAborted, UISessionCache
+from native.scaleform.reading import Focus, Reading
 from native.scaleform.screens._batch import (
     _read_refs_or_child_texts_batch,
     _read_string_fields_fast,
@@ -68,24 +67,15 @@ def _is_text_input_control(
     return False
 
 
-def _extract_text_input_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    obj: dict | None,
-    cls: str | None,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    cache: UISessionCache | None,
-    *,
-    root_class: str | None = None,
-) -> tuple[tuple[str, ...], str | None, str, bool]:
+def text_input(focus: Focus, reading: Reading) -> None:
     """Extract prompt, live typed value (or empty), password mask, warnings, and active editing state.
 
     Handles core.components::InputField (and subclasses PixelLimitInputfield / PixelLimitInputField /
     SquadronsInputField / SquadronDetailsInputField / SearchInputField), SettingsItemInputField,
     components::TextEntry, and editable core.components::TextArea.
     """
-    short_cls = _short_class_name(cls)
-    node_name = node.get('name') or ''
+    graph, node, obj, ancestors, cache = focus.graph, focus.node, focus.obj, focus.ancestors, focus.cache
+    short_cls, node_name, root_class = focus.short_cls, focus.name, focus.root_class
 
     # If focus rests on the SettingsItemInputField wrapper, resolve its nested inputField too.
     target_node = node
@@ -144,7 +134,7 @@ def _extract_text_input_context(
 
     settings_item = _find_ancestor(ancestors, classes=('SettingsItemInputField',))
     if settings_item is None and short_cls == 'SettingsItemInputField':
-        settings_item = (node, cls)
+        settings_item = (node, focus.cls)
     si_obj: dict | None = None
     if settings_item is not None:
         si_obj = _safe_from_display(graph, settings_item[0])
@@ -366,4 +356,5 @@ def _extract_text_input_context(
         if dp and dp not in texts_out and dp not in extra_desc:
             extra_desc.append(dp)
     description = ', '.join(extra_desc) if extra_desc else None
-    return tuple(texts_out), description, spoken_value, is_editing
+    reading.texts, reading.description = tuple(texts_out), description
+    reading.input_value, reading.is_editing = spoken_value, is_editing

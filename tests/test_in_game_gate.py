@@ -302,6 +302,7 @@ class ProductWorkerInGameGateTests(unittest.TestCase):
         for lang in ('ko', 'en'):
             with self.subTest(lang=lang), use_language(lang), tempfile.TemporaryDirectory() as tmp:
                 w, engine, _now_dt, delivered, _recorded, feed = self._build_worker(Path(tmp))
+                w._beacon_default_done = True  # this test switches the beacon on by hand
                 main_menu_snap = _make_ui_snapshot(
                     root_class='MainMenuApp',
                     screen_kind='main_menu',
@@ -411,7 +412,7 @@ class ProductWorkerInGameGateTests(unittest.TestCase):
                 w.compass_align = SimpleNamespace(
                     set_bindings=lambda _b: None,
                     set_enabled=lambda v: setattr(w, '_align_enabled_test', bool(v)),
-                    set_escape_vector_mode=lambda _v: None,
+                    set_escape_vector_mode=lambda _v, **_kw: None,
                     update_context=lambda **_kw: None,
                     update_compass=lambda _s: None,
                     status=lambda: {'enabled': getattr(w, '_align_enabled_test', False)},

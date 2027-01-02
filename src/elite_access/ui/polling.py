@@ -34,6 +34,10 @@ class _PollLoopState:
         'last_native_status_poll',
         'last_ship_state_poll',
         'last_data_flow_poll',
+        'last_fss_poll',
+        'last_fss_text_poll',
+        'last_fss_menu_poll',
+        'last_ground_poll',
     )
 
     def __init__(self) -> None:
@@ -50,6 +54,10 @@ class _PollLoopState:
         self.last_native_status_poll = 0.0
         self.last_ship_state_poll = 0.0
         self.last_data_flow_poll = 0.0
+        self.last_fss_poll = 0.0
+        self.last_fss_text_poll = 0.0
+        self.last_fss_menu_poll = 0.0
+        self.last_ground_poll = 0.0
 
 
 class PollingMixin:
@@ -62,6 +70,7 @@ class PollingMixin:
         last_ui_root_fail_mono = 0.0
         error_streak = 0
         last_error_recorded: str | None = None
+        from native.scaleform.cuts import take_limit_notes
         from native.scaleform.models import UIReadAborted as ui_read_aborted
         winmm_timer = None
         if os.name == 'nt':
@@ -121,6 +130,8 @@ class PollingMixin:
                     if paused:
                         self._wait_paused(0.2)
                         continue
+                    if self._poll_fss(reader, loop_state, monitor_cfg['gui_focus'], fg_ns):
+                        continue
                     if self._poll_cockpit_monitors(reader, loop_state, monitor_cfg, fg_ns):
                         continue
                     input_epoch = monitor_cfg['input_epoch']
@@ -128,9 +139,10 @@ class PollingMixin:
                     with self._lock:
                         gui_focus = self._gui_focus
                         gui_focus_epoch = self._gui_focus_epoch
+                        cold_start_ui = not self._cockpit_ui_absent_confirmed
                     active_ui_mode = (
                         self._input_gate is not None
-                        and self.has_active_ui_context()
+                        and (self.has_active_ui_context() or cold_start_ui)
                         and hasattr(self._input_gate, 'can_observe_ui')
                     )
                     ui_press_epoch = None
@@ -190,6 +202,8 @@ class PollingMixin:
                                 or self._gui_focus_epoch != _ge
                                 or not self._input_gate.current(_s)
                             )
+                    with self._lock:
+                        self._focus_read_count += 1
                     try:
                         try:
                             outcome = reader.read_focus(
@@ -202,6 +216,8 @@ class PollingMixin:
                         continue
                     error_streak = 0
                     last_error_recorded = None
+                    for note in take_limit_notes():
+                        self._record('ui_read_limit', **note)
                     self._host()
                     keys_held_ui = (
                         active_ui_mode
@@ -230,8 +246,7 @@ class PollingMixin:
                                 if self._empty_defer_key != defer_key:
                                     self._empty_defer_key = defer_key
                                     self._empty_defer_count = 0
-                                retries_ok = True if transient_map_hydrate else (self._settle_retries > 0)
-                                if retries_ok and self._empty_defer_count < max_defers:
+                                if self._empty_defer_count < max_defers:
                                     if self._settle_retries > 0:
                                         self._settle_retries -= 1
                                     self._empty_defer_count += 1
@@ -437,7 +452,7 @@ class PollingMixin:
                                 last_ui_root_fail_class = None
                                 last_ui_root_fail_mono = 0.0
                                 self._last_ui_root_class = None
-                            self._reason = 'no_active_ui'
+                            self._reason = self._last_observed_reason = 'no_active_ui'
                             if self._settle_retries > 0:
                                 self._settle_retries -= 1
                                 delay = self.SETTLE_POLL_SECONDS
@@ -477,7 +492,7 @@ class PollingMixin:
                             self._settle_retries = max(self._settle_retries, 3)
                         else:
                             self._settle_retries = 0
-                        self._reason = reason
+                        self._reason = self._last_observed_reason = reason
                         self._error_type = type(error).__name__
                         if last_error_recorded != err_sig:
                             last_error_recorded = err_sig
@@ -498,7 +513,7 @@ class PollingMixin:
                 else error
             )
             with self._lock:
-                self._reason = 'ui_provider_unavailable'
+                self._reason = self._last_observed_reason = 'ui_provider_unavailable'
                 self._error_type = (
                     'RuntimeError'
                     if isinstance(cause, _HostVerificationError)

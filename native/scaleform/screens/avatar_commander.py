@@ -5,6 +5,7 @@ from elite_access.native_client import NativeReadError
 from native.menu_discovery import DiscoveryPacket
 from native.menu_watch_probe import PacketAnchorChanged
 from native.scaleform._i18n import _pick
+from native.scaleform.cuts import note_limit
 from native.scaleform.dom import (
     _find_ancestor,
     _merge_desc,
@@ -17,6 +18,7 @@ from native.scaleform.focus_format import _clean_text_token
 from native.scaleform.labels import POPUP_LABELS, _short_class_name
 from native.scaleform.memory import _read_field_fast
 from native.scaleform.models import UIReadAborted, UISessionCache
+from native.scaleform.reading import Focus, Reading
 from native.scaleform.screens._batch import (
     _read_refs_or_child_nodes_batch,
     _read_refs_or_child_texts_batch,
@@ -109,7 +111,7 @@ def _collect_texts_excluding(
                 out.append(tok)
         elif cur.get('kind') == 'container':
             try:
-                kids = graph.menu.children(cur)[:32]
+                kids = graph.menu.children(cur)
             except (NativeReadError, UIReadAborted, PacketAnchorChanged):
                 raise
             except Exception:
@@ -117,6 +119,8 @@ def _collect_texts_excluding(
             for ch in reversed(kids):
                 if ch['address'] not in visited:
                     stack.append(ch)
+    if stack:
+        note_limit('commander_texts', root_node, max_nodes)
     return out
 
 
@@ -186,17 +190,9 @@ def _peek_avatar_editor_tab_label(
     return None, None
 
 
-def _peek_commander_creation_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    short_cls: str,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-) -> tuple[str | None, tuple[str, ...], str | None]:
+def commander_creation(focus: Focus, reading: Reading) -> None:
     """Extract ConfirmPurchasePopup warnings, validation errors, and step summary on NewCommander/AvatarEditor/AccountLinking."""
+    graph, ancestors, cache = focus.graph, focus.ancestors, focus.cache
     # 1. ConfirmPurchasePopup (ARX starter bundle safety: cost, wallet, warnings)
     cp = _find_ancestor(ancestors, classes=('ConfirmPurchasePopup',), names=('confirmPurchasePopup',))
     if cp is not None:
@@ -210,15 +206,16 @@ def _peek_commander_creation_context(
         parts: list[str] = []
         for fld in cp_flds:
             wt = cp_txts[fld]
-            if wt and wt not in texts and wt not in parts:
+            if wt and wt not in reading.texts and wt not in parts:
                 parts.append(wt)
-        return popup_label or POPUP_LABELS['ConfirmPurchasePopup'], texts, _merge_desc(description, parts)
+        reading.popup_label, reading.description = reading.popup_label or POPUP_LABELS['ConfirmPurchasePopup'], _merge_desc(reading.description, parts)
+        return
 
     # 2. Enclosing screen/popup validation error or summary context on action buttons.
     if not ancestors:
-        return popup_label, texts, description
+        return
 
-    merged_texts = list(texts)
+    merged_texts = list(reading.texts)
     extra_desc: list[str] = []
     first_low = merged_texts[0].strip().lower() if merged_texts else ''
     is_generic_action = (not merged_texts) or (first_low in _GENERIC_WIZARD_BUTTON_LABELS)
@@ -243,7 +240,7 @@ def _peek_commander_creation_context(
             else:
                 extra_desc.append(et)
 
-    if is_generic_action and not description:
+    if is_generic_action and not reading.description:
         sum_flds = (
             'title', 'heading', 'header', 'packageTitle', 'subTitle',
             'systemName', 'systemDescription', 'description', 'summary',
@@ -253,44 +250,26 @@ def _peek_commander_creation_context(
             st = sum_txts[sfld]
             if st and st not in merged_texts and st not in extra_desc:
                 extra_desc.append(st)
-            if len(extra_desc) >= 4:
-                break
 
-    return popup_label, tuple(merged_texts), _merge_desc(description, extra_desc)
+    reading.texts, reading.description = tuple(merged_texts), _merge_desc(reading.description, extra_desc)
 
 
-def _peek_avatar_editor_context(
-    graph: DiscoveryPacket,
-    node: dict,
-    obj: dict | None,
-    short_cls: str,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    section_name: str | None,
-    section_label: str | None,
-    popup_label: str | None,
-    texts: tuple[str, ...],
-    description: str | None,
-    cache: UISessionCache | None,
-    *,
-    is_text_input: bool = False,
-    input_value: str | None = None,
-) -> tuple[str | None, str | None, str | None, tuple[str, ...], str | None, bool | None, bool | None]:
+def avatar_editor(focus: Focus, reading: Reading) -> None:
     """AS3-verified context extractor for AvatarEditorApp (New Commander Creator & Holo-Me).
 
     Handles NameEntry, active TabBar tab, row ItemRenderers (HSelectorItem/SliderItem/ButtonItem/
     SwatchItem/RandomiseHeaderItem/CollapsibleItem/HeaderItem), icon-only selector panels
     (ItemSelectorPanel/ColorSelectorPanel/SaveLoadCommanderPanel/DetailsPanel), and popups.
     """
+    graph, node, obj, short_cls, ancestors, cache = focus.graph, focus.node, focus.obj, focus.short_cls, focus.ancestors, focus.cache
     extra_toggled: bool | None = None
     extra_expanded: bool | None = None
-    merged_texts = list(texts)
+    merged_texts = list(reading.texts)
 
     # 1. ConfirmPurchasePopup (ARX store safety inside Holo-Me)
     if _find_ancestor(ancestors, classes=('ConfirmPurchasePopup',), names=('confirmPurchasePopup',)) is not None:
-        popup_label, cp_texts, description = _peek_commander_creation_context(
-            graph, node, short_cls, ancestors, popup_label, tuple(merged_texts), description, cache,
-        )
-        return section_name, section_label, popup_label, cp_texts, description, None, None
+        commander_creation(focus, reading)
+        return
 
     # 2. AvatarEditorApp popups (BasicPopup, SaveExitPopup, CancelPopup, WarningPopup)
     pop_anc = _find_ancestor(
@@ -308,14 +287,14 @@ def _peek_avatar_editor_context(
             )
             ptitle = bp_txts['title']
             pdesc = bp_txts['description']
-            popup_label = ptitle or popup_label or POPUP_LABELS['BasicPopup']
+            reading.popup_label = ptitle or reading.popup_label or POPUP_LABELS['BasicPopup']
             if pdesc:
-                description = _merge_desc(description, [pdesc])
+                reading.description = _merge_desc(reading.description, [pdesc])
         elif p_short in ('SaveExitPopup', 'CancelPopup') or (p_node.get('name') or '') in ('saveExitPopup', 'cancelPopup'):
             se_flds = ('header', 'warning', 'terminateDescription', 'pilotName', 'combatRank', 'wageCut', 'balance')
             se_txts = _read_refs_or_child_texts_batch(graph, p_obj, p_node, se_flds, cache, max_depth=3)
             phdr = se_txts['header']
-            popup_label = phdr or popup_label or POPUP_LABELS.get(p_short, POPUP_LABELS['ConfirmationPopup'])
+            reading.popup_label = phdr or reading.popup_label or POPUP_LABELS.get(p_short, POPUP_LABELS['ConfirmationPopup'])
             p_parts: list[str] = []
             for pfld in se_flds[1:]:
                 pt = se_txts[pfld]
@@ -338,19 +317,20 @@ def _peek_avatar_editor_context(
                     max_nodes=48,
                 )
                 for ft in fallback_txts:
-                    if ft not in merged_texts and ft != popup_label and ft not in p_parts:
+                    if ft not in merged_texts and ft != reading.popup_label and ft not in p_parts:
                         p_parts.append(ft)
             if p_parts:
-                description = _merge_desc(description, p_parts[:4])
+                reading.description = _merge_desc(reading.description, p_parts)
         else:
-            popup_label = popup_label or POPUP_LABELS['WarningPopup']
+            reading.popup_label = reading.popup_label or POPUP_LABELS['WarningPopup']
             w_txts = _collect_texts_excluding(
                 graph, p_node, exclude_addrs={node['address']}, max_nodes=48,
             )
             w_parts = [t for t in w_txts if t not in merged_texts]
             if w_parts:
-                description = _merge_desc(description, w_parts[:4])
-        return section_name, section_label, popup_label, tuple(merged_texts), description, None, None
+                reading.description = _merge_desc(reading.description, w_parts)
+        reading.texts = tuple(merged_texts)
+        return
 
     # 3. Locate components::Content for NameEntry and active TabBar detection.
     content_anc = _find_ancestor(ancestors, classes=('Content',))
@@ -391,21 +371,21 @@ def _peek_avatar_editor_context(
             else:
                 ne_instructions = ne_labels[1:]
         if ne_heading:
-            section_name = 'nameEntry'
-            section_label = ne_heading
+            reading.section_name = 'nameEntry'
+            reading.section_label = ne_heading
         err_txt = _read_node_first_text(graph, err_node, max_nodes=12) if err_node is not None else None
         ws_obj, ws_node = ne_refs['waitSpinner']
         checking_txt = _pick('확인 중', 'Checking') if (ws_obj is not None or ws_node is not None) else None
 
-        if is_text_input:
-            if cmdr_prompt and cmdr_prompt != input_value and cmdr_prompt not in merged_texts:
+        if reading.is_text_input:
+            if cmdr_prompt and cmdr_prompt != reading.input_value and cmdr_prompt not in merged_texts:
                 merged_texts.insert(0, cmdr_prompt)
             if err_txt and err_txt not in merged_texts:
                 merged_texts.append(err_txt)
             if checking_txt and checking_txt not in merged_texts:
                 merged_texts.append(checking_txt)
             if ne_instructions:
-                description = _merge_desc(description, ne_instructions)
+                reading.description = _merge_desc(reading.description, ne_instructions)
         else:
             if err_txt and err_txt not in merged_texts:
                 merged_texts.append(err_txt)
@@ -416,15 +396,16 @@ def _peek_avatar_editor_context(
                 cur_name = _read_node_first_text(graph, inp_node, max_nodes=16)
                 if cur_name:
                     summary = f'{cmdr_prompt} {cur_name}' if cmdr_prompt else cur_name
-                    description = _merge_desc(description, [summary])
-        return section_name, section_label, popup_label, tuple(merged_texts), description, None, None
+                    reading.description = _merge_desc(reading.description, [summary])
+        reading.texts = tuple(merged_texts)
+        return
 
     # 5. Active TabBar tab label (Body / Complexion / Hair / Face / Head / Accessories / Cosmetics)
-    if section_label is None and (content_obj is not None or content_node is not None):
+    if reading.section_label is None and (content_obj is not None or content_node is not None):
         t_sec_name, t_sec_label = _peek_avatar_editor_tab_label(graph, content_obj, content_node, cache)
         if t_sec_label:
-            section_name = t_sec_name
-            section_label = t_sec_label
+            reading.section_name = t_sec_name
+            reading.section_label = t_sec_label
 
     # 6. DetailsPanel (item info / ARX pack details)
     dp_anc = _find_ancestor(ancestors, classes=('DetailsPanel',), names=('detailsPanel',))
@@ -434,15 +415,15 @@ def _peek_avatar_editor_context(
         dp_flds = ('itemName', 'purchasedLabel', 'failedWarning', 'description', 'details', 'packIncludedHeading', 'includedItemsTextArea')
         dp_txts = _read_refs_or_child_texts_batch(graph, dp_obj, dp_node, dp_flds, cache, max_depth=3)
         dp_name = dp_txts['itemName']
-        if dp_name and popup_label is None:
-            popup_label = dp_name
+        if dp_name and reading.popup_label is None:
+            reading.popup_label = dp_name
         dp_parts: list[str] = []
         for dfld in dp_flds[1:]:
             dt = dp_txts[dfld]
             if dt and dt not in merged_texts and dt not in dp_parts:
                 dp_parts.append(dt)
         if dp_parts:
-            description = _merge_desc(description, dp_parts)
+            reading.description = _merge_desc(reading.description, dp_parts)
 
     # 7. Sub-panels for icon-only grid items (ItemSelectorPanel / ColorSelectorPanel / SaveLoadCommanderPanel)
     isp_anc = _find_ancestor(ancestors, classes=_AVATAR_GRID_PANEL_CLASSES)
@@ -463,7 +444,7 @@ def _peek_avatar_editor_context(
         if p_cat:
             p_cat = p_cat.rstrip('/ ').strip() or None
         hdr_parts: list[str] = []
-        sec_low = (section_label or '').strip().lower()
+        sec_low = (reading.section_label or '').strip().lower()
         for h in (p_opt, p_cat):
             if not h:
                 continue
@@ -471,8 +452,8 @@ def _peek_avatar_editor_context(
                 continue
             if not any(existing.lower() == h.lower() for existing in hdr_parts):
                 hdr_parts.append(h)
-        if hdr_parts and popup_label is None:
-            popup_label = ' - '.join(hdr_parts)
+        if hdr_parts and reading.popup_label is None:
+            reading.popup_label = ' - '.join(hdr_parts)
 
         if want_grid_item:
             # Odyssey ItemSelectorPanel populates purchasing.components::InfoDisplayComponent (itemInfo);
@@ -553,7 +534,7 @@ def _peek_avatar_editor_context(
                 if dt and dt not in merged_texts and dt not in isp_desc_parts:
                     isp_desc_parts.append(dt)
             if isp_desc_parts:
-                description = _merge_desc(description, isp_desc_parts)
+                reading.description = _merge_desc(reading.description, isp_desc_parts)
 
     # 8. Row ItemRenderers (HSelectorItem, SliderItem, ButtonItem, SwatchItem, RandomiseHeaderItem, CollapsibleItem, HeaderItem)
     row_anc = _find_ancestor(ancestors[-5:], classes=_AVATAR_ROW_CLASSES)
@@ -575,4 +556,4 @@ def _peek_avatar_editor_context(
             if not merged_texts or merged_texts[0].strip().lower() != row_title.strip().lower():
                 merged_texts.insert(0, row_title)
 
-    return section_name, section_label, popup_label, tuple(merged_texts), description, extra_toggled, extra_expanded
+    reading.texts, reading.toggled, reading.expanded = tuple(merged_texts), extra_toggled, extra_expanded

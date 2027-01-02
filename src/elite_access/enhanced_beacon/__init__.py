@@ -22,6 +22,7 @@ from .models import (
     ship_angular_speed_deg_s,
     ship_local_linear_velocity,
 )
+from .planet_guide import PlanetFacts, PlanetGuide, apply_planet_step
 from .router import EnhancedBeaconRouter
 from .soundscape import (
     ColliderSoundscapeEngine,
@@ -45,10 +46,13 @@ __all__ = [
     'MAX_COLLIDER_EMITTERS',
     'MIN_BEACON_DUCK_SCALE',
     'PATH_CLEAR_CHIME_GAIN',
+    'PlanetFacts',
+    'PlanetGuide',
     'SOUNDSCAPE_RADIUS',
     'STALE_COLLIDER_TIMEOUT_NS',
     'SynthizerSoundscapeBackend',
     'TurnCountdownMonitor',
+    'apply_planet_step',
     'format_turn_directive',
     'load_soundscape_wav_bytes',
     'parse_speed_lookahead_scale',

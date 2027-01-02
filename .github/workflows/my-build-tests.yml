@@ -1,0 +1,66 @@
+name: my-build tests
+
+# This fork's own test run. It replaces offline-ci.yml, which is switched off in the fork's settings
+# and still checks pull requests in the upstream repository.
+on:
+  push:
+    branches: [my-build]
+  pull_request:
+    branches: [my-build]
+  workflow_dispatch:
+
+concurrency:
+  group: my-build-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  safety:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream to compare against
+        run: git fetch --no-tags https://github.com/sheldon-im/elite-dangerous-access.git main:refs/remotes/upstream/main
+
+      # Same script as upstream, without its line limit and its Korean document check.
+      - name: Check for memory writes, OCR, personal paths and private imports
+        shell: python
+        run: |
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from check_pr_hygiene import check_hygiene
+          skipped = ('[line-limit]', '[line-ratchet]', '[bilingual-docs]')
+          found = [v for v in check_hygiene(Path('.'), 'upstream/main', 'HEAD') if not v.startswith(skipped)]
+          print('\n'.join(found) or 'No safety problems found.')
+          sys.exit(bool(found))
+
+  tests:
+    runs-on: windows-latest
+    env:
+      ELITE_ACCESS_LANG: en
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --frozen
+
+      - name: Syntax check
+        run: uv run python -m compileall -q native src tests access.py access_gui.py
+
+      - name: Main tests
+        if: ${{ !cancelled() }}
+        run: uv run python -m unittest discover -s tests -q
+
+      - name: Memory reader tests
+        if: ${{ !cancelled() }}
+        run: uv run python -m unittest native/test_scaleform_ui_handler.py native/test_radar_bridge.py native/test_stage2_scaleform_ui.py native/test_docking_bridge.py native/test_collision_bridge.py native/test_native_root_hub.py native/test_ship_state_hub.py native/test_frontier_tokens.py -q

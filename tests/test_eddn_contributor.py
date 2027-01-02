@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 from pathlib import Path
 import queue
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 import urllib.error
 
@@ -24,6 +26,7 @@ from elite_access.eddn_contributor import (
     normalize_commodity_name,
 )
 from elite_access.launcher_settings import LauncherSettings
+from elite_access.runtime.poll_loop import note_eddn_uploads
 from elite_access.runtime.worker import ProductWorker
 
 
@@ -374,6 +377,108 @@ class EddnContributorTests(unittest.TestCase):
         self.assertEqual(st['sent'], 0)
         self.assertEqual(st['failed'], 1)
         self.assertEqual(st['last_error'], 'http_429')
+
+    _T = '2026-12-31T16:00:00Z'
+
+    def _started(self, **kwargs):
+        """A contributor for a commander who has loaded into HERE."""
+        uploads, transport = self._make_recording_transport(**kwargs)
+        contrib = EddnContributor(enabled=True, transport=transport)
+        self.addCleanup(contrib.close)
+        for event in (
+            {'event': 'Fileheader', 'gameversion': '4.5.0.2', 'build': 'r337764/r0 ', 'Odyssey': True},
+            {'event': 'LoadGame', 'FID': 'F1', 'Horizons': True, 'Odyssey': True},
+            {'event': 'Location', 'StarSystem': 'HERE', 'SystemAddress': 1, 'StarPos': [1.0, 2.0, 3.0]},
+        ):
+            contrib.on_journal_event({'timestamp': self._T, **event})
+        self.assertTrue(contrib.flush())
+        contrib.drain_notes()
+        uploads.clear()
+        return contrib, uploads
+
+    def _mapped(self, address: int = 1) -> dict:
+        return {'timestamp': self._T, 'event': 'SAASignalsFound', 'BodyName': 'HERE 1',
+                'SystemAddress': address, 'BodyID': 1, 'Signals': []}
+
+    def test_other_systems_in_the_journal_do_not_move_the_ship(self) -> None:
+        for other in (
+            {'event': 'CarrierLocation', 'StarSystem': 'CARRIER', 'SystemAddress': 2},
+            {'event': 'StartJump', 'JumpType': 'Hyperspace', 'StarSystem': 'NEXT', 'SystemAddress': 3},
+            {'event': 'FSDTarget', 'Name': 'NEXT', 'SystemAddress': 3},
+        ):
+            with self.subTest(other=other['event']):
+                contrib, uploads = self._started()
+                contrib.on_journal_event({'timestamp': self._T, **other})
+                self.assertTrue(contrib.on_journal_event(self._mapped()))
+                self.assertTrue(contrib.flush())
+                message = uploads[0][1]['message']
+                self.assertEqual((message['StarSystem'], message['SystemAddress'], message['StarPos']),
+                                 ('HERE', 1, [1.0, 2.0, 3.0]))
+
+    def test_an_event_from_another_system_is_not_given_this_place(self) -> None:
+        contrib, uploads = self._started()
+        self.assertFalse(contrib.on_journal_event(self._mapped(address=2)))
+        self.assertFalse(contrib.on_journal_event({
+            'timestamp': self._T, 'event': 'Scan', 'BodyName': 'THERE 1', 'StarSystem': 'THERE', 'SystemAddress': 2}))
+        self.assertTrue(contrib.flush())
+        self.assertEqual(uploads, [])
+        self.assertEqual([(n['event'], n['result']) for n in contrib.drain_notes()],
+                         [('SAASignalsFound', 'skipped'), ('Scan', 'skipped')])
+
+    def test_the_build_is_sent_as_it_stands_and_the_flags_come_from_loadgame(self) -> None:
+        uploads, transport = self._make_recording_transport()
+        contrib = EddnContributor(enabled=True, transport=transport)
+        self.addCleanup(contrib.close)
+        jump = {'timestamp': self._T, 'event': 'FSDJump', 'StarSystem': 'A', 'SystemAddress': 1, 'StarPos': [0.0, 0.0, 0.0]}
+        contrib.on_journal_event({'timestamp': self._T, 'event': 'Fileheader', 'gameversion': '4.5.0.2',
+                                  'build': 'r337764/r0 ', 'Odyssey': True})
+        contrib.on_journal_event(jump)
+        contrib.on_journal_event({'timestamp': self._T, 'event': 'LoadGame', 'Horizons': True, 'Odyssey': False})
+        contrib.on_journal_event({**jump, 'StarSystem': 'B', 'SystemAddress': 2})
+        self.assertTrue(contrib.flush())
+        before, after = (env for _url, env, _headers in uploads)
+        self.assertEqual(before['header']['gamebuild'], 'r337764/r0 ')
+        self.assertNotIn('odyssey', before['message'])
+        self.assertIs(after['message']['odyssey'], False)
+        self.assertIs(after['message']['horizons'], True)
+
+        # The second journal file of a long session has a header but no LoadGame.
+        contrib.on_journal_event({'timestamp': self._T, 'event': 'Fileheader', 'gameversion': '4.5.0.2',
+                                  'build': 'r337764/r0 ', 'Odyssey': True})
+        contrib.on_journal_event({**jump, 'StarSystem': 'C', 'SystemAddress': 3})
+        self.assertTrue(contrib.flush())
+        self.assertIs(uploads[-1][1]['message']['odyssey'], False)
+
+    def test_every_upload_leaves_a_note_with_its_result(self) -> None:
+        contrib, _uploads = self._started()
+        contrib.on_journal_event(self._mapped())
+        self.assertTrue(contrib.flush())
+        self.assertEqual(contrib.drain_notes(), [
+            {'schema': 'journal/1', 'event': 'SAASignalsFound', 'system': 'HERE', 'result': 'sent'}])
+        self.assertEqual(contrib.drain_notes(), [])
+
+        reply = io.BytesIO(b'FAIL: Schema Validation: x is not allowed')
+        refused = urllib.error.HTTPError(EDDN_GATEWAY_URL, 400, 'Bad Request', {}, reply)
+        contrib, _uploads = self._started(error=refused)
+        reply.seek(0)
+        contrib.on_journal_event(self._mapped())
+        self.assertTrue(contrib.flush())
+        note = contrib.drain_notes()[0]
+        self.assertEqual(note['result'], 'http_400')
+        self.assertIn('x is not allowed', note['detail'])
+
+    def test_the_worker_writes_the_notes_to_the_session_log(self) -> None:
+        contrib, _uploads = self._started()
+        contrib.on_journal_event(self._mapped())
+        self.assertTrue(contrib.flush())
+        written = []
+        worker = SimpleNamespace(eddn_contributor=contrib, state={}, record=lambda *args: written.append(args))
+        note_eddn_uploads(worker)
+        note_eddn_uploads(worker)
+        self.assertEqual([(source, kind, payload['result']) for source, kind, payload in written],
+                         [('system', 'eddn_upload', 'sent')])
+        self.assertEqual(worker.state['eddn']['sent'], 2)  # Location and SAASignalsFound
+        note_eddn_uploads(SimpleNamespace(eddn_contributor=None))
 
     def test_product_worker_apply_settings_toggles_eddn_live(self) -> None:
         uploads, transport = self._make_recording_transport()

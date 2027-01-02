@@ -48,6 +48,7 @@ GUI_FOCUS_TO_ROOT: Mapping[int, tuple[str, str]] = MappingProxyType({
 
 ROOT_PRIORITY: Mapping[str, tuple[int, str, str]] = MappingProxyType({
     'DialogBoxApp': (0, 'dialog', 'Dialog'),
+    'StationDialogBoxApp': (0, 'dialog', 'Dialog'),  # the same box while docked, such as the fire group reminder
     'AccountLinkingApp': (1, 'dialog_overlay', 'Account Linking'),
     'AccountLinkingScreenApp': (1, 'dialog_overlay', 'Account Linking'),
     'HelpPopupApp': (1, 'dialog_overlay', 'Help Popup'),
@@ -122,17 +123,24 @@ _FRONTEND_SECONDARY_KINDS: frozenset[str] = frozenset({
 })
 
 
+def _split_words(name: str) -> str:
+    """'PlayPause' as 'Play Pause'. An underscore stays, because not every caller wants it as a space."""
+    return re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', name)
+
+
 def _humanize_app_name(cls: str | None) -> str:
     """Convert an unknown Scaleform *App class name into a clean screen label."""
     short = _short_class_name(cls) if cls else ''
     if not short:
         return _pick('화면', 'Screen')
+    if short == 'HumanoidBoardingPanelApp':
+        return _pick('함선 탑승', 'Board Ship')
     stem = re.sub(r'(?:Screen\d*|App)$', '', short)
     stem = re.sub(r'(?:Screen\d*|App)$', '', stem)
     stem = re.sub(r'\d+$', '', stem).strip('_')
     if not stem:
         stem = short
-    spaced = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', stem)
+    spaced = _split_words(stem)
     spaced = re.sub(r'(?<=[A-Z])(?=[A-Z][a-z])', ' ', spaced)
     spaced = spaced.replace('_', ' ').strip()
     return spaced or short

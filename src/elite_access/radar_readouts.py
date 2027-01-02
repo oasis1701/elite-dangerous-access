@@ -7,6 +7,7 @@ Never fabricates absolute distances for non-locked radar spheres or supercruise 
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
 import math
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 from . import i18n
 from .dashboard import SCOOPABLE_STAR_CLASSES
 from .i18n import format_degrees
-from .star_avoidance import format_radar_distance
+from .star_avoidance import RADAR_UNREAD, format_radar_distance
 from .ui import UIProvider
 
 
@@ -189,6 +190,7 @@ def format_star_status_readout(
     star_class: str | None = None,
     has_fuel_scoop: bool | None = None,
     ko: bool | None = None,
+    unread: bool = False,
 ) -> str:
     """Format on-demand ``Left Alt + F`` neutral nearest-star bearing and fuel-scoop context."""
     use_ko = i18n.is_korean() if ko is None else bool(ko)
@@ -204,6 +206,8 @@ def format_star_status_readout(
             if use_ko
             else 'Landed on surface. Nearest star info inactive'
         )
+    if radar_snap is None and unread:
+        return RADAR_UNREAD[0 if use_ko else 1]
     if radar_snap is None or not getattr(radar_snap, 'visible', False):
         return '현재 3D 레이더가 비활성 상태입니다' if use_ko else '3D radar is currently inactive'
 
@@ -330,6 +334,7 @@ def format_hostile_status_readout(
     target_name: str | None = None,
     target_distance: str | None = None,
     ko: bool | None = None,
+    unread: bool = False,
 ) -> str:
     """Format on-demand ``Left Alt + E`` hostile contact count, neutral 3D bearing, and distance."""
     use_ko = i18n.is_korean() if ko is None else bool(ko)
@@ -345,6 +350,8 @@ def format_hostile_status_readout(
             if use_ko
             else 'Landed on surface. Hostile contact info inactive'
         )
+    if radar_snap is None and unread:
+        return RADAR_UNREAD[0 if use_ko else 1]
     if radar_snap is None or not getattr(radar_snap, 'visible', False):
         return '현재 3D 레이더가 비활성 상태입니다' if use_ko else '3D radar is currently inactive'
 
@@ -434,20 +441,18 @@ def _fresh_radar_snapshot(worker: Any, *, max_age_s: float = 2.5) -> Any:
     return None
 
 
-def build_star_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tuple[str, Any]:
-    """Collect live worker telemetry (non-blocking) and format the ``Left Alt + F`` readout."""
-    _val = worker._read_valid_state
-    docked_now = _val('vehicle.docked') is True
-    landed_now = _val('vehicle.landed') is True
-    scooping_now = _val('flight.scooping_fuel') is True
-    overheating_now = _val('warning.overheating') is True
-    near_planet_now = bool(
-        getattr(worker, '_orbital_monitor_active', False)
-        or getattr(worker, '_orbital_hud_live', False)
-        or _val('position.altitude') is not None
-    )
-    snap = None if (docked_now or landed_now) else _fresh_radar_snapshot(worker, max_age_s=max_age_s)
+@dataclass(frozen=True)
+class FuelAndStar:
+    """What decides about scooping. None where the game has not said it."""
 
+    fuel: float | None  # in the main tank
+    capacity: float | None
+    has_scoop: bool | None
+    star_class: str | None  # of the star where the ship arrived in this system
+
+
+def fuel_and_star(worker: Any) -> FuelAndStar:
+    _val = worker._read_valid_state
     ship_snap = worker._latest_ship_state_snapshot() if hasattr(worker, '_latest_ship_state_snapshot') else None
     ship_fuel = getattr(ship_snap, 'fuel', None) if ship_snap is not None else None
     fuel_main = _val('fuel.main')
@@ -462,6 +467,35 @@ def build_star_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tuple[s
         ship_fb = getattr(ctrl, '_ship_feedback', None) if ctrl is not None else None
         fuel_cap = _positive_finite_number(getattr(ship_fb, '_fuel_capacity', None))
 
+    engine = getattr(worker, 'engine', None)
+    mod_snap = engine.companion_snapshot('ModulesInfo') if hasattr(engine, 'companion_snapshot') else None
+    mod_payload = mod_snap if isinstance(mod_snap, Mapping) else getattr(mod_snap, 'payload', None)
+    lo_mods = engine.loadout_modules() if callable(getattr(engine, 'loadout_modules', None)) else None
+    nav_route = engine.companion_snapshot('NavRoute') if hasattr(engine, 'companion_snapshot') else None
+    return FuelAndStar(
+        float(fuel_main) if _is_finite_number(fuel_main) else None, fuel_cap,
+        detect_fuel_scoop_installed(mod_payload, loadout_modules=lo_mods),
+        resolve_current_system_star_class(
+            _val('location.system'),
+            tracked_star=getattr(worker, '_current_system_star_class', None),
+            nav_route=(nav_route if isinstance(nav_route, Mapping) else getattr(nav_route, 'payload', None)),
+        ))
+
+
+def build_star_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tuple[str, Any]:
+    """Collect live worker telemetry (non-blocking) and format the ``Left Alt + F`` readout."""
+    _val = worker._read_valid_state
+    docked_now = _val('vehicle.docked') is True
+    landed_now = _val('vehicle.landed') is True
+    scooping_now = _val('flight.scooping_fuel') is True
+    overheating_now = _val('warning.overheating') is True
+    near_planet_now = bool(
+        getattr(worker, '_orbital_monitor_active', False)
+        or getattr(worker, '_orbital_hud_live', False)
+        or _val('position.altitude') is not None
+    )
+    snap = None if (docked_now or landed_now) else _fresh_radar_snapshot(worker, max_age_s=max_age_s)
+
     heat_fn = getattr(worker, '_fresh_heat_pct', None)
     heat_pct = heat_fn() if callable(heat_fn) else None
 
@@ -474,21 +508,10 @@ def build_star_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tuple[s
             if surv is not None:
                 scoop_rate_text = getattr(surv, 'fuel_scoop_rate_text', None)
 
-    engine = getattr(worker, 'engine', None)
-    mod_snap = engine.companion_snapshot('ModulesInfo') if hasattr(engine, 'companion_snapshot') else None
-    mod_payload = mod_snap if isinstance(mod_snap, Mapping) else getattr(mod_snap, 'payload', None)
-    lo_mods = engine.loadout_modules() if callable(getattr(engine, 'loadout_modules', None)) else None
-    has_fuel_scoop = detect_fuel_scoop_installed(mod_payload, loadout_modules=lo_mods)
-
-    nav_route = engine.companion_snapshot('NavRoute') if hasattr(engine, 'companion_snapshot') else None
-    star_class = resolve_current_system_star_class(
-        _val('location.system'),
-        tracked_star=getattr(worker, '_current_system_star_class', None),
-        nav_route=(nav_route if isinstance(nav_route, Mapping) else getattr(nav_route, 'payload', None)),
-    )
-
+    known = fuel_and_star(worker)
     text = format_star_status_readout(
         snap,
+        unread=bool(getattr(worker, '_radar_monitor_active', False)),
         docked=docked_now,
         landed=landed_now,
         body_is_planet=near_planet_now,
@@ -496,10 +519,10 @@ def build_star_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tuple[s
         scoop_rate_text=scoop_rate_text,
         overheating=overheating_now,
         heat_pct=heat_pct,
-        fuel_main=(float(fuel_main) if _is_finite_number(fuel_main) else None),
-        fuel_capacity=fuel_cap,
-        star_class=star_class,
-        has_fuel_scoop=has_fuel_scoop,
+        fuel_main=known.fuel,
+        fuel_capacity=known.capacity,
+        star_class=known.star_class,
+        has_fuel_scoop=known.has_scoop,
     )
     return text, snap
 
@@ -514,6 +537,7 @@ def build_hostile_status_readout(worker: Any, *, max_age_s: float = 2.5) -> tupl
     hud_tname, hud_tdist = worker._fresh_hud_target_meta(max_age_s=3.5)
     text = format_hostile_status_readout(
         snap,
+        unread=bool(getattr(worker, '_radar_monitor_active', False)),
         docked=docked_now,
         landed=landed_now,
         supercruise=supercruise_now,

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 
+from .fss_polling import FSS_GUI_FOCUS
+
 
 class MonitorPollingMixin:
     def _poll_cockpit_monitors(self, reader, loop_state, cfg: dict, fg_ns: bool) -> bool:
@@ -70,7 +72,7 @@ class MonitorPollingMixin:
                             pass
                         finally:
                             loop_state.last_ship_state_poll = time.monotonic()
-        if sc_monitor and cockpit_monitors_allowed:
+        if sc_monitor and (cockpit_monitors_allowed or gui_focus == FSS_GUI_FOCUS):
             fg_sc = (
                 True
                 if self._input_gate is None
@@ -294,7 +296,6 @@ class MonitorPollingMixin:
                                 with self._lock:
                                     self._last_survival_snapshot = ssnap
                                     self._last_survival_ns = sns
-                                    self._survival_read_seq += 1
                         except Exception:
                             pass
                     if (csnap is not None or ssnap is not None) and callable(cs_monitor_cb):
@@ -304,6 +305,9 @@ class MonitorPollingMixin:
                             pass
                 finally:
                     loop_state.last_cs_monitor_poll = time.monotonic()
+        if cockpit_monitors_allowed:
+            self._poll_ground(reader, loop_state)
+        ground_wait = self._ground_wait_s(loop_state) if cockpit_monitors_allowed else None
         if compass_streaming and cockpit_monitors_allowed:
             # Flight steering keys (I/K/A/D) are held continuously while aiming;
             # stream compass whenever the owned game window is foreground without
@@ -345,7 +349,8 @@ class MonitorPollingMixin:
                 return True
             loop_state.last_focus_poll = now_m
             loop_state.last_focus_epoch = input_epoch
-        elif (((orbital_monitor or docking_monitor) and cockpit_monitors_allowed)
+        elif (ground_wait is not None
+              or ((orbital_monitor or docking_monitor) and cockpit_monitors_allowed)
               or ((collision_monitor or radar_monitor) and heavy_3d_monitors_allowed)):
             fg_orb_wait = (
                 True
@@ -365,7 +370,7 @@ class MonitorPollingMixin:
             if (not can_focus
                     or (input_epoch == loop_state.last_focus_epoch
                         and (now_m - loop_state.last_focus_poll) < self.IDLE_POLL_SECONDS)):
-                waits: list[float] = []
+                waits: list[float] = [ground_wait] if ground_wait is not None else []
                 if orbital_monitor and cockpit_monitors_allowed:
                     waits.append(orbital_monitor_iv - (now_m - loop_state.last_orbital_monitor_poll))
                 if docking_monitor and cockpit_monitors_allowed:

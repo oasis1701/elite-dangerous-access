@@ -9,7 +9,7 @@ from native import registered_ui_probe, session_panel_semantics
 from native.test_dropdown_expansion import ExpansionMemory
 from native.test_session_panel_semantics import SessionPanelMemory, finish_texts
 from native import test_registered_ui_probe as probe_tests
-from native.test_ui_scheduler_registry_probe import Session
+from native.test_ui_scheduler_registry import Session
 
 
 class Memory(ExpansionMemory):

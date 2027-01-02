@@ -14,6 +14,7 @@ from ..accessibility import AccessibilityEngine
 from ..assistive_controls import AssistiveController
 from ..dashboard import ShipDashboard
 from ..dashboard_input import DashboardKeyGate
+from ..destination import is_cleared, read_status_place, route_and_system
 from ..desktop import Desktop, DesktopCancelled, is_live_horizons_product
 from ..eddn_contributor import EddnContributor
 from ..environment import discover_install, journal_directory, read_bindings
@@ -270,6 +271,7 @@ class SessionBootstrapMixin:
             and is_native_data_flow_build_supported(build_id)
         )
         jdir = journal_directory()
+        self._status_json_path = jdir / 'Status.json'
         if getattr(self, 'eddn_contributor', None) is not None:
             try:
                 self.eddn_contributor.close()
@@ -353,6 +355,7 @@ class SessionBootstrapMixin:
         self._escape_align_is_jump = False
         self._escape_probe_active = False
         self._manual_beacon_enabled = False
+        self._beacon_default_done = False
         self._scoop_auto_beacon_active = False
         self._scoop_auto_suppressed = False
         self._latest_radar_target_pos: tuple[float, float, float] | None = None
@@ -406,6 +409,7 @@ class SessionBootstrapMixin:
             self.engine.set_official_clock_offset(self._clock_sync.offset_seconds)
         for source, reader in self.readers:
             self.engine.bind_official_reader(source, reader.reader_run_id)
+        self.engine.missions.catch_up(jdir)
         self.controller = AssistiveController(self.engine, mode='product')
         self.controller.verbosity = self._initial_verbosity
         if getattr(self.controller, '_ship_feedback', None) is not None:
@@ -428,6 +432,9 @@ class SessionBootstrapMixin:
             orbital_snapshot_getter=self._latest_orbital_snapshot,
             ui_root_snapshot_getter=self._latest_ui_root_snapshot,
             ship_state_snapshot_getter=self._latest_ship_state_snapshot,
+            target_status_getter=self._target_status_text,
+            scoop_guidance_getter=self._scoop_guidance_line,
+            on_toggle_scoop_guidance=self._toggle_scoop_guidance,
         )
         self.cleanup_proof = ProviderStopProof(detail='provider_start_pending')
         toggle_vk, require_alt = self._resolve_toggle_binding('ship')
@@ -454,6 +461,7 @@ class SessionBootstrapMixin:
             self.state['input_observer'] = self.input_observer.start()
             if self.state['input_observer'].get('error'):
                 raise RuntimeError('product_input_observer_start_failed')
+        self._start_stick_keys()
         avoid_clock = (
             self.input_observer.gate.clock_ns
             if self.input_observer is not None
@@ -516,7 +524,8 @@ class SessionBootstrapMixin:
         return True
 
     def _native_status_enrichment(self) -> dict[str, object] | None:
-        """Enrich native RAM Status payloads with live Destination and BodyName from RAM hubs."""
+        """Add the destination and the planet to the status from memory, which lacks them. The hubs had neither in the ten sessions
+        checked on 2026-12-26, so the game's own Status.json gives what they do not."""
         extra: dict[str, object] = {}
         ship_snap = self._latest_ship_state_snapshot()
         df_snap = self._latest_data_flow_snapshot()
@@ -550,12 +559,17 @@ class SessionBootstrapMixin:
                 elif raw_bid <= 511:
                     dest['Body'] = raw_bid
             extra['Destination'] = dest
+        _readable, file_destination, file_body = read_status_place(self)
+        if not dest_name and file_destination is not None and not is_cleared(nav_t, file_destination, *route_and_system(self)):
+            extra['Destination'] = file_destination
 
         body_name = ''
         if loc is not None:
             raw_bn = getattr(loc, 'body_name', '')
             if isinstance(raw_bn, str) and raw_bn.strip():
                 body_name = raw_bn.strip()
+        if not body_name:
+            body_name = file_body or ''
         if not body_name:
             orb_bn = getattr(self, '_last_orbital_body_name', None)
             if isinstance(orb_bn, str) and orb_bn.strip():

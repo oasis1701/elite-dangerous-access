@@ -185,6 +185,8 @@ class NativeReadSession:
             self.reader_thread.start()
             first = self._next()
             payload = first['payload']
+            if first.get('kind') == 'native_error' and payload.get('reason') == 'open_process_failed' and payload.get('win32_error') == 5 and same_process(self.game):
+                raise NativeReadError('open_process_failed')  # access denied, as when only the game runs as administrator
             if (first.get('kind') != 'native_identity' or payload.get('pid') != self.game['pid'] or
                     str(payload.get('creation_filetime')) != str(self.game['creation']) or payload.get('image_sha256') != self.build_id):
                 raise NativeReadError('collector_identity_mismatch')

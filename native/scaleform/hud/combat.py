@@ -43,6 +43,7 @@ from native.scaleform.resources import (
     _sort_resources_for_classes,
     _validate_group_non_target_holders,
 )
+from native.scaleform.screens._batch import texts_by_name
 from native.ui_scheduler_discovery import read_ui_scheduler_components
 
 
@@ -342,8 +343,14 @@ def _read_target_sights(
     graph: DiscoveryPacket,
     root: dict,
     cache: UISessionCache | None,
+    *,
+    with_markers: bool = False,
 ) -> TargetSightSnapshot:
-    """Read active LeadingSight, SubTargetBox, Gunsight, and MissileGunsight indicators from TargetSightsApp."""
+    """Read active LeadingSight, SubTargetBox, Gunsight, and MissileGunsight indicators from TargetSightsApp.
+
+    ``with_markers`` also reads the names and distances on the navigation markers. The polling in a fight leaves them out.
+    """
+    markers: list[tuple[str, str]] = []
     leading_sight_visible = False
     subtarget_box_visible = False
     gunsight_state: int | None = None
@@ -387,6 +394,12 @@ def _read_target_sights(
                 continue
             if ind_cls == 'SubTargetBox' or 'SubTargetBox' in ind_cls:
                 subtarget_box_visible = True
+                continue
+            if ind_cls == 'NavMarker':
+                if with_markers:
+                    texts = texts_by_name(graph, ch)
+                    if texts.get('label') and texts.get('distance'):
+                        markers.append((texts['label'], texts['distance']))
                 continue
 
             is_missile = ind_cls == 'MissileGunsight' or 'MissileGunsight' in ind_cls
@@ -447,6 +460,7 @@ def _read_target_sights(
         gunsight_lock_text=gunsight_lock_text,
         missile_locking=missile_locking,
         missile_locked=missile_locked,
+        markers=tuple(markers),
     )
 
 
@@ -458,6 +472,7 @@ def read_combat_hud(
     game: dict | None = None,
     limits: Limits | None = None,
     include_target_sights: bool = True,
+    with_markers: bool = False,
 ) -> CombatHudSnapshot | None:
     """Read live CockpitHUDRingApp hardpoints/utilities and optional TargetSightsApp reticles in one packet."""
     resolved_game = _resolve_game_arg(session, context, game)
@@ -517,7 +532,7 @@ def read_combat_hud(
                 elif include_target_sights and cls_t == 'TargetSightsApp' and not found_sights:
                     found_sights = True
                     if root_t.get('own_visible') is not False:
-                        target_sights = _read_target_sights(graph_t, root_t, cache)
+                        target_sights = _read_target_sights(graph_t, root_t, cache, with_markers=with_markers)
         else:
             registry = read_ui_scheduler_components(
                 io.read, io.module_read, build_id=BUILD_ID, module_base=session.module_base,
@@ -612,7 +627,7 @@ def read_combat_hud(
                         if cache is not None and cache.combat_component_index is None:
                             cache.combat_component_index = comp_idx
                         if root.get('own_visible') is not False:
-                            target_sights = _read_target_sights(graph, root, cache)
+                            target_sights = _read_target_sights(graph, root, cache, with_markers=with_markers)
             if cache is not None and all_settled and scan_clean and fast_targets:
                 missing_opt = not (found_ring and (found_sights or not include_target_sights))
                 entry = capture_hud_fast_entry(

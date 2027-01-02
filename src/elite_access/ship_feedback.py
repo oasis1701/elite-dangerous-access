@@ -12,7 +12,9 @@ from typing import Any, Mapping
 
 from .accessibility import AccessibilityEngine, FOCUS, INFO, WARNING
 from .dashboard import SCOOPABLE_STAR_CLASSES, find_module_issues, format_module_label
-from .i18n import format_credits, format_tons, pick, plural_en, t
+from .exploration_speech import ExplorationSpeech
+from .i18n import format_credits, format_tons, join_names, pick, plural_en, t
+from .planetary_monitor import line_height_text
 from .post_jump_avoidance_helpers import format_post_jump_arrival_lead
 from .protocol import Observation, SpeechMessage
 from .state_catalog import state_entry_value
@@ -30,7 +32,7 @@ _NON_STATION_POI_RE = re.compile(
     r'\b[a-e]\s+ring\b',
     re.IGNORECASE,
 )
-_TARGET_HULL_MILESTONES: tuple[int, ...] = (75, 50, 25, 10)
+_TARGET_HULL_MILESTONES: tuple[int, ...] = (90, 80, 70, 60, 50, 40, 30, 20, 10)
 _TARGET_HEALTH_STEP_PCT: float = 25.0
 
 
@@ -49,6 +51,22 @@ def _humanize_enum_token(raw: str) -> str:
         return ''
     out = ' '.join(w.lower() if w.isupper() and len(w) > 3 else w for w in words)
     return out[0].upper() + out[1:]
+
+_MODULE_SIZE_RE = re.compile(r'\bint_(?!buggybay|fighterbay)\w+?_size(\d)_class([1-5])')
+
+
+# The journal has these in English in every language of the game, the panel only in English.
+_RANKS = frozenset({'harmless', 'mostly harmless', 'novice', 'competent', 'expert', 'master', 'dangerous', 'deadly', 'elite'})
+
+
+def target_panel_status(lines: Any) -> str | None:
+    """The legal status on the target panel, such as "Clean", "Wanted" or "Warrant".
+
+    For a ship the panel lists the name, rank, status and faction. The status is "Unknown" until the scan is finished."""
+    if not isinstance(lines, (list, tuple)) or len(lines) < 4:
+        return None
+    status = str(lines[2]).strip()
+    return status if status and status.casefold() != 'unknown' else None
 
 
 class ShipOperationFeedback:
@@ -71,7 +89,6 @@ class ShipOperationFeedback:
         ('flight.glide_mode', '글라이드 모드 진입', 'Glide engaged', '글라이드 모드 종료', 'Glide ended', 'ship:glide_mode', INFO),
         ('flight.scooping_fuel', '연료 스쿠핑 시작', 'Fuel scooping started', '연료 스쿠핑 종료', 'Fuel scooping ended', 'ship:fuel_scoop', INFO),
         ('flight.supercruise_overcharge', '슈퍼크루즈 과충전 활성화', 'Supercruise Overcharge active', '슈퍼크루즈 과충전 해제', 'Supercruise Overcharge disengaged', 'ship:sco', FOCUS),
-        ('flight.supercruise_assist', '슈퍼크루즈 어시스트 활성화', 'Supercruise Assist active', '슈퍼크루즈 어시스트 해제', 'Supercruise Assist disengaged', 'ship:sca', FOCUS),
         ('context.in_operation', '오퍼레이션 모드 진입', 'Operation mode entered', '오퍼레이션 모드 종료', 'Operation mode exited', 'ship:in_operation', INFO),
     )
 
@@ -137,7 +154,8 @@ class ShipOperationFeedback:
             ),
             WARNING, 'ship:npc_warning', True,
         ),
-        (('$STATION_docking_denied',), FOCUS, 'ship:station_notice', False),
+        # The bare '$STATION_docking_denied;' only repeats the DockingDenied event. Longer forms add a reason.
+        (('$STATION_docking_denied_',), FOCUS, 'ship:station_notice', False),
         (('$STATION_NoFireZone_entered', '$STATION_NoFireZone_exited'), INFO, 'ship:nofire_zone', False),
         (
             ('$Police_StartScan', '$Police_ArrivedAtInvestigation', '$Police_ThankYouPassedStopAndSearch'),
@@ -145,13 +163,14 @@ class ShipOperationFeedback:
         ),
     )
 
-    # Routine NPC/docking chatter suppressed in normal mode (keeps $STATION_docking_denied allowed).
+    # Routine NPC/docking chatter suppressed in normal mode.
     _RECEIVE_TEXT_SUPPRESS_PREFIXES: tuple[str, ...] = (
         '$COMMS_entered',
         '$STATION_docking_granted',
         '$STATION_docking_requested',
         '$STATION_docking_cancelled',
         '$STATION_docking_timeout',
+        '$STATION_docking_denied;',
         '$DockingChatter_',
         '$Commuter_',
     )
@@ -161,6 +180,7 @@ class ShipOperationFeedback:
 
     def __init__(self, engine: AccessibilityEngine) -> None:
         self.engine = engine
+        self.exploration = ExplorationSpeech(engine)
         self._seeded_status = False
         self._prev_bools: dict[str, bool] = {}
         self._prev_pips: tuple[float, float, float] | None = None
@@ -172,6 +192,10 @@ class ShipOperationFeedback:
         self._target_rank: str | None = None
         self._target_faction: str | None = None
         self._target_legal: str | None = None
+        self._target_status: str | None = None  # the word on the target panel
+        self._panel_changed = False  # the panel has to be read again before it fits the target
+        self._panel_before: Any = None
+        self.status_from_panel: bool = False  # set by the worker where the panel can be read
         self._target_bounty: int | None = None
         self._target_scan_stage: int | None = None
         self._target_shield_last_spoken: float | None = None
@@ -191,6 +215,8 @@ class ShipOperationFeedback:
         self._heat_damage_count = 0
         self._last_uss_drop: tuple[str | None, str | None] | None = None
         self._last_destination_drop: str | None = None
+        self._dropped_out = False  # out of supercruise since the last SupercruiseExit
+        self._supercruise_entry_ts: str | None = None
         self._after_star_emergency_exit = False
         self._slot_modules: dict[str, dict[str, Any]] = {}
         self._prev_module_issues: set[str] = set()
@@ -219,6 +245,39 @@ class ShipOperationFeedback:
         self._last_approached_settlement = None
         self._last_approached_settlement_ts = None
 
+    @property
+    def target_locked(self) -> bool:
+        return self._target_locked
+
+    @property
+    def target_status(self) -> str | None:
+        return self._target_status
+
+    def on_target_panel(self, reading: Any, *, verbosity: str = 'normal') -> list[SpeechMessage]:
+        """Say the status of the target when the panel shows it.
+
+        The journal says "Hunter" for ships that the panel calls "Wanted" or "Warrant", and "Unknown" for clean ones."""
+        if self._panel_changed:
+            self._panel_changed, self._panel_before = False, reading
+        if reading is None or reading is self._panel_before or not self._target_locked:
+            return []
+        lines = getattr(reading, 'target_info_lines', None)
+        status = target_panel_status(lines)
+        if status is None or status == self._target_status:
+            return []
+        # The panel may show a player's name with "CMDR" in front.
+        names = tuple(name.casefold() for name in (self._target_pilot, self._target_ship) if name)
+        if not str(lines[0]).casefold().endswith(names) or (self._target_faction and lines[3] != self._target_faction):
+            return []
+        # Police ships share one name, and the panel can be at the next one before the journal is.
+        rank = str(lines[1]).casefold()
+        if self._target_rank and rank in _RANKS and rank != self._target_rank.casefold():
+            return []
+        self._target_status = status
+        if verbosity == 'quiet':
+            return []
+        return [self.engine.make_message(status, FOCUS, 'ship:target_status', scope='journal_event')]
+
     def _reset_target_state(self) -> None:
         self._prev_target_sig = None
         self._target_locked = False
@@ -227,6 +286,7 @@ class ShipOperationFeedback:
         self._target_rank = None
         self._target_faction = None
         self._target_legal = None
+        self._target_status = None
         self._target_bounty = None
         self._target_scan_stage = None
         self._target_shield_last_spoken = None
@@ -272,12 +332,19 @@ class ShipOperationFeedback:
         alt_e = self.engine.read_state('position.altitude')
         in_planetary_descent = alt_e.status == 'current' and isinstance(alt_e.value, (int, float))
         if _STATION_DEST_RE.search(dest):
-            if btype == 'Planet' and in_glide:
+            if btype == 'Planet' and (in_glide or in_planetary_descent):  # the glide flag can come a moment later
                 return False
             return True
         if btype == 'Planet' and not in_glide and not in_planetary_descent:
             return True
         return False
+
+    def _orbital_line_text(self, body: str) -> str:
+        """The height of the game's OC mark, if the altimeter of this very planet has been read."""
+        planet, metres = getattr(self, 'orbital_line', None) or (None, None)
+        if metres is None or not isinstance(planet, str) or planet.casefold() != body.strip().casefold():
+            return ''
+        return f', {line_height_text(metres)}'
 
     def _current_fuel_percent(self) -> int | None:
         fuel_e = self.engine.read_state('fuel.main')
@@ -301,6 +368,48 @@ class ShipOperationFeedback:
             cleaned = raw_id.strip().strip('$').removesuffix('_name;').removesuffix(';')
             return format_module_label({'Item': cleaned, 'Slot': cleaned})
         return fallback if fallback is not None else pick('항목', 'item')
+
+    @classmethod
+    def _module_name(cls, data: Mapping[str, Any], key: str) -> str:
+        """'2D Power Plant', because the old and the new module often share their name.
+
+        The size and grade are in the game's own name for a module. Vehicle and fighter bays count their
+        grades in another way, and weapons do not have them there, so those keep the plain name.
+        """
+        name = cls._clean_item_name(data.get(f'{key}_Localised'), data.get(key), pick('모듈', 'module'))
+        found = _MODULE_SIZE_RE.search(str(data.get(key) or '').lower())
+        if found is None:
+            return name
+        grade = f'{found[1]}{"EDCBA"[int(found[2]) - 1]}'
+        return name if grade in name.split() else f'{grade} {name}'
+
+    def _asteroid_text(self, data: Mapping[str, Any]) -> str:
+        """What a prospector limpet found: the minerals, the largest share first, the core and how much is left.
+
+        "Core Detected", "Material Content" and "Asteroid is depleted" are the game's own words.
+        """
+        left = data.get('Remaining')
+        left = left if type(left) in (int, float) else None
+        if left is not None and left <= 0:
+            return pick('소행성 고갈됨', 'Asteroid is depleted')
+        rows = data.get('Materials')
+        found = [row for row in (rows if isinstance(rows, list) else ())
+                 if isinstance(row, Mapping) and row.get('Name') and type(row.get('Proportion')) in (int, float)]
+        found.sort(key=lambda row: -row['Proportion'])
+        minerals = ', '.join(f"{self.engine.cargo_names.name(row)} {round(row['Proportion'], 1):g}%" for row in found)
+        parts = [t('소행성: {minerals}', 'Asteroid: {minerals}', minerals=minerals or pick('표시된 광물 없음', 'no minerals listed'))]
+        core = data.get('MotherlodeMaterial')
+        if core:
+            name = self.engine.cargo_names.name({'Name': core, 'Name_Localised': data.get('MotherlodeMaterial_Localised')})
+            parts.append(t('코어 감지됨: {name}', 'Core Detected: {name}', name=name))
+        content = data.get('Content_Localised')
+        if isinstance(content, str) and content.strip():
+            parts.append(content.strip())
+        if left is not None and left < 1:
+            parts.append(pick('1% 미만 남음', 'Less than 1% remaining'))
+        elif left is not None and left < 99.5:
+            parts.append(t('{left}% 남음', '{left}% remaining', left=round(left)))
+        return '. '.join(parts)
 
     @staticmethod
     def _clean_sender(data: Mapping[str, Any]) -> str | None:
@@ -478,7 +587,7 @@ class ShipOperationFeedback:
         return messages
 
     def _on_journal(self, event: str | None, data: Mapping[str, Any], *, verbosity: str) -> list[SpeechMessage]:
-        messages: list[SpeechMessage] = []
+        messages = self.exploration.on_journal(event, data, verbosity=verbosity)
         if event == 'LoadGame':
             self._post_interdiction_escape_armed = False
             self._after_star_emergency_exit = False
@@ -535,13 +644,13 @@ class ShipOperationFeedback:
                         parts.append(t(
                             '비활성 모듈: {mods}',
                             'Disabled modules: {mods}',
-                            mods=', '.join(disabled[:4]),
+                            mods=join_names(disabled, 4),
                         ))
                     if damaged:
                         parts.append(t(
                             '손상 모듈: {mods}',
                             'Damaged modules: {mods}',
-                            mods=', '.join(damaged[:4]),
+                            mods=join_names(damaged, 4),
                         ))
                     messages.append(self.engine.make_message(
                         ', '.join(parts), WARNING, 'ship:module_status', scope='journal_event',
@@ -666,7 +775,7 @@ class ShipOperationFeedback:
                 text = t(
                     '재부팅 수리 완료, {mods} 복구',
                     'Reboot and repair complete, restored {mods}',
-                    mods=', '.join(repaired_names[:6]),
+                    mods=join_names(repaired_names, 6),
                 )
             else:
                 text = pick('재부팅 수리 완료', 'Reboot and repair complete')
@@ -751,8 +860,8 @@ class ShipOperationFeedback:
                 pilot = self._clean_target_str(data.get('PilotName_Localised'), data.get('PilotName'))
                 rank = self._clean_target_str(data.get('PilotRank'))
                 faction = self._clean_target_str(data.get('Faction'))
-                legal = self._clean_target_str(data.get('LegalStatus'))
-                raw_bounty = data.get('Bounty')
+                legal = None if self.status_from_panel else self._clean_target_str(data.get('LegalStatus'))
+                raw_bounty = data.get('Bounty', data.get('GlobalBounty'))  # renamed by the game, and what a kill pays
                 bounty = int(round(raw_bounty)) if isinstance(raw_bounty, (int, float)) and raw_bounty > 0 else None
                 scan_stage = data.get('ScanStage') if type(data.get('ScanStage')) is int else None
                 shield = float(data['ShieldHealth']) if type(data.get('ShieldHealth')) in (int, float) else None
@@ -775,11 +884,15 @@ class ShipOperationFeedback:
                     not self._target_locked
                     or ship != self._target_ship
                     or (self._target_pilot is not None and pilot is not None and pilot != self._target_pilot)
+                    or (self._target_rank is not None and rank is not None and rank != self._target_rank)
                     or (scan_stage is not None and self._target_scan_stage is not None and scan_stage < self._target_scan_stage)
                 )
 
+                if is_new_target or scan_stage != self._target_scan_stage:
+                    self._panel_changed = True
                 if is_new_target:
                     self._target_locked = True
+                    self._target_status = None
                     self._target_ship = ship
                     self._target_pilot = pilot
                     self._target_rank = rank
@@ -800,13 +913,15 @@ class ShipOperationFeedback:
                     self._target_sub_down_announced = (sub_hp is not None and sub_hp <= 0.5)
 
                     if verbosity != 'quiet':
+                        # An identified ship goes by its name, as on the target panel and in the other lines about it.
+                        name = pilot or ship
                         parts = [
-                            t('표적 {ship}', 'Target {ship}', ship=ship)
-                            if ship
+                            t('표적 {ship}', 'Target {ship}', ship=name)
+                            if name
                             else pick('표적 잠금', 'Target locked')
                         ]
-                        if verbosity == 'verbose' and pilot:
-                            parts.append(pilot)
+                        if verbosity == 'verbose' and pilot and ship:
+                            parts.append(ship)
                         if rank:
                             parts.append(rank)
                         if legal:
@@ -856,8 +971,7 @@ class ShipOperationFeedback:
                     reveal_parts: list[str] = []
                     if pilot and pilot != self._target_pilot:
                         self._target_pilot = pilot
-                        if verbosity == 'verbose' or not rank:
-                            reveal_parts.append(pilot)
+                        reveal_parts.append(pilot)
                     if rank and rank != self._target_rank:
                         self._target_rank = rank
                         reveal_parts.append(rank)
@@ -896,7 +1010,7 @@ class ShipOperationFeedback:
                         elif shield > self._target_shield_last_spoken + 10.0:
                             self._target_shield_last_spoken = shield
 
-                    # Hull tracking (initial reveal vs milestone crossings 75/50/25/10%)
+                    # Hull tracking (initial reveal vs every 10%)
                     if hull is not None:
                         if not self._target_hull_seen:
                             self._target_hull_seen = True
@@ -1056,6 +1170,7 @@ class ShipOperationFeedback:
             drop_type = data.get('Type_Localised') or data.get('Type')
             self._last_destination_drop = drop_type.strip() if isinstance(drop_type, str) else ''
         elif event == 'SupercruiseEntry':
+            self._dropped_out, self._supercruise_entry_ts = False, data.get('timestamp')
             self._last_uss_drop = None
             self._last_destination_drop = None
             self._post_interdiction_escape_armed = False
@@ -1085,6 +1200,7 @@ class ShipOperationFeedback:
                     WARNING, 'ship:star_escape_supercruise:hot', scope='journal_event',
                 ))
         elif event == 'SupercruiseExit':
+            self._dropped_out = True
             body = data.get('Body')
             body_name = body.strip() if isinstance(body, str) and body.strip() else None
             btype = data.get('BodyType')
@@ -1135,6 +1251,13 @@ class ShipOperationFeedback:
                     )
                 )
                 messages.append(self.engine.make_message(text, FOCUS, 'ship:supercruise_exit_detail', scope='journal_event'))
+            elif btype == 'Star' and destination_drop and destination_drop != body_name:
+                # A locked drop beside the star, such as the Nav Beacon, is a normal arrival.
+                self._after_star_emergency_exit = False
+                if verbosity != 'quiet' and not destination_drop.startswith('$'):
+                    messages.append(self.engine.make_message(
+                        t('{place} 도착', 'Arrived at {place}', place=destination_drop),
+                        FOCUS, 'ship:supercruise_exit_detail', scope='journal_event'))
             elif btype == 'Star':
                 self._after_star_emergency_exit = True
                 text = (
@@ -1187,6 +1310,7 @@ class ShipOperationFeedback:
             else:
                 self._after_star_emergency_exit = False
         elif event == 'FSDJump':
+            self._dropped_out = False
             self._after_star_emergency_exit = False
             self._last_destination_drop = None
             self._post_interdiction_escape_armed = False
@@ -1255,15 +1379,19 @@ class ShipOperationFeedback:
                 ))
         elif event == 'NavRouteClear':
             messages.append(self.engine.make_message(
-                pick('항로가 해제되었습니다', 'Route cleared'),
+                pick('설정된 항로가 해제되었습니다', 'Plotted route cleared'),
                 INFO, 'ship:nav_route_cleared', scope='journal_event',
             ))
         elif event == 'ApproachBody' and verbosity != 'quiet':
             body = data.get('Body')
-            if isinstance(body, str) and body.strip():
+            # The game names the planet again in the second of a drop to normal space, and when the ship enters
+            # supercruise low over it. The first is no orbital cruise at all, and the second not at its line.
+            started_low = data.get('timestamp') is not None and data.get('timestamp') == self._supercruise_entry_ts
+            if isinstance(body, str) and body.strip() and not self._dropped_out:
                 messages.append(self.engine.make_message(
-                    t('{body} 궤도 진입', 'Approaching {body} orbit', body=body.strip()),
-                    INFO, 'ship:approach_body', scope='journal_event',
+                    t('{body} 궤도 크루즈 진입{line}', 'Entering orbital cruise, {body}{line}', body=body.strip(),
+                      line='' if started_low else self._orbital_line_text(body)),
+                    FOCUS, 'ship:approach_body', scope='journal_event',
                 ))
         elif event == 'LeaveBody':
             self._clear_settlement_arm()
@@ -1271,8 +1399,8 @@ class ShipOperationFeedback:
                 body = data.get('Body')
                 if isinstance(body, str) and body.strip():
                     messages.append(self.engine.make_message(
-                        t('{body} 궤도 이탈', 'Leaving {body} orbit', body=body.strip()),
-                        INFO, 'ship:leave_body', scope='journal_event',
+                        t('궤도 크루즈 이탈{line}', 'Leaving orbital cruise{line}', line=self._orbital_line_text(body)),
+                        FOCUS, 'ship:leave_body', scope='journal_event',
                     ))
         elif event == 'ApproachSettlement':
             ts = str(data.get('timestamp') or '')
@@ -1493,6 +1621,8 @@ class ShipOperationFeedback:
                 t('탐사 데이터 판매 완료{total}{bonus}', 'Sold exploration data{total}{bonus}', total=total_s, bonus=bonus_s),
                 FOCUS, 'ship:sell_exploration', scope='journal_event',
             ))
+        elif event == 'ProspectedAsteroid' and verbosity != 'quiet':
+            messages.append(self.engine.make_message(self._asteroid_text(data), FOCUS, 'ship:prospected', scope='journal_event'))
         elif event in ('BuyDrones', 'SellDrones') and verbosity != 'quiet':
             cnt = data.get('Count')
             if event == 'BuyDrones':
@@ -1507,15 +1637,23 @@ class ShipOperationFeedback:
                     text = pick('림펫 판매 완료', 'Sold limpets')
             messages.append(self.engine.make_message(text, FOCUS, 'ship:drones', scope='journal_event'))
         elif event == 'ModuleBuy' and verbosity != 'quiet':
-            mod = self._clean_item_name(data.get('BuyItem_Localised'), data.get('BuyItem'), pick('모듈', 'module'))
+            mod = self._module_name(data, 'BuyItem')
             price = data.get('BuyPrice')
             price_s = f', {format_credits(int(round(price)))}' if isinstance(price, (int, float)) and price > 0 else ''
+            # What happened to the module that was in the slot before.
+            old_stored, old_sold = (data.get(f'{key}_Localised') or data.get(key) for key in ('StoredItem', 'SellItem'))
+            if old_stored:
+                price_s += t(', {mod} 보관', ', {mod} stored', mod=self._module_name(data, 'StoredItem'))
+            elif old_sold:
+                got = data.get('SellPrice')
+                price_s += t(', {mod} 판매 {credits}', ', {mod} sold for {credits}', mod=self._module_name(data, 'SellItem'),
+                    credits=format_credits(int(round(got)) if isinstance(got, (int, float)) else 0))
             messages.append(self.engine.make_message(
                 t('{mod} 구매 및 장착 완료{price}', 'Bought and fitted {mod}{price}', mod=mod, price=price_s),
                 FOCUS, 'ship:module_buy', scope='journal_event',
             ))
         elif event == 'ModuleSell' and verbosity != 'quiet':
-            mod = self._clean_item_name(data.get('SellItem_Localised'), data.get('SellItem'), pick('모듈', 'module'))
+            mod = self._module_name(data, 'SellItem')
             price = data.get('SellPrice')
             price_s = f', {format_credits(int(round(price)))}' if isinstance(price, (int, float)) and price > 0 else ''
             messages.append(self.engine.make_message(
@@ -1523,19 +1661,19 @@ class ShipOperationFeedback:
                 FOCUS, 'ship:module_sell', scope='journal_event',
             ))
         elif event == 'ModuleStore' and verbosity != 'quiet':
-            mod = self._clean_item_name(data.get('StoredItem_Localised'), data.get('StoredItem'), pick('모듈', 'module'))
+            mod = self._module_name(data, 'StoredItem')
             messages.append(self.engine.make_message(
                 t('{mod} 보관 완료', 'Stored {mod}', mod=mod),
                 FOCUS, 'ship:module_store', scope='journal_event',
             ))
         elif event == 'ModuleRetrieve' and verbosity != 'quiet':
-            mod = self._clean_item_name(data.get('RetrievedItem_Localised'), data.get('RetrievedItem'), pick('모듈', 'module'))
+            mod = self._module_name(data, 'RetrievedItem')
             messages.append(self.engine.make_message(
                 t('{mod} 회수 및 장착 완료', 'Retrieved and fitted {mod}', mod=mod),
                 FOCUS, 'ship:module_retrieve', scope='journal_event',
             ))
         elif event == 'ModuleSwap' and verbosity != 'quiet':
-            mod = self._clean_item_name(data.get('FromItem_Localised'), data.get('FromItem'), pick('모듈', 'module'))
+            mod = self._module_name(data, 'FromItem')
             messages.append(self.engine.make_message(
                 t('{mod} 슬롯 교체 완료', 'Swapped {mod} slot', mod=mod),
                 FOCUS, 'ship:module_swap', scope='journal_event',

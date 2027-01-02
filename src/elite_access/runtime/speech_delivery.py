@@ -10,8 +10,10 @@ from .. import runtime_common as common
 from ..fuel_estimate import format_fuel_runtime
 from ..i18n import pick
 from ..product_provider import ProviderStopProof
+from ..reader_hint import lines_here_text
 from ..ui import UIProvider
 from .constants import PRODUCT_RECOVERY, PRODUCT_STOPPED
+from .poll_loop import note_eddn_uploads
 
 
 class SpeechDeliveryMixin:
@@ -81,6 +83,10 @@ class SpeechDeliveryMixin:
     def command_messages(self, command):
         messages = self.controller.handle_command(command)
         provider = getattr(self, 'provider', None)
+        if command == 'help' and callable(getattr(self, '_sync_line_reader', None)) and not self._hotkey_out_of_game_blocked():
+            # What the keys do on this very screen comes first.
+            here = lines_here_text(self._sync_line_reader().count)
+            messages = [replace(m, text=here + m.text) for m in messages]
         if command == 'verbosity' and callable(getattr(provider, 'set_verbosity', None)):
             provider.set_verbosity(self.controller.verbosity)
         if command == 'repeat' and self._is_managed_ui_provider(self.provider):
@@ -342,6 +348,8 @@ class SpeechDeliveryMixin:
             if not self.message_is_current(message):
                 discarded.append(message.key)
                 continue
+            if getattr(self, '_said_by_the_map', lambda _message: False)(message):
+                continue
             pending.append(message)
         pending, coalesced = self._coalesce_heat_alerts(pending)
         pending, echo_coalesced = self._coalesce_toggle_echoes(pending)
@@ -426,6 +434,9 @@ class SpeechDeliveryMixin:
             except Exception as error:
                 self.state['stop_record_error'] = type(error).__name__
         self.publish('product_stopping', required=False)
+        sticks, self.stick_keys = getattr(self, 'stick_keys', None), None
+        if sticks is not None:
+            sticks.close()
         if self.dashboard_gate is not None:
             self.dashboard_gate.force_close()
         if self.engine is not None:
@@ -438,6 +449,7 @@ class SpeechDeliveryMixin:
         if eddn is not None:
             try:
                 eddn.close()
+                note_eddn_uploads(self)
             except Exception:
                 pass
             self.eddn_contributor = None
@@ -447,6 +459,8 @@ class SpeechDeliveryMixin:
                 self.provider.set_hud_monitoring(False)
                 self.provider.set_ship_computer_monitoring(False)
                 self.provider.set_orbital_monitoring(False)
+                for source in ('srv', 'ship', 'foot'):
+                    self.provider.set_ground_monitoring(source)
             except Exception:
                 pass
         self._hud_monitor_active = False
@@ -463,6 +477,7 @@ class SpeechDeliveryMixin:
         self._pja_native_trigger_ts_ns = 0
         self._pending_fsd_jump_arrival = None
         self._current_ship_name = None
+        self._forget_supercruise_left()
         self._docking_computer_active = False
         self._near_body_for_escape = False
         self._fsd_charge_started_mono = None
@@ -471,6 +486,7 @@ class SpeechDeliveryMixin:
         self._escape_align_is_jump = False
         self._escape_probe_active = False
         self._manual_beacon_enabled = False
+        self._beacon_default_done = False
         self._scoop_auto_beacon_active = False
         self._scoop_auto_suppressed = False
         self._latest_radar_target_pos: tuple[float, float, float] | None = None
@@ -521,6 +537,10 @@ class SpeechDeliveryMixin:
         self._collision_monitor_interval_s = 0.28
         self._radar_monitor_active = False
         self._radar_monitor_interval_s = 0.35
+        self._srv_monitor_active = self._landing_monitor_active = self._foot_monitor_active = False
+        for end in (getattr(self, name, None) for name in ('_end_srv_drive', '_end_landing', '_end_foot')):
+            if callable(end):
+                end()
         self._latest_heat_pct = None
         self._latest_heat_pct_mono = 0.0
         self._pending_jump_star_class = None
@@ -550,6 +570,9 @@ class SpeechDeliveryMixin:
                 pass
             self.compass_align = None
         self._drain_queue(self._escape_aligned_queue)
+        close_fss = getattr(self, '_close_fss', None)
+        if callable(close_fss):
+            close_fss()
         if self.docking_beacon is not None:
             try:
                 self.docking_beacon.close()
@@ -729,10 +752,15 @@ class SpeechDeliveryMixin:
             for record in self.provider.drain_records():
                 self.record('system', record['kind'], record)
 
+    def _menu_messages(self, **how):
+        """The new lines of the menu reader, without those that a search or a trip over the map holds back."""
+        quiet = getattr(self, '_nav_quiet', lambda _message: False)
+        return [message for message in self.provider.poll_messages(**how) if not quiet(message)]
+
     def _deliver_waiting_menu(self):
         if self.stop.is_set() or not self._is_managed_ui_provider(self.provider):
             return
-        messages = self.provider.poll_messages(verified_only=True)
+        messages = self._menu_messages(verified_only=True)
         if messages:
             self.deliver(messages)
             self._drain_current_menu_records()

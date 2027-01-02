@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 import threading
+import time
 import unittest
 
-from elite_access.protocol import SpeechLease, SpeechMessage
+from elite_access.protocol import FOLLOWS, SpeechLease, SpeechMessage
 from elite_access.speech_service import PrismBackend, SpeechService
 
 
@@ -69,6 +70,29 @@ class SpeechServiceTests(unittest.TestCase):
         self.assertTrue(backend.available())
         self.assertEqual(backend.braille('Test'), 0)
         self.assertEqual(impl.brailled, [])
+
+    def test_a_purchase_is_not_cut_off_by_the_slot_that_the_game_redraws(self):
+        """Recorded on 2026-12-26: the slot's new line came 0.7 s after the purchase, and only a sound was heard."""
+        impl = _FakePrismBackendImpl()
+        service = SpeechService(PrismBackend(_prism_module=_FakePrismModule(impl)), is_current=lambda _m: True)
+
+        def say(text, **more):
+            service.enqueue([_msg(text, **more)])
+            deadline = time.monotonic() + 2.0
+            while not impl.spoken or impl.spoken[-1][0] != text or service._active_msg is not None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.002)
+            return impl.spoken[-1][1]
+        try:
+            say('Empty, class 1 slot')
+            self.assertTrue(say('Bought and fitted Fuel Scoop', key='ship:module_buy', scope='journal_event'))
+            self.assertFalse(say('Fuel Scoop, 1E, class 1 slot'))
+            say('Sold Pulse Laser', key='ship:module_sell', scope='journal_event')
+            service.interrupt_focus()  # the player moved on
+            self.assertTrue(say('Cargo Rack'))
+            self.assertFalse(say('Insufficient Merc Coin.', key='ui_focus:run:2' + FOLLOWS))  # it only adds to the line before
+        finally:
+            service.stop()
 
     def test_service_replaces_pending_focus_and_interrupts(self):
         impl = _FakePrismBackendImpl(name='NVDA')

@@ -1,4 +1,4 @@
-"""HUDPopup, ModuleManagementPopup, PopUp, and FireGroupRow focus resolution."""
+"""HUDPopup, ModuleManagementPopup and PopUp focus resolution."""
 from __future__ import annotations
 
 import struct
@@ -8,11 +8,10 @@ from elite_access.native_client import NativeReadError
 from native.current_menu_probe import BUILD_ID
 from native.menu_discovery import DiscoveryPacket
 from native.menu_watch_probe import PacketAnchorChanged
-from native.scaleform._i18n import _pick, _t
+from native.scaleform._i18n import _pick
 from native.scaleform.dom import (
     _collect_named_texts,
     _find_descendant_visible,
-    _read_ref_or_child_text,
 )
 from native.scaleform.focus_extract import _extract_focused_node_hit
 from native.scaleform.focus_format import _order_and_clean_texts
@@ -26,8 +25,7 @@ from native.scaleform.memory import (
     _read_plain_ref_ptr,
 )
 from native.scaleform.models import UIReadAborted, UISessionCache
-from native.scaleform.screens._batch import _batch_from_display, _read_refs_or_child_texts_batch
-from native.scaleform.screens.cockpit_panels import _read_fire_group_column_labels
+from native.scaleform.screens._batch import _batch_from_display, _find_class, _read_refs_or_child_texts_batch
 
 
 def _read_hud_popup_focused_ref(
@@ -105,6 +103,41 @@ def _read_hud_popup_focused_as3(
     )
     return fi_ptr
 
+
+
+def _read_focused_child_ref(
+    graph: DiscoveryPacket, obj: dict, cache: UISessionCache | None,
+) -> tuple[int, int | None] | None:
+    """(as3, owner_slot) of the part in _focusedChild, or None."""
+    if hasattr(graph, 'ensure_catalog'):
+        return _read_plain_ref_ptr(graph, obj['as3'], obj['owner_slot'], obj['traits'], '_focusedChild', cache)
+    try:
+        return graph.reference(obj, '_focusedChild')['as3'], None
+    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
+        raise
+    except Exception:
+        return None
+
+
+def _check_refinery_bin_focus(
+    graph: DiscoveryPacket, node: dict, *, cache: UISessionCache | None, ancestors: tuple[tuple[dict, str | None], ...], **where: Any,
+) -> dict[str, Any] | None:
+    """The focused bin of a RefineryPanel while minerals wait in the hopper.
+
+    Recorded on 2026-12-27: the bins' input handler is empty then, and only their _focusedChild names the bin. Call this
+    after the hopper's buttons turned out not to have the focus. If the hopper names a child too, it is not clear which counts.
+    """
+    bins = _find_class(graph, node, 'RefineryBinsPanel', cache)
+    hopper = _find_class(graph, node, 'RefineryHopperPanel', cache)
+    if len(bins) != 1 or len(hopper) != 1 or _read_focused_child_ref(graph, hopper[0][1], cache) is not None:
+        return None
+    focused = _read_focused_child_ref(graph, bins[0][1], cache)
+    if focused is None:
+        return None
+    return _check_hud_popup_focus(
+        graph, *bins[0], cache=cache, handler_field='_focusInputHandler', short_cls='RefineryBinsPanel',
+        ancestors=ancestors, focused_ref=focused, **where,
+    )
 
 
 _LINEAR_FOCUS_HANDLER_FIELDS: dict[str, str] = {
@@ -248,15 +281,16 @@ def _check_hud_popup_focus(
     ancestors: tuple[tuple[dict, str | None], ...] = (),
     focused_index: int | None = None,
     hud_popup_seen: list[dict[str, Any]] | None = None,
+    focused_ref: tuple[int, int | None] | None = None,
     _nest_depth: int = 0,
 ) -> dict[str, Any] | None:
     """Resolve focused item inside ListLinearFocusInputHandler containers.
 
     Handles deprecated.elite.components::HUDPopup (inputHandler), PopUp (inputHandler),
     ModuleManagementPopup (_inputHandler), RefineryBinsPanel (_focusInputHandler), and
-    HorizontalScrollingList (_ListLinearFocusInputHandler).
+    HorizontalScrollingList (_ListLinearFocusInputHandler). ``focused_ref`` names the item when the handler does not.
     """
-    focused_as3, focused_slot = _read_hud_popup_focused_ref(
+    focused_as3, focused_slot = focused_ref or _read_hud_popup_focused_ref(
         graph, popup_obj, cache, handler_field=handler_field,
     )
 
@@ -533,83 +567,3 @@ def _check_hud_popup_focus(
 
     idx, inode, _iobj, icls = matched
     return _build_hp_hit(idx, inode, icls)
-
-
-def _check_fire_group_row_focus(
-    graph: DiscoveryPacket,
-    node: dict,
-    *,
-    cache: UISessionCache | None,
-    ancestors: tuple[tuple[dict, str | None], ...],
-    section_name: str | None,
-    section_label: str | None,
-    popup_label: str | None,
-    focused_index: int | None,
-) -> dict[str, Any] | None:
-    """Detect focused FireGroupSelector via its visible focusIndicator child."""
-    try:
-        children = graph.menu.children(node)
-    except (NativeReadError, UIReadAborted, PacketAnchorChanged):
-        raise
-    except Exception:
-        return None
-    cand_children = [
-        ch for ch in children[:24]
-        if ch.get('own_visible') is not False and ch.get('kind') == 'container'
-    ]
-    c_objs = _batch_from_display(graph, cand_children) if cand_children else []
-    selectors: list[dict] = []
-    for ch, cobj in zip(cand_children, c_objs):
-        if cobj is None:
-            continue
-        try:
-            ccls = _short_class_name(_cached_class_name(graph, cobj, cache))
-        except (NativeReadError, UIReadAborted, PacketAnchorChanged):
-            raise
-        except Exception:
-            continue
-        if ccls == 'FireGroupSelector':
-            selectors.append(ch)
-    for col_idx, sel_node in enumerate(selectors):
-        try:
-            sel_children = graph.menu.children(sel_node)
-        except (NativeReadError, UIReadAborted, PacketAnchorChanged):
-            raise
-        except Exception:
-            continue
-        has_indicator = any(
-            sc.get('name') == 'focusIndicator' and sc.get('own_visible') is not False
-            for sc in sel_children[:12]
-        )
-        if not has_indicator:
-            continue
-        row_texts, _ = _order_and_clean_texts(_collect_named_texts(graph, node, max_nodes=24))
-        sel_texts, _ = _order_and_clean_texts(_collect_named_texts(graph, sel_node, max_nodes=12))
-        col_labels = _read_fire_group_column_labels(graph, ancestors, cache)
-        if col_idx < len(col_labels):
-            col_tag = (
-                _pick('새 그룹', 'New group')
-                if col_labels[col_idx] == '+'
-                else _t('그룹 {}', 'Group {}', col_labels[col_idx])
-            )
-        else:
-            col_tag = _t('그룹 {}', 'Group {}', chr(ord('A') + col_idx))
-        merged = list(row_texts)
-        merged.append(col_tag)
-        for st in sel_texts:
-            if st not in merged:
-                merged.append(st)
-        return {
-            'section_name': section_name,
-            'section_label': section_label,
-            'popup_label': popup_label,
-            'control_name': f'fire_group_col_{col_idx}',
-            'control_class': 'components.fireGroups::FireGroupSelector',
-            'texts': tuple(merged),
-            'description': None,
-            'focused_index': focused_index,
-            'enabled': True,
-            'toggled': None,
-            'expanded': None,
-        }
-    return None

@@ -31,10 +31,9 @@ LIVE_ROUTE_TRACKER: dict[str, object] = {
 }
 
 
-def _readiness_text(*, system_name: str, nav_route: dict[str, object], destination: str | None = 'Sharur') -> str:
+def _readiness_text(*, system_name: str, nav_route: dict[str, object]) -> str:
     return format_route_readiness(
         system_name=system_name,
-        destination=destination,
         fuel_main=16.0,
         fuel_capacity=16.0,
         supercruise=False,
@@ -75,7 +74,7 @@ class RouteTrackerFallbackTests(unittest.TestCase):
 
                 nav_route = DataFlowSnapshot(location_route=loc_closed).to_nav_route_dict()
                 self.assertEqual(nav_route['Route'], [])
-                text = _readiness_text(system_name='Matet', nav_route=nav_route, destination=None)
+                text = _readiness_text(system_name='Matet', nav_route=nav_route)
                 self.assertNotIn(arrived_phrase, text)
                 self.assertIn(no_route_phrase, text)
 
@@ -93,7 +92,7 @@ class RouteTrackerFallbackTests(unittest.TestCase):
     def test_explicit_list_shaped_hops_still_parse_and_final_system_still_reports_arrived(self) -> None:
         cases = (
             ('ko', '다음 도약 Sharur', '경로 최종 성계 도착'),
-            ('en', 'Next jump Sharur', 'Arrived at final route system'),
+            ('en', 'next jump Sharur', 'Arrived at final route system'),
         )
         for lang, next_jump_phrase, arrived_phrase in cases:
             with self.subTest(lang=lang), use_language(lang):

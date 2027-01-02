@@ -3,14 +3,25 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+import re
 import time
 
+from native.build_support import supported_features
+
 from ..accessibility import AccessibilityEngine
-from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, resolve_firing_cone_deg
+from ..combat_arbiter import detect_defense_modules, evaluate_combat_range, hit_strength, resolve_firing_cone_deg
 from ..combat_tactical_monitor import _parse_pct
+from ..destination import same_place
+from ..flight_monitor import parse_normal_space_speed_ms
+from ..i18n import pick
 from ..proximity_beacon import ProximityAudioBeacon
+from ..scoop_target_filter import (
+    COLLECTED_GRACE_S, PROXIMITY_ONLY_MAX_M, ScoopTargetFilter, fresh_scoop_reference, is_scoop_reading, scoop_target_distance_m,
+)
+from ..ship_feedback import target_panel_status
 from ..state_catalog import state_entry_value
 from ..ui import UIProvider
+from .constants import drives
 
 _ORIG_COMPANION_SNAPSHOT = AccessibilityEngine.companion_snapshot
 _ORIG_LOADOUT_MODULES = AccessibilityEngine.loadout_modules
@@ -21,10 +32,16 @@ class TacticalMonitorsMixin:
 
     def _poll_collision_monitor(self, *, suppress_speech: bool = False) -> None:
         col_q = getattr(self, '_collision_samples', None)
-        if self.engine is None or col_q is None or col_q.empty():
+        if self.engine is None:
             return
-
         _val = self._read_valid_state
+        scoop_state = _val('controls.cargo_scoop')
+        forget_canister = getattr(self, '_forget_scoop_canister', None)
+        if scoop_state is False and callable(forget_canister):
+            # Closed for certain, not just unreadable for a moment.
+            forget_canister()
+        if col_q is None or col_q.empty():
+            return
 
         docked_now = _val('vehicle.docked') is True
         supercruise_now = _val('flight.supercruise') is True
@@ -54,6 +71,7 @@ class TacticalMonitorsMixin:
 
         obs_adv = getattr(self, 'obstacle_advisor', None)
         traj_rec = getattr(self, 'trajectory_recorder', None)
+        scoop_open = scoop_state is True and not supercruise_now
         latest_snap = None
         samples: list = []
         while not self.stop.is_set() and not col_q.empty():
@@ -63,12 +81,17 @@ class TacticalMonitorsMixin:
                 break
             if snap is None:
                 continue
-            latest_snap = snap
-            samples.append(snap)
             if traj_rec is not None:
                 trec = traj_rec.update(snap)
                 if trec is not None:
                     self.record('native', 'flight_trajectory', trec)
+            if scoop_open:
+                self._scoop_filter_alerts = getattr(self, '_scoop_filter_alerts', None) or ScoopTargetFilter()
+                now_scoop = time.monotonic()
+                snap = self._scoop_filter_alerts.apply(snap, fresh_scoop_reference(
+                    getattr(self, '_latest_scoop_reference', None), now_scoop), now_scoop)
+            latest_snap = snap
+            samples.append(snap)
 
         evasion_audio_live = False
         if latest_snap is not None:
@@ -78,11 +101,14 @@ class TacticalMonitorsMixin:
                 else None
             )
             collider_snd = getattr(self, 'collider_soundscape', None)
+            hum_works = bool(
+                collider_snd is None  # it starts with the first obstacle
+                or (collider_snd.enabled and not collider_snd.status().get('backend_error'))
+            )
             soundscape_ok = bool(
                 prox_audio_want
                 and collider_snd is not None
-                and collider_snd.enabled
-                and not collider_snd.status().get('backend_error')
+                and hum_works
                 and sol is not None
                 and bool(sol.colliders)
             )
@@ -103,6 +129,13 @@ class TacticalMonitorsMixin:
             )
             if soundscape_ok:
                 evasion_audio_live = True
+                if self.proximity_beacon is not None:
+                    self.proximity_beacon.update_obstacle_evasion(impact_state=0, suppressed=False)
+            elif prox_audio_want and has_evasion_cue and latest_snap.escape_direction_code != 'reverse':
+                # The fork's owner took the double tick that steers away out (2026-12-23). It still came for a tracked
+                # rock or canister, which has no hum, and pulled against the beacon. The warning is spoken, and more often
+                # when the hum doesn't work.
+                evasion_audio_live = hum_works and sol is not None
                 if self.proximity_beacon is not None:
                     self.proximity_beacon.update_obstacle_evasion(impact_state=0, suppressed=False)
             elif prox_audio_want and has_evasion_cue:
@@ -188,10 +221,9 @@ class TacticalMonitorsMixin:
         _val = self._read_valid_state
 
         docked_now = _val('vehicle.docked') is True
-        supercruise_now = _val('flight.supercruise') is True
-        glide_now = _val('flight.glide_mode') is True
+        supercruise_now, glide_now, _leaving = self._flight_mode()
         overheating_now = _val('warning.overheating') is True
-        scooping_now = _val('flight.scooping_fuel') is True
+        scooping_now = self._scoops_or_nears(getattr(latest_snap, 'primary_body', None))
         body_name_now = _val('location.body')
         dest_name_now = _val('navigation.destination')
         near_planet_now = bool(
@@ -201,15 +233,7 @@ class TacticalMonitorsMixin:
         )
         approach_bid = getattr(self, '_current_approach_body_id', None)
         dest_bid = getattr(self, '_status_dest_body_id', None)
-        same_body_dest = bool(
-            (approach_bid is not None and dest_bid is not None and approach_bid == dest_bid)
-            or (
-                isinstance(body_name_now, str)
-                and isinstance(dest_name_now, str)
-                and body_name_now.strip()
-                and dest_name_now.strip().casefold() == body_name_now.strip().casefold()
-            )
-        )
+        same_body_dest = same_place(approach_bid, dest_bid, body_name_now, dest_name_now)
         landing_approach_now = bool(near_planet_now and (glide_now or same_body_dest))
         gui_focus_now = _val('navigation.gui_focus')
         dash_open_now = bool(self.dashboard_gate is not None and self.dashboard_gate.is_open)
@@ -236,6 +260,8 @@ class TacticalMonitorsMixin:
         )
 
         self.state['radar_3d'] = latest_snap.to_record()
+        if drives(_val):  # the rest is about stars and planets in the way of a ship
+            return
         enh_sol = (
             self._evaluate_enhanced_beacon(enqueue_speech=(not suppress_speech))
             if callable(getattr(self, '_evaluate_enhanced_beacon', None))
@@ -251,22 +277,18 @@ class TacticalMonitorsMixin:
             and not collider_snd.status().get('backend_error')
             and enh_sol is not None
             and enh_sol.detour_active
-            and bool(enh_sol.colliders)
+            and any(c.kind != 'planet_body' for c in enh_sol.colliders)  # planets are silent
         )
+        beacon_leads_around = bool(enh_sol is not None and getattr(self, '_beacon_leads_around', False))
         star_adv = getattr(self, 'star_avoidance', None)
         if star_adv is None:
             return
 
         # Pre-check audio availability before evaluating speech cooldowns.
-        # When Enhanced 3D Beacon detour + 3D collider soundscape is actively guiding,
-        # suppress redundant legacy verbal star-evasion chatter.
-        suppress_legacy_star_speech = (not allow_speech) or bool(
-            soundscape_star_active
-            and enh_sol is not None
-            and enh_sol.detour_active
-            and self.spatial_beacon is not None
-            and self.spatial_beacon.enabled
-        )
+        # The spoken warning rests only while the beacon leads around the body, or while a star can be
+        # heard. During an interdiction or a jump alignment the beacon points elsewhere, and a planet
+        # is silent, so then it must speak.
+        suppress_legacy_star_speech = (not allow_speech) or beacon_leads_around or soundscape_star_active
         decision = star_adv.evaluate(
             latest_snap,
             overheating=overheating_now,
@@ -274,9 +296,14 @@ class TacticalMonitorsMixin:
             scooping=scooping_now,
             impact=impact_now,
             supercruise=supercruise_now,
-            body_is_planet=near_planet_now,
-            suppress_planet_looming=landing_approach_now,
-            audio_evasion_active=(allow_audio or soundscape_star_active),
+            body_is_planet=near_planet_now or (supercruise_now and self._close_planet() is not None),
+            # A destination in view means that the planet is not in the way, unless the ship flies elsewhere.
+            suppress_planet_looming=(
+                landing_approach_now
+                if getattr(self, '_planet_stage', None) is None or getattr(self, '_beacon_overruled', False)
+                else self._planet_stage not in ('around', 'away')
+            ),
+            audio_evasion_active=(allow_audio and beacon_guiding_star),
             suppress_speech=suppress_legacy_star_speech,
         )
         prev_blocks = bool(getattr(self, '_star_blocks_forward_path', False))
@@ -285,35 +312,8 @@ class TacticalMonitorsMixin:
             self._star_blocks_forward_path = new_blocks
             self._sync_dashboard_context()
 
-        if soundscape_star_active:
-            if self.proximity_beacon is not None:
-                self.proximity_beacon.update_star_evasion(
-                    active=False,
-                    behind_safe=decision.behind_safe,
-                    suppressed=False,
-                )
-        elif allow_audio and decision.audio_active:
-            if self.proximity_beacon is None:
-                self.proximity_beacon = ProximityAudioBeacon(enabled=True)
-            if self.proximity_beacon.enabled:
-                self.proximity_beacon.update_star_evasion(
-                    active=True,
-                    escape_local_ruf=decision.escape_local_ruf,
-                    escape_direction_code=decision.escape_direction_code,
-                    urgency=decision.urgency,
-                    behind_safe=decision.behind_safe,
-                    suppressed=False,
-                )
-                if self.proximity_beacon.status().get('backend_error'):
-                    self._proximity_error_announced = True
-        elif self.proximity_beacon is not None:
-            self.proximity_beacon.update_star_evasion(
-                active=False,
-                behind_safe=decision.behind_safe,
-                suppressed=False,
-            )
-        if self.proximity_beacon is not None:
-            self.state['proximity_beacon'] = self.proximity_beacon.status()
+        # The fork's owner took the double tick for stars and planets out (2026-12-23). The beacon leads
+        # around them and the spoken warning stays. ProximityAudioBeacon.update_star_evasion still has it.
 
         if decision.speech and allow_speech:
             msg = self.engine.make_message(
@@ -372,6 +372,8 @@ class TacticalMonitorsMixin:
             pad_active_changed = True
         if pad_active_changed:
             self._sync_dashboard_context()
+        if self._docking_by_computer():
+            all_alerts = []  # it lines the ship up by itself
         if all_alerts:
             msgs = [
                 self.engine.make_message(text, prio, f'{key}:{time.monotonic_ns()}', scope='status')
@@ -420,6 +422,8 @@ class TacticalMonitorsMixin:
             )
             if alerts:
                 all_alerts.extend(alerts)
+        if self._scoop_is_tracked():  # "Good scooping speed" says it there
+            all_alerts = [a for a in all_alerts if a[2] != 'survival:scoop_rate']
         if all_alerts:
             ordered = sorted(all_alerts, key=lambda item: -item[1])
             seen_txt: list[str] = []
@@ -545,6 +549,25 @@ class TacticalMonitorsMixin:
         )
         return cone, defense[0], defense[1]
 
+    def _target_status_text(self) -> str | None:
+        """The status for the dashboard, or None where only the journal has one."""
+        feedback = getattr(getattr(self, 'controller', None), '_ship_feedback', None)
+        if not getattr(feedback, 'status_from_panel', False):
+            return None
+        return feedback.target_status or pick('알 수 없음', 'Unknown')
+
+    def _poll_target_status(self) -> None:
+        """Say "Clean", "Wanted" or "Warrant" when the target panel shows it, also in supercruise."""
+        feedback = getattr(getattr(self, 'controller', None), '_ship_feedback', None)
+        latest = getattr(getattr(self, 'provider', None), 'latest_hud_snapshot', None)
+        if feedback is None:
+            return
+        feedback.status_from_panel = callable(latest) and 'menus' in supported_features(getattr(self.context, 'build_id', None))
+        if feedback.status_from_panel:
+            messages = feedback.on_target_panel(latest(max_age_s=2.5, topic='all'), verbosity=self.controller.verbosity)
+            if messages:
+                self.deliver(messages)
+
     def _poll_combat_tactical_monitor(self) -> None:
         """Evaluate Phase 2A tactical combat cues, firing range/cone cache, and instant SFX."""
         mon = getattr(self, 'combat_tactical_monitor', None)
@@ -566,6 +589,7 @@ class TacticalMonitorsMixin:
             flags = getattr(self, '_cached_flight_flags', None)
             if isinstance(flags, dict):
                 flags['combat_in_range'] = False
+                flags['weapons_out_of_range'] = False
                 flags['native_locked'] = False
             return
 
@@ -580,6 +604,7 @@ class TacticalMonitorsMixin:
             or rad_ts <= 0.0
             or (now_m - rad_ts) > 2.5
         ):
+            mon.no_reading()
             return
         provider = getattr(self, 'provider', None)
         if provider is not None and getattr(provider, 'has_active_ui_context', lambda: False)():
@@ -596,7 +621,7 @@ class TacticalMonitorsMixin:
             if not isinstance(td_m, bool) and isinstance(td_m, (int, float)) and math.isfinite(td_m) and td_m >= 0.0:
                 from ..star_avoidance import format_radar_distance
                 t_dist_txt = format_radar_distance(float(td_m)) or None
-        in_range, _rng_reason, _dist_m = evaluate_combat_range(
+        in_range, range_reason, _dist_m = evaluate_combat_range(
             combat_snap,
             target_distance_text=t_dist_txt,
             was_in_range=was_in_range,
@@ -608,6 +633,7 @@ class TacticalMonitorsMixin:
         )
 
         flags['combat_in_range'] = in_range
+        flags['weapons_out_of_range'] = range_reason == 'weapon_hud_out_of_range'
         flags['firing_cone_enter_deg'] = cone.enter_deg
         flags['firing_cone_exit_deg'] = cone.exit_deg
         flags['native_locked'] = cone.native_locked
@@ -622,19 +648,23 @@ class TacticalMonitorsMixin:
             or (target_is_ship and (hardpoints_now or in_danger_now))
         )
 
+        shown_cmp = provider.latest_compass_snapshot(max_age_s=1.5) if isinstance(provider, UIProvider) else None
         latest_cmp = (
-            self._resolve_live_compass_snapshot(
-                provider.latest_compass_snapshot(max_age_s=1.5),
-                allow_radar_fallback=True,
-            )
+            self._resolve_live_compass_snapshot(shown_cmp, allow_radar_fallback=True)
             if isinstance(provider, UIProvider)
             else None
         )
         cmp_is_target = bool(latest_cmp is not None and getattr(latest_cmp, 'source', None) == 'radar_target')
         journal_target_val = _val('target.locked')
         journal_target_active = (journal_target_val is not None)
+        # With the scoop open its panel takes the compass's place, and the canister on it is still the target, wherever the beacon is.
+        scooping = is_scoop_reading(shown_cmp) and bool(getattr(shown_cmp, 'active', False))
+        scoop_m = scoop_target_distance_m(shown_cmp)
+        if scoop_m is not None and scoop_m <= PROXIMITY_ONLY_MAX_M:
+            self._scoop_target_close_at = now_m
         t_locked = bool(
             target_is_ship
+            or scooping
             or (journal_target_val is True)
             or (latest_cmp is not None and getattr(latest_cmp, 'source', None) == 'radar_target')
         )
@@ -644,16 +674,18 @@ class TacticalMonitorsMixin:
             or _val('target.ship')
             or (getattr(latest_cmp, 'target_name', None) if t_locked and cmp_is_target else None)
         )
-        t_legal = getattr(hud_snap, 'legal_plate_text', None) if hud_snap is not None else None
+        t_legal = getattr(hud_snap, 'legal_plate_text', None) or target_panel_status(getattr(hud_snap, 'target_info_lines', None))
+        # Where the display can be read, the journal's older numbers would look like a sudden loss in between.
+        display_only = getattr(getattr(getattr(self, 'controller', None), '_ship_feedback', None), 'status_from_panel', False) is True
         t_shield = (
             getattr(hud_snap, 'target_shield_pct', None)
             if (hud_snap is not None and getattr(hud_snap, 'target_shield_pct', None) is not None)
-            else _val('target.shield_percent')
+            else None if display_only else _val('target.shield_percent')
         )
         t_hull = (
             getattr(hud_snap, 'target_hull_text', None)
             if (hud_snap is not None and getattr(hud_snap, 'target_hull_text', None) is not None)
-            else _val('target.hull_percent')
+            else None if display_only else _val('target.hull_percent')
         )
         ship_snap_fn = getattr(self, '_latest_ship_state_snapshot', None)
         ship_snap = ship_snap_fn() if callable(ship_snap_fn) else None
@@ -709,11 +741,18 @@ class TacticalMonitorsMixin:
         if sc_mon is not None and hasattr(sc_mon, 'runtime_module_faults'):
             active_faults = tuple(
                 fault.strip()
-                for fault in sc_mon.runtime_module_faults()
+                for fault in sc_mon.runtime_module_faults('inoperable')  # a module that only malfunctions comes back by itself
                 if isinstance(fault, str) and fault.strip()
             )
 
+        speed_mps = parse_normal_space_speed_ms((getattr(hud_snap, 'speed_text', None) or '').replace(',', '').strip())
+        limits = getattr(hud_snap, 'turn_limits', None)
+        # The full-power top speed stays the same when power is moved, so an older ship reading does no harm.
+        full_mps = getattr(getattr(ship_snap, 'engine', None), 'full_speed_m_s', None)
+        zone_mps = (limits[0] * full_mps, limits[1] * full_mps) if limits and full_mps else None
         verbosity = getattr(self.controller, 'verbosity', 'normal') if self.controller is not None else 'normal'
+        docking_now = bool(getattr(self, '_docking_granted_active', False) or getattr(self, '_docking_computer_active', False))
+        allow_speech = (gui_focus_now in (None, 0) and not dash_open_now)
         res = mon.update(
             now=time.monotonic(),
             combat_active=combat_active,
@@ -724,6 +763,19 @@ class TacticalMonitorsMixin:
             target_in_front=(getattr(latest_cmp, 'in_front', None) if t_locked and cmp_is_target else None),
             target_off_axis_deg=(getattr(latest_cmp, 'off_axis_deg', None) if t_locked and cmp_is_target else None),
             target_distance_text=t_dist_txt,
+            target_aspect_deg=getattr(rad_snap, 'targeted_aspect_deg', None),
+            # While docking or scooping, the best speed for turning is of no use.
+            speed_bars=None if docking_now or scooping else getattr(hud_snap, 'speed_bars', None),
+            turn_zone=getattr(hud_snap, 'turn_zone', None),
+            speed_mps=speed_mps,
+            turn_zone_mps=zone_mps,
+            # Only ships have a speed worth matching. Both speeds come from the same reading.
+            target_handle=getattr(rad_snap, 'targeted_handle', 0) if target_is_ship and not (docking_now or scooping) else 0,
+            own_hit=getattr(rad_snap, 'own_hit', None),
+            # While a panel or the dashboard is open nothing is spoken, so a change waits until it is closed.
+            turrets=getattr(rad_snap, 'turrets', None) if allow_speech else None,
+            target_speed_mps=getattr(rad_snap, 'targeted_speed_mps', None),
+            own_speed_mps=getattr(rad_snap, 'own_speed_mps', None),
             target_shield_pct=t_shield,
             target_hull_pct=t_hull,
             own_shields_up=own_shields_up,
@@ -743,12 +795,20 @@ class TacticalMonitorsMixin:
             verbosity=verbosity,
         )
 
+        if now_m - getattr(self, '_scoop_target_close_at', -1e9) <= COLLECTED_GRACE_S:
+            # The canister has just been collected, and that is spoken already.
+            res.alerts[:] = [a for a in res.alerts if a[2] != 'combat:target_lost']
+
         combat_audio = getattr(self, 'combat_audio', None)
         if combat_audio is not None and combat_audio.enabled and res.sfx_events:
             for sfx_key in res.sfx_events:
                 combat_audio.play_sfx(sfx_key)
+        if 'hit_confirm' in res.sfx_events:
+            self.record('system', 'combat_hit', {
+                'target': t_name, 'shield': t_shield, 'hull': t_hull, **self._aim_record(latest_cmp, t_dist_txt),
+            })
+        self._record_shots(combat_snap, latest_cmp, t_dist_txt)
 
-        allow_speech = (gui_focus_now in (None, 0) and not dash_open_now)
         if res.alerts and allow_speech:
             msgs = [
                 self.engine.make_message(text, prio, f'{key}:{time.monotonic_ns()}', scope='status')
@@ -758,5 +818,44 @@ class TacticalMonitorsMixin:
             self.record('system', 'combat_tactical_alert', {
                 'alerts': [{'text': t0, 'priority': p0, 'key': k0} for t0, p0, k0 in res.alerts],
                 'sfx': list(res.sfx_events),
+                'gauge': {
+                    'speed': getattr(hud_snap, 'speed_text', None),
+                    'bars': getattr(hud_snap, 'speed_bars', None),
+                    'blue_zone': list(getattr(hud_snap, 'turn_zone', None) or ()),  # the log refuses tuples
+                    'blue_zone_mps': [round(v, 1) for v in zone_mps or ()],
+                },
                 'cone': {'enter': cone.enter_deg, 'mount': cone.mount_kind, 'source': cone.source},
+            })
+
+    def _aim_record(self, compass: Any, distance_text: str | None) -> dict:
+        """Where the target was, for working out later at what range and angle shots land."""
+        off = getattr(compass, 'off_axis_deg', None)
+        rad = getattr(self, '_latest_radar_snap', None)
+        miss = getattr(rad, 'gimbal_miss_m', None)
+        strength = hit_strength(getattr(rad, 'gun_ranges', None), getattr(rad, 'targeted_distance_m', None))
+        return {
+            'distance': distance_text,
+            'off_axis_deg': round(float(off), 1) if isinstance(off, (int, float)) else None,
+            'gun_follows': bool(getattr(rad, 'gimbal_tracking', False)),
+            'gun_locked': getattr(rad, 'guns_locked', None),
+            'own_hit_known': getattr(rad, 'own_hit', None) is not None,
+            'gun_miss_m': round(float(miss), 1) if isinstance(miss, (int, float)) else None,
+            'hit_strength': None if strength is None else round(strength, 2),
+            'on_target_tone': bool(getattr(self, '_last_crosshair_locked', False)),
+        }
+
+    def _record_shots(self, combat_snap: Any, compass: Any, distance_text: str | None) -> None:
+        """Log rounds fired since the last look, read from the ammunition counters."""
+        counts = [
+            re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*', str(getattr(wp, 'status_text', None) or ''))
+            for wp in (getattr(combat_snap, 'hardpoints', None) or ())
+        ]
+        rounds = [int(m[1]) + int(m[2]) for m in counts if m]
+        if not rounds:
+            return
+        left, before = sum(rounds), getattr(self, '_last_rounds_left', None)
+        self._last_rounds_left = left
+        if before is not None and left < before:
+            self.record('system', 'combat_shots', {
+                'fired': before - left, 'left': left, **self._aim_record(compass, distance_text),
             })

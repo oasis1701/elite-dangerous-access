@@ -24,6 +24,7 @@ from native.scaleform import (
     focus_walk as _focus_walk,
 )
 from native.scaleform.models import UIReadAborted, UISessionCache
+from native.scaleform.reading import Focus, Reading
 from native.scaleform.screens import (
     death_rebuy as _death_rebuy,
     map_panels as _map_panels,
@@ -31,6 +32,7 @@ from native.scaleform.screens import (
     outfitting as _outfitting,
     station_services as _station_services,
 )
+from reader_calls import read
 
 
 class _BatchMemIO:
@@ -552,7 +554,7 @@ class ScaleformFocusScreensPerfTests(unittest.TestCase):
         self.assertIsNotNone(hit)
         self.assertEqual(prompt_reads['n'], 1)
 
-        # MapUIApp toolbar LHSMenuButton outside panel/popup must NOT call _peek_map_ui_context
+        # MapUIApp toolbar LHSMenuButton outside panel/popup must NOT call map_context
         lhs_node = {'address': 0x20, 'owner_slot': 0x20, 'name': 'navBtn', 'kind': 'container', 'own_visible': True}
         lhs_obj = {'as3': 0x10020, 'traits': 0x20, 'owner_slot': 0x20, 'display': 0x20}
         class _MapGraph:
@@ -563,8 +565,8 @@ class ScaleformFocusScreensPerfTests(unittest.TestCase):
             def reference(self, *_a, **_kw):
                 raise ValueError('missing')
 
-        with patch('native.scaleform.focus_extract._peek_map_ui_context', side_effect=AssertionError('must be gated')):
-            with patch('native.scaleform.focus_extract._peek_map_button_details', return_value=(('Bookmark',), None)):
+        with patch('native.scaleform.screens.map_ui.map_context', side_effect=AssertionError('must be gated')):
+            with patch('native.scaleform.screens.map_ui._peek_map_button_details', return_value=(('Bookmark',), None)):
                 hit_map = _focus_extract._extract_focused_node_hit(
                     _MapGraph(), lhs_node, lhs_obj, 'components::LHSMenuButton', root_class='MapUIApp',
                 )
@@ -572,20 +574,20 @@ class ScaleformFocusScreensPerfTests(unittest.TestCase):
 
         # state_specs gating (traits remain source of truth; gate only on text_input/pre-resolved/StationMenu2App)
         self.assertEqual(
-            _focus_extract._build_state_specs('InputField', 'MapUIApp', is_text_input=True, extra_toggled=None, extra_expanded=None),
+            _focus_extract._state_fields(Focus(None, {}, cls='InputField', root_class='MapUIApp'), Reading(is_text_input=True, toggled=None, expanded=None)),
             (('_enabled', 'boolean'),),
         )
         self.assertEqual(
-            _focus_extract._build_state_specs('ComboBox', 'OptionScreen2App', is_text_input=False, extra_toggled=True, extra_expanded=False),
+            _focus_extract._state_fields(Focus(None, {}, cls='ComboBox', root_class='OptionScreen2App'), Reading(is_text_input=False, toggled=True, expanded=False)),
             (('_enabled', 'boolean'),),
         )
         self.assertEqual(
-            _focus_extract._build_state_specs('CustomWidget', 'Outfitting3App', is_text_input=False, extra_toggled=None, extra_expanded=None),
+            _focus_extract._state_fields(Focus(None, {}, cls='CustomWidget', root_class='Outfitting3App'), Reading(is_text_input=False, toggled=None, expanded=None)),
             (('_enabled', 'boolean'), ('_toggleable', 'boolean'), ('_toggled', 'boolean'), ('_expanded', 'boolean')),
         )
         self.assertIn(
             ('_selectable', 'boolean'),
-            _focus_extract._build_state_specs('StationButton', 'StationMenu2App', is_text_input=False, extra_toggled=None, extra_expanded=None),
+            _focus_extract._state_fields(Focus(None, {}, cls='StationButton', root_class='StationMenu2App'), Reading(is_text_input=False, toggled=None, expanded=None)),
         )
 
     def test_outfitting_bfs_cycle_cap_and_hidden_item_stats_scrollpane_fix(self):
@@ -616,6 +618,8 @@ class ScaleformFocusScreensPerfTests(unittest.TestCase):
             )
             def from_display(self, addr, _slot):
                 return {'as3': addr + 0x1000, 'owner_slot': addr, 'display': addr, 'traits': addr}
+            def class_name(self, obj):
+                return 'itemRenderers::StatLine' if obj['display'] == 0x32 else 'core.components::Box'
             def reference(self, *_a, **_kw):
                 raise ValueError('missing')
             def value(self, *_a):
@@ -645,21 +649,17 @@ class ScaleformFocusScreensPerfTests(unittest.TestCase):
         csb_node = {'address': 0x20, 'owner_slot': 0x20, 'name': 'csb', 'kind': 'container', 'own_visible': True}
         other_btn = {'address': 0x21, 'owner_slot': 0x21, 'name': 'otherBtn', 'kind': 'container', 'own_visible': True}
         with patch('native.scaleform.screens.station_services._read_refs_or_child_nodes_batch', side_effect=AssertionError('must gate')):
-            _sec, out_t, _d = _station_services._peek_station_contact_context(
-                SimpleNamespace(nodes={}), other_btn, 'Button', ((csb_node, 'ConfirmationStepperButton'),),
-                None, ('Info',), None, None,
-            )
-        self.assertEqual(out_t, ('Info',))
+            reading = read(_station_services.station_contact, SimpleNamespace(nodes={}), other_btn, 'Button',
+                           ((csb_node, 'ConfirmationStepperButton'),), ('Info',))
+        self.assertEqual(reading.texts, ('Info',))
 
         # 3. missions_and_codex CabinItem gates labelField/currValue/maxValue/confirmField
         ci_node = {'address': 0x30, 'owner_slot': 0x30, 'name': 'cabinItem', 'kind': 'container', 'own_visible': True}
         slot_btn = {'address': 0x31, 'owner_slot': 0x31, 'name': 'cabinBtn', 'kind': 'container', 'own_visible': True}
         with patch('native.scaleform.screens.missions_and_codex._read_refs_or_child_texts_batch', side_effect=AssertionError('must gate')):
-            out_t2, _d2 = _missions_and_codex._peek_mission_board_context(
-                SimpleNamespace(nodes={}), slot_btn, 'Button', ((ci_node, 'CabinItem'),),
-                ('Economy Cabin',), None, None,
-            )
-        self.assertEqual(out_t2, ('Economy Cabin',))
+            reading = read(_missions_and_codex.mission_context, SimpleNamespace(nodes={}), slot_btn, 'Button',
+                           ((ci_node, 'CabinItem'),), ('Economy Cabin',))
+        self.assertEqual(reading.texts, ('Economy Cabin',))
 
         # 4. death_rebuy batches 11 ImageOptionButton string slots via _read_string_fields_fast
         base = 0x140000000
@@ -688,11 +688,9 @@ class ScaleformFocusScreensPerfTests(unittest.TestCase):
             menu=SimpleNamespace(children=lambda _n: []),
         )
         with use_language('en'):
-            _sl, _pl, d_texts, d_desc = _death_rebuy._peek_death_insurance_context(
-                dgraph, dnode, 'ImageOptionButton', (), None, None, (), None, cache,
-            )
-        self.assertIn('Sidewinder', d_texts)
-        self.assertIn('0 Cr', d_desc)
+            reading = read(_death_rebuy.death_insurance, dgraph, dnode, 'ImageOptionButton', cache=cache)
+        self.assertIn('Sidewinder', reading.texts)
+        self.assertIn('0 Cr', reading.description)
         # All 3 string slots read in 3 batched waves (ptrs, headers, payloads)
         self.assertEqual(len(io.read_many_calls), 3)
 

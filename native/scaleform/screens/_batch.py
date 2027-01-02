@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import struct
-from typing import Any
+import time
+from typing import Any, Callable
 
 from elite_access.native_client import NativeReadError
 from native.current_menu_probe import MenuPacket
@@ -17,8 +18,11 @@ from native.scaleform.dom import (
     _read_ref_or_child_text,
     _safe_from_display,
 )
+from native.scaleform.focus_format import _clean_text_token
+from native.scaleform.labels import _short_class_name
 from native.scaleform.memory import (
     _AS3_DISPLAY_INSTANCE_VTABLES,
+    _cached_class_name,
     _display_node_with_name,
     _from_displays_batch,
     _read_as3_string_nodes_batch,
@@ -32,6 +36,12 @@ from native.scaleform.models import UIReadAborted, UISessionCache
 
 _TEXT_INSTANCE_VTABLE_RVA = 0x04eca5e0
 _AS3_USER_LIMIT = 1 << 47
+
+# How long stats that equal those of the module before are taken for old ones. Our own choice.
+_OLD_STATS_SECONDS = 1.0
+# The panel beside a list is left alone this long after the focus moves, so that the line is spoken first.
+# Once it can't be old any more it is read again only now and then. Both are our own choice.
+_LINE_FIRST_SECONDS, _PANEL_KEPT_SECONDS = 0.12, 3.0
 
 
 def _read_string_fields_fast(
@@ -435,3 +445,113 @@ def _batch_from_display(graph: DiscoveryPacket, items) -> list[dict | None]:
                     out.append(None)
         return out
     return _from_displays_batch(graph, items_list)
+
+
+_LIVE_ERRORS = (NativeReadError, UIReadAborted, PacketAnchorChanged)
+
+
+def _children(graph: Any, node: dict) -> list[dict]:
+    try:
+        return list(graph.menu.children(node))
+    except _LIVE_ERRORS:
+        raise
+    except Exception:
+        return []
+
+
+def parts_by_name(
+    graph: Any, node: dict, names: tuple[str, ...], *, skip: tuple[str, ...] = (), depth: int = 14, hidden: bool = False,
+) -> dict[str, dict]:
+    """The parts with these names below ``node``, level by level, the first of each name. ``skip`` names parts not to look into."""
+    found: dict[str, dict] = {}
+    level = [node]
+    for _step in range(depth):
+        kids = [kid for part in level if part.get('kind') == 'container' for kid in _children(graph, part)
+                if hidden or kid.get('own_visible') is not False]
+        for kid in kids:
+            if kid.get('name') in names:
+                found.setdefault(kid['name'], kid)
+        level = [kid for kid in kids if kid.get('name') not in names and kid.get('name') not in skip]
+        if not level or len(found) == len(names):
+            break
+    return found
+
+
+def named_texts(graph: Any, node: dict | None, *, max_nodes: int = 48) -> list[tuple[str, str]]:
+    """The visible texts below a part, cleaned, each with its own name. Nothing is sorted or left out."""
+    if node is None:
+        return []
+    cleaned = ((name, _clean_text_token(raw)) for name, raw in _collect_named_texts(graph, node, max_nodes=max_nodes))
+    return [(name, text) for name, text in cleaned if text]
+
+
+def texts_below(graph: Any, node: dict | None, *, max_nodes: int = 48) -> list[str]:
+    return [text for _name, text in named_texts(graph, node, max_nodes=max_nodes)]
+
+
+def text_below(graph: Any, node: dict | None) -> str:
+    return ' '.join(texts_below(graph, node))
+
+
+def texts_by_name(graph: Any, node: dict | None) -> dict[str, str]:
+    """The same, by name. The first text of each name counts."""
+    out: dict[str, str] = {}
+    for name, text in named_texts(graph, node):
+        out.setdefault(name, text)
+    return out
+
+
+def field_text(graph: Any, obj: dict | None, node: dict | None, field: str, cache: UISessionCache | None, *, max_depth: int = 8) -> str:
+    """All text of a part that the script calls ``field``."""
+    _obj, part = _read_ref_or_child_node(graph, obj, node, field, cache, max_depth=max_depth)
+    return ' '.join(texts_below(graph, part, max_nodes=16))
+
+
+def _class_of(graph: Any, obj: dict | None, cache: UISessionCache | None) -> str:
+    """The short class name, or '' for a plain container."""
+    if obj is None:
+        return ''
+    try:
+        return _short_class_name(_cached_class_name(graph, obj, cache)) or ''
+    except _LIVE_ERRORS:
+        raise
+    except Exception:
+        return ''
+
+
+def _find_class(
+    graph: Any, node: dict, wanted: str, cache: UISessionCache | None, *, skip: tuple[str, ...] = (), depth: int = 6,
+) -> list[tuple[dict, dict]]:
+    """Visible parts of one class below ``node``, in drawing order, without looking inside a match.
+
+    Many containers have no name in the game, so their class is what identifies them.
+    """
+    kids = [c for c in _children(graph, node)
+            if c.get('kind') == 'container' and c.get('own_visible') is not False]
+    found: list[tuple[dict, dict]] = []
+    for kid, obj in zip(kids, _batch_from_display(graph, kids) if kids else ()):
+        cls = _class_of(graph, obj, cache)
+        if cls == wanted:
+            found.append((kid, obj))
+        elif depth > 1 and cls not in skip:
+            found.extend(_find_class(graph, kid, wanted, cache, skip=skip, depth=depth - 1))
+    return found
+
+
+def panel_details(cache: UISessionCache | None, item: tuple, *, quick: Callable[[], dict[str, Any]],
+                  full: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """The panel beside a list takes most of the time, so ``quick`` stands in for it right after a move."""
+    if cache is None:
+        return full()
+    now, kept = time.monotonic(), cache.kept_panel
+    if kept is None or kept[0] != item or now < kept[1]:
+        cache.kept_panel = (item, now, 0.0, None)
+        return quick()
+    _item, since, read_at, details = kept
+    if now - since < _LINE_FIRST_SECONDS:
+        return quick()
+    if details is not None and read_at - since >= _OLD_STATS_SECONDS and now - read_at < _PANEL_KEPT_SECONDS:
+        return details
+    details = full()
+    cache.kept_panel = (item, since, now, details)
+    return details

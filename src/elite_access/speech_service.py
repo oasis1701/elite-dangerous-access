@@ -13,7 +13,7 @@ import time
 from typing import Callable, Iterable, Protocol
 import uuid
 
-from .protocol import SpeechMessage
+from .protocol import FOLLOWS, SpeechMessage
 
 
 class SpeechBackendUnavailable(RuntimeError):
@@ -178,6 +178,7 @@ class SpeechService:
         self._last_spoken_scope: str | None = None
         self._last_spoken_priority: int = 0
         self._last_spoken_mono: float = -1e9
+        self._result_until: float = -1e9  # a menu line that nobody asked for waits behind the result until then
         self._results: deque[dict] = deque(maxlen=512)
         self._lost_results = 0
         self._worker = threading.Thread(target=self._run, name='elite-speech-service', daemon=True)
@@ -186,6 +187,11 @@ class SpeechService:
     @classmethod
     def _is_focus(cls, message: SpeechMessage) -> bool:
         return message.lease is not None and message.lease.scope in cls._FOCUS_SCOPES
+
+    # Our own choice. A key press ends it at once.
+    _RESULT_PROTECT_WINDOW_S = 5.0
+    _RESULT_KEYS = tuple(f'ship:module_{what}' for what in ('buy', 'sell', 'store', 'retrieve', 'swap')) + (
+        'hud:nav_search_there',)  # the name of the place that the search opens
 
     @classmethod
     def _is_hud_query(cls, message: SpeechMessage) -> bool:
@@ -280,6 +286,7 @@ class SpeechService:
             with self._cond:
                 if self._closing or self._failed:
                     return False
+                self._result_until = -1e9
                 pending_focus = self._pending.pop(('focus', ''), None)
                 if pending_focus is not None:
                     self._record('speech_discarded', key=pending_focus[1].key, reason=reason)
@@ -391,7 +398,11 @@ class SpeechService:
                     self._active_seq = utterance_seq
                     now_mono = time.monotonic()
                     if self._is_focus(msg):
-                        interrupt = True
+                        # After a purchase the game redraws the slot, which is no new move of the player.
+                        interrupt = now_mono >= self._result_until and not msg.key.endswith(FOLLOWS)
+                    elif msg.key.startswith(self._RESULT_KEYS):
+                        # What was bought, sold or stored comes before the menu line from the moment before.
+                        interrupt = self._last_spoken_was_focus
                     elif msg.priority >= 100:
                         # True CRITICAL alerts (Spri.NOW) interrupt immediately, except back-to-back
                         # simultaneous critical alerts within 0.8s so neither clips the other.
@@ -480,6 +491,8 @@ class SpeechService:
                         self._last_spoken_scope = msg.lease.scope if msg.lease is not None else None
                         self._last_spoken_priority = int(msg.priority)
                         self._last_spoken_mono = time.monotonic()
+                        if msg.key.startswith(self._RESULT_KEYS):
+                            self._result_until = self._last_spoken_mono + self._RESULT_PROTECT_WINDOW_S
                     self._active_key = None
                     self._active_msg = None
                     self._active_seq = None

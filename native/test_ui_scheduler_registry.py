@@ -1,4 +1,5 @@
 """Synthetic bytes and callbacks only; no game, collector or process access."""
+from pathlib import Path
 import struct
 import unittest
 from unittest.mock import patch
@@ -99,6 +100,37 @@ class Memory:
         return read_ui_scheduler_registry(self.read, self.module_read,
             build_id=module.BUILD_ID, module_base=self.base, component=self.component,
             component_owner_slot=self.owner, **kwargs)
+
+
+class Session(Memory):
+    """Memory with the packet calls of a collector session, shared by other tests."""
+
+    def __init__(self):
+        super().__init__()
+        self.module_base, self.module_size = self.base, module.IMAGE_SIZE
+        self.build_id = module.BUILD_ID
+        self.game = {'pid': 71, 'creation': 92, 'path': str(Path('invented.exe').resolve())}
+        self.packet_id, self.command_id = None, 0
+        self.end_pending = self.end_failure = False
+
+    def begin(self, *_):
+        self.packet_id = 1
+        self.command_id = 1
+        return {'packet_id': 1, 'pending': True, 'validated': False}
+
+    def read(self, *args):
+        self.command_id += 1
+        return super().read(*args)
+
+    def module_read(self, *args):
+        self.command_id += 1
+        return super().module_read(*args)
+
+    def end(self):
+        if self.end_failure:
+            raise ValueError('fixture_end_failure')
+        self.packet_id = None
+        return {'pending': self.end_pending, 'validated': not self.end_pending}
 
 
 class UISchedulerRegistryTests(unittest.TestCase):

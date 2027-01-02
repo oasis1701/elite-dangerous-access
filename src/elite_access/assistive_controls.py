@@ -65,6 +65,7 @@ def help_text(mode: str = "research") -> str:
             "접근성 도움말. 컨트롤 알트 F9, 도움말. 컨트롤 알트 F10, 현재 상태 다시 듣기. "
             f"컨트롤 알트 F11, 안내량 변경. 컨트롤 알트 F12, {stop_desc}. "
             "인게임에서 슬래시 키(도보에서는 알트 슬래시)로 함선 상태 및 제어 대시보드를 열고 닫습니다. "
+            "왼쪽 알트와 아래 화살표 또는 위 화살표는 열린 화면의 자세한 내용을 한 줄씩 읽습니다. "
             "기존 게임 키는 그대로 사용합니다. 조용히 모드에서도 현재 메뉴 안내와 위험 경고는 유지됩니다. "
             "확인되지 않은 메뉴 항목은 읽지 않습니다. 현재 상태가 만료되면 마지막 확인 상태와 경과 시간을 구분해 읽습니다."
         )
@@ -77,6 +78,7 @@ def help_text(mode: str = "research") -> str:
         "Accessibility help. Control Alt F9, help. Control Alt F10, repeat current state. "
         f"Control Alt F11, change verbosity. Control Alt F12, {stop_desc}. "
         "In game, press slash (Alt+slash on foot) to open or close the ship status and control dashboard. "
+        "Left Alt with Down Arrow or Up Arrow reads more about the open screen, one line at a time. "
         "Standard game keys continue to work normally. Quiet mode still announces current menu focus and hazard warnings. "
         "Unverified menu items are never spoken. When state expires, the last confirmed state and elapsed time are clearly distinguished."
     )

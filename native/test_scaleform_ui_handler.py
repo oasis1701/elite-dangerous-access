@@ -88,7 +88,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         self.assertEqual(
             format_ui_focus(snap),
-            '메인 메뉴, Solo Play, 3번째, 설명: In Solo Play you will not directly encounter other Commanders, but will still share the same galaxy.',
+            '메인 메뉴, Solo Play, 설명: In Solo Play you will not directly encounter other Commanders, but will still share the same galaxy.',
         )
 
     def test_walk_handles_legacy_verticle_scrolling_list_contacts_tab(self):
@@ -165,9 +165,9 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             popup_label=None, control_name='row2', control_class='LocationRow',
             texts=('Coelho Station', '10.0km'), focused_index=2, enabled=True, gui_focus=2,
         )
-        self.assertEqual(format_ui_focus(a), '외부 패널, 내비게이션, Matet, 333Ls, 1번째')
-        self.assertEqual(format_ui_focus(b, prev_obs=a), 'Coelho Station, 10.0km, 3번째')
-        self.assertEqual(format_ui_focus(b, prev_obs=a, full=True), '외부 패널, 내비게이션, Coelho Station, 10.0km, 3번째')
+        self.assertEqual(format_ui_focus(a), '외부 패널, 내비게이션, Matet, 333Ls')
+        self.assertEqual(format_ui_focus(b, prev_obs=a), 'Coelho Station, 10.0km')
+        self.assertEqual(format_ui_focus(b, prev_obs=a, full=True), '외부 패널, 내비게이션, Coelho Station, 10.0km')
 
     def test_walk_descends_through_outer_layout_wrappers_into_focus_scope(self):
         nodes = {
@@ -265,7 +265,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         hit = _walk_focus_tree(g, nodes[0x10])
         self.assertIsNotNone(hit)
         self.assertEqual(hit['section_label'], 'Fire Groups')
-        self.assertEqual(hit['texts'], ('Data Link Scanner', '새 그룹'))
+        self.assertEqual(hit['texts'], ('Data Link Scanner', '새 그룹', '비어 있음'))
 
     def test_walk_reads_mission_category_header_and_empty_notice(self):
         nodes = {
@@ -1951,7 +1951,11 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         self.assertEqual(
             _format_outfitting_compatibility('1C', slot_size=2, cost_text='1,978 Cr', credits_text='65,000 Cr'),
-            ('장착 가능 (소형, 슬롯 2)',),
+            ('슬롯 2보다 작음',),
+        )
+        # The game refuses a module of the right size too, for example in a slot for other kinds.
+        self.assertEqual(
+            _format_outfitting_compatibility('2C', slot_size=2, slot_unavailable='Incompatible slot'), (),
         )
         self.assertEqual(
             _format_outfitting_compatibility(
@@ -2003,6 +2007,8 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             0x42: {'as3': 0x142, 'traits': 6, 'owner_slot': 13, 'display': 0x42, 'class': 'core.components::Label', 'own_visible': True, 'values': {}},
             0x43: {'as3': 0x143, 'traits': 6, 'owner_slot': 14, 'display': 0x43, 'class': 'core.components::Label', 'own_visible': True, 'values': {}},
             0x50: {'as3': 0x150, 'traits': 9, 'owner_slot': 15, 'display': 0x50, 'class': 'core.components::ScrollPane', 'own_visible': True, 'values': {}},
+            0x51: {'as3': 0x151, 'traits': 10, 'owner_slot': 16, 'display': 0x51, 'class': 'itemRenderers::StatLine', 'own_visible': True, 'values': {}},
+            0x54: {'as3': 0x154, 'traits': 10, 'owner_slot': 19, 'display': 0x54, 'class': 'itemRenderers::StatLine', 'own_visible': True, 'values': {}},
         }
         children = {
             0x01: [nodes[0x02]],
@@ -2059,7 +2065,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         texts[0x13] = '2'
         hit_slot = _walk_focus_tree(graph, nodes[0x01], root_class='Outfitting3App')
         self.assertIsNotNone(hit_slot)
-        self.assertEqual(hit_slot['texts'], ('Class 2',))
+        self.assertEqual(hit_slot['texts'], ('클래스 2 슬롯',))
         self.assertEqual(hit_slot['description'], '스펙: Mass: 2.0 T, Optimal Mass: 90 T')
 
     def test_station_menu2_unavailable_services_use_selectable_and_status_panel_notification(self):
@@ -2180,14 +2186,14 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
 
         # Dead center (2240, 1680) -> aligned + in capture zone
-        vec0, az0, el0, off0, aligned0, zone0 = cargo_scoop_vector_from_twips(2240, 1680)
+        vec0, az0, el0, off0, aligned0, zone0, _err0 = cargo_scoop_vector_from_twips(2240, 1680)
         self.assertEqual(vec0, (0.0, 1.0, 0.0))
         self.assertEqual((az0, el0, off0), (0.0, 0.0, 0.0))
         self.assertTrue(aligned0)
         self.assertTrue(zone0)
 
         # Live observed sample (2465, 1364): slightly right and above center, inside capture zone
-        vec1, az1, el1, off1, aligned1, zone1 = cargo_scoop_vector_from_twips(2465, 1364)
+        vec1, az1, el1, off1, aligned1, zone1, _err1 = cargo_scoop_vector_from_twips(2465, 1364)
         self.assertGreater(vec1[0], 0.0)
         self.assertGreater(vec1[2], 0.0)
         self.assertTrue(zone1)
@@ -2196,7 +2202,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         self.assertAlmostEqual(el1, 7.02, delta=0.1)
 
         # Outside central blue capture box (sx > 1.0)
-        _v2, az2, el2, _off2, aligned2, zone2 = cargo_scoop_vector_from_twips(4000, 1680)
+        _v2, az2, el2, _off2, aligned2, zone2, _err2 = cargo_scoop_vector_from_twips(4000, 1680)
         self.assertFalse(zone2)
         self.assertFalse(aligned2)
         self.assertGreater(az2, 16.0)
@@ -2221,11 +2227,11 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         self.assertEqual(
             format_compass_direction(snap_off),
-            '화물 스쿠프, Food Cartridges, 거리 1.21km, 오른쪽 12도, 아래 8도, 포획 구역 밖, TOO FAST',
+            '화물 스쿠프, Food Cartridges, 거리 1.21km, 오른쪽 6도, 아래 4도, 포획 구역 밖, TOO FAST',
         )
         self.assertEqual(
             format_compass_direction(snap_off, concise=True),
-            '오른쪽 12도, 아래 8도, TOO FAST',
+            '오른쪽 6도, 아래 4도, TOO FAST',
         )
         snap_ooc = CompassSnapshot(
             active=True, in_front=False, prev_dir=3, validated=True,
@@ -2293,6 +2299,25 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         tname, ttype, tdist = _read_target_panel_summary(g, objs[0x01], None)
         self.assertEqual((tname, ttype, tdist), ('Encrypted Data Storage', 'Canister', '1.21km'))
 
+        # A mining fragment says what it is and every mineral with its share.
+        nodes[0x16] = {**nodes[0x15], 'address': 0x16, 'owner_slot': 8}
+        objs[0x16] = {**objs[0x15], 'as3': 0x116, 'owner_slot': 8, 'display': 0x16, 'text': 'Praseodymium (12%)'}
+        objs[0x15]['text'], objs[0x12]['text'] = 'Lepidolite (10%)', 'Mining Fragment'
+        g = _FakeGraph(nodes, objs, {0x14: [nodes[0x15], nodes[0x16]]}, {0x15: 'Lepidolite (10%)', 0x16: 'Praseodymium (12%)'}, refs_map=refs)
+        self.assertEqual(_read_target_panel_summary(g, objs[0x01], None)[0], 'Mining Fragment, Praseodymium 12%, Lepidolite 10%')
+
+        # The info line of a station or a ship is its name. "Private" at a settlement is a phrase of the panel, and the name is above it.
+        del refs[0x110, 'infoContainerMaterial']
+        for info, token, ship, want in (
+            ('Private', '$TARGET_PANEL_private;', 'Settlement Power Grid', 'Settlement Power Grid'),
+            ('Fuzong Base', 'Fuzong Base', 'Orbis Starport', 'Fuzong Base'),
+            ('Private', '$TARGET_PANEL_private;', None, 'Private'),
+        ):
+            objs[0x13]['text'], objs[0x12]['text'], objs[0x10]['values'] = info, ship, {'_targetData': {'info': token}}
+            g = _FakeGraph(nodes, objs, {}, {}, refs_map=refs)
+            with self.subTest(info=info, ship=ship):
+                self.assertEqual(_read_target_panel_summary(g, objs[0x01], None)[0], want)
+
     def test_supercruise_eta_in_format_hud_telemetry_and_notification_queue_visibility_gate(self):
         from native.scaleform.models import HudTelemetrySnapshot
         from native.scaleform.hud.telemetry_format import format_hud_telemetry
@@ -2308,9 +2333,9 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         dist_txt = format_hud_telemetry(sc_snap, 'distance', supercruise=True)
         self.assertIn('Coelho Station', dist_txt)
         self.assertIn('14.0 광초', dist_txt)
-        self.assertIn('도달 약 7초', dist_txt)
+        self.assertIn('현재 속도로 7초', dist_txt)
         sum_txt = format_hud_telemetry(sc_snap, 'summary', supercruise=True)
-        self.assertIn('도달 약 7초', sum_txt)
+        self.assertIn('현재 속도로 7초', sum_txt)
 
         # Hidden NotificationQueue MUST NOT leak Frontier design-time placeholder text!
         nodes = {
@@ -2343,6 +2368,29 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             _read_notification_queue_text(g, objs[0x01], 'middleNotification', None),
             'Repair Sequence Success: 2 Modules Repaired',
         )
+
+    def test_codex_banner_says_the_new_total_while_the_number_still_shows_the_old_one(self):
+        from native.scaleform.hud.ship_computer import _read_notification_queue_text
+
+        part = lambda address, name, kind='text': {
+            'address': address, 'owner_slot': address, 'name': name, 'kind': kind, 'own_visible': True}
+        nodes = {n['address']: n for n in (
+            part(0x10, 'middleNotification', 'container'), part(0x11, 'codexDiscoveryNotification', 'container'),
+            part(0x12, 'titleField'), part(0x13, 'discoveryAmountField'), part(0x14, 'descriptionField'))}
+        queue = {'as3': 0x110, 'traits': 2, 'owner_slot': 0x10, 'display': 0x10, 'class': 'components::NotificationQueue',
+                 'own_visible': True, 'values': {'_showingMessage': True}}
+        banner = {'as3': 0x111, 'traits': 3, 'owner_slot': 0x11, 'display': 0x11, 'class': 'CodexDiscoveryNotification',
+                  'own_visible': True, 'values': {'_data': {'totalCollected': 5}}}
+        texts = {0x12: 'Astronomical Bodies discovery made', 0x13: '4', 0x14: 'Ice Planet with No Atmosphere\nNon Terraformable'}
+        g = _FakeGraph(nodes, {0x10: queue, 0x11: banner}, {0x11: [nodes[0x12], nodes[0x13], nodes[0x14]]}, texts,
+                       refs_map={(0x110, '_currentNotification'): banner})
+        read = lambda: _read_notification_queue_text(g, {}, 'middleNotification', None, q_ref=queue)
+        self.assertEqual(
+            read(), 'Astronomical Bodies discovery made, 5. Ice Planet with No Atmosphere, Non Terraformable')
+        banner['values'] = {}  # without the total the number on the screen is all there is
+        self.assertIn('discovery made, 4. Ice', read())
+        texts.update({0x12: 'System Fully Scanned.\nAstronomical Bodies Discovered: 1', 0x13: '', 0x14: 'Discovered Arcadian'})
+        self.assertEqual(read(), 'System Fully Scanned. Astronomical Bodies Discovered: 1. Discovered Arcadian')
 
     def test_map_ui_app_buttons_search_rhs_summary_and_selection_fallback(self):
         from native.scaleform.dom import _collect_named_texts, _collect_structured_texts
@@ -2712,9 +2760,9 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         txt_inv = format_orbital_hud(snap_inv, body_name='Dromi 3 a', mass_locked=True)
         self.assertIn('Dromi 3 a', txt_inv)
         self.assertIn('중력 0.41G', txt_inv)
-        self.assertIn('고도 165m', txt_inv)
+        self.assertIn('고도 165미터', txt_inv)
         self.assertIn('기수 수평 아래 11도', txt_inv)
-        self.assertIn('기체 뒤집힘 오른쪽으로 롤 177도', txt_inv)
+        self.assertIn('뒤집힘, 왼쪽으로 177도 기울어짐', txt_inv)
         self.assertIn('방위 40도', txt_inv)
         self.assertIn('질량 잠금', txt_inv)
 
@@ -2727,7 +2775,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         txt_lvl = format_orbital_hud(snap_lvl, body_name='Achenar 3')
         self.assertIn('중력 1.85G 고중력 주의', txt_lvl)
-        self.assertIn('완전 수평', txt_lvl)
+        self.assertIn('기수 수평, 날개 수평', txt_lvl)
         self.assertIn('방위 0도 북쪽', txt_lvl)
         self.assertIn('착륙 가능 지형 수평 정렬 완료', txt_lvl)
 
@@ -2742,7 +2790,7 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             )
             self.assertIn('Dromi 3 a', fb_oc_ko)
             self.assertIn('궤도 크루즈', fb_oc_ko)
-            self.assertIn('고도 1.46Mm', fb_oc_ko)
+            self.assertIn('고도 1.46메가미터', fb_oc_ko)
             self.assertIn('방위 195도', fb_oc_ko)
             self.assertIn('자세 HUD 일시 미수신', fb_oc_ko)
             self.assertNotIn('피치', fb_oc_ko)
@@ -2751,24 +2799,24 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
                 None, body_name='Dromi 3 a', altitude_m=3_340.0, heading_deg=61.0, glide_mode=True,
             )
             self.assertIn('글라이드 중', fb_gl_ko)
-            self.assertIn('고도 3.3km', fb_gl_ko)
+            self.assertIn('고도 3.3킬로미터', fb_gl_ko)
 
         with use_language('en'):
             fb_oc_en = format_orbital_hud(
                 None, body_name='Dromi 3 a', altitude_m=1_460_000.0, heading_deg=195.0, supercruise=True,
             )
             self.assertIn('Dromi 3 a', fb_oc_en)
-            self.assertIn('Orbital cruise', fb_oc_en)
-            self.assertIn('Altitude 1.46Mm', fb_oc_en)
-            self.assertIn('Heading 195 degrees', fb_oc_en)
-            self.assertIn('Attitude HUD temporarily unavailable', fb_oc_en)
+            self.assertIn('orbital cruise', fb_oc_en)
+            self.assertIn('Altitude 1.46 megameters', fb_oc_en)
+            self.assertIn('heading 195 degrees', fb_oc_en)
+            self.assertIn('attitude HUD temporarily unavailable', fb_oc_en)
             self.assertNotIn('Pitch', fb_oc_en)
 
             fb_inact_en = format_orbital_hud(
                 OrbitalHudSnapshot(active=False), body_name='Dromi 3 a', altitude_m=31_200.0, supercruise=True,
             )
-            self.assertIn('Altitude 31.2km', fb_inact_en)
-            self.assertIn('Orbital HUD inactive', fb_inact_en)
+            self.assertIn('Altitude 31.2 kilometers', fb_inact_en)
+            self.assertIn('orbital HUD inactive', fb_inact_en)
 
     def test_parse_percent_value_and_heat_hull_warning_threshold_suppression(self):
         from native.scaleform.hud.telemetry import _parse_percent_value, read_hud_telemetry
@@ -3091,10 +3139,14 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             sys_targeted=True,
             mod_vis=True,
             legal_status='WANTED',
+            shown=None,
+            charge=0.14,
         ):
             refs = {
                 (1, '_content'): {'as3': 2, 'own_visible': True},
                 (2, 'targetPanel'): {'as3': 3, 'own_visible': True},
+                (2, 'powerManagement'): {'as3': 8, 'own_visible': True},
+                (8, 'weapons'): {'as3': 81, 'own_visible': True},
                 (3, 'info'): {'as3': 31, 'own_visible': True, 'text': info_raw},
                 (3, 'moduleHealth'): {'as3': 32, 'own_visible': mod_vis},
                 (2, 'targetShields'): {'as3': 4, 'own_visible': True},
@@ -3106,6 +3158,10 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             }
             if clip_sub is not None:
                 refs[(42, clip_sub)] = {'as3': 43, 'own_visible': True}
+            if shown is not None:  # the part that the game built anew, while the panel's own fields kept the old one
+                refs[(3, 'infoContainerDefault')] = {'as3': 7, 'own_visible': True}
+                refs[(7, 'info')] = {'as3': 71, 'own_visible': True, 'text': shown}
+                refs[(7, 'moduleHealth')] = {'as3': 72, 'own_visible': False}
             texts = {
                 (3, 'distance'): '1.2km',
                 (3, 'shipName'): 'Viper MkIII',
@@ -3137,7 +3193,8 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
                  patch('native.scaleform.hud.telemetry._read_reference_fast', side_effect=_fake_ref), \
                  patch('native.scaleform.hud.telemetry._read_text_ref', side_effect=lambda _g, obj, fld, _c: texts.get((obj['as3'], fld))), \
                  patch('native.scaleform.hud.telemetry._read_field_fast', side_effect=lambda _g, obj, fld, _k, _c: fields.get((obj['as3'], fld))), \
-                 patch('native.scaleform.hud.telemetry._read_number_field', return_value=None), \
+                 patch('native.scaleform.hud.telemetry._read_number_field', side_effect=lambda _g, obj, fld, _c: charge if (obj['as3'], fld) == (81, '_powerValue') else None), \
+                 patch('native.scaleform.hud.telemetry._read_dynamic_object_strings', return_value={'info': info_raw}), \
                  patch('native.scaleform.hud.telemetry._finish_packet', return_value={'validated': True, 'identity_and_file_verified_at_end': True}):
                 snap = read_hud_telemetry(_FakeSession(), game=_FakeSession.game, topic=topic)
             return snap, touched
@@ -3158,6 +3215,16 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
             # Note: inner targetShields.shields is allowed; verify cockpit-only fields weren't touched
             if forbidden != 'shields':
                 self.assertNotIn(forbidden, touched)
+
+        self.assertEqual(snap_active.weapon_charge, 0.14)
+        for nonsense in (1.5, -0.1, None):
+            self.assertIsNone(_run_combat('combat', charge=nonsense)[0].weapon_charge)
+
+        # 2027-01-01: after cargo was targeted, the panel's own field went on naming a dead pilot as Wanted, and the new target was Clean.
+        snap_new, _ = _run_combat('combat', info_raw='Ed Darkstrider\nExpert\nWanted', shown='JP Sulin\nMaster\nClean')
+        self.assertEqual(snap_new.target_name, 'JP Sulin')
+        self.assertEqual(snap_new.target_info_lines, ('JP Sulin', 'Master', 'Clean'))
+        self.assertIsNone(snap_new.target_module_name)
 
         # 2. Shield clip states: overcharge, recharging, off + _systemTargeted=False hides stale module health
         snap_ov, _ = _run_combat('target', clip_sub='overcharge', sys_targeted=False)
@@ -3924,6 +3991,37 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
         )
         self.assertEqual(got, {'label': 'Allegiance', 'subLabel': "Pilots' Federation"})
 
+        # Boolean properties: only the low byte counts, because the game leaves stale bytes above it.
+        item = {'as3': btn_as3, 'traits': 99, 'owner_slot': 0x10}
+        for raw_value, expected in ((0x384448_9D01, True), (0x384448_9D00, False), (0x384448_9D07, None)):
+            struct.pack_into('<I', vrows, 2 * 32, 1)  # kBoolean
+            struct.pack_into('<Q', vrows, 2 * 32 + 16, raw_value)
+            mem[vals_addr] = bytes(vrows)
+            flags = _read_dynamic_object_strings(
+                _MemGraph(), item, '_data', ('subLabel', 'label'), None, scalars=True,
+            )
+            self.assertEqual(flags, {} if expected is None else {'subLabel': expected})
+        # Integers use the low 4 bytes, with the same stale bytes above them. Row depth is a kUInt.
+        for kind, raw_value, expected in ((2, 0x238_0000001C, 28), (2, 0x238_FFFFFFFF, -1), (3, 0x238_00000002, 2)):
+            struct.pack_into('<I', vrows, 2 * 32, kind)
+            struct.pack_into('<Q', vrows, 2 * 32 + 16, raw_value)
+            mem[vals_addr] = bytes(vrows)
+            self.assertEqual(
+                _read_dynamic_object_strings(_MemGraph(), item, '_data', ('subLabel',), None, scalars=True),
+                {'subLabel': expected},
+            )
+        # An Object found elsewhere, such as in an Array, is read by its address.
+        self.assertEqual(
+            _read_dynamic_object_strings(
+                _MemGraph(), item, '', ('subLabel',), None, scalars=True, obj_ref=(data_obj, btn_as3 + 0x50),
+            ),
+            {'subLabel': 2},
+        )
+        self.assertEqual(
+            _read_dynamic_object_strings(_MemGraph(), item, '_data', ('subLabel', 'label'), None),
+            {'label': 'Allegiance'},
+        )
+
     def test_cargo_list_row_scrolling_index_and_semantic_fields(self):
         from native.scaleform.hud.compass_math import _DISPLAY_GEOM_PTR_OFFSET
         import struct
@@ -4434,6 +4532,44 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
                 _read_cockpit_hud_ring(fake_graph, {'as3': 0x300, 'own_visible': True}, None)
             with self.assertRaises(PacketAnchorChanged):
                 _read_target_sights(fake_graph, {'as3': 0x310, 'own_visible': True}, None)
+
+    def test_navigation_markers_are_read_only_when_asked_for(self):
+        from unittest.mock import Mock, patch
+        from native.scaleform.hud.combat import _read_target_sights
+
+        def node(addr, name, kind='container', visible=True):
+            return {'address': addr, 'owner_slot': addr, 'kind': kind, 'name': name, 'own_visible': visible}
+
+        # The layout of 2026-12-28. The part for a place behind a planet stays filled with sample texts while it is hidden.
+        large = node(0x500, '_largeIndicators')
+        children = {
+            0x500: [node(0x501, ''), node(0x502, ''), node(0x503, '', visible=False), node(0x504, '')],
+            0x501: [node(0x510, 'content'), node(0x520, 'contentObscured', visible=False)],
+            0x510: [node(0x511, '', 'text'), node(0x512, 'labelContainer')],
+            0x512: [node(0x513, 'label', 'text'), node(0x514, 'distance', 'text'), node(0x515, 'eta', 'text')],
+            0x520: [node(0x521, 'label', 'text'), node(0x522, 'distance', 'text')],
+            0x502: [node(0x530, 'surgeText', 'text'), node(0x531, 'distanceText', 'text')],
+            0x503: [node(0x540, 'label', 'text'), node(0x541, 'distance', 'text')],
+            0x504: [node(0x550, 'label', 'text')],
+        }
+        texts = {
+            0x511: 'Searching...', 0x513: 'Stefansson Laboratory', 0x514: '790Ls', 0x515: '', 0x521: 'label', 0x522: '99,990 c',
+            0x530: 'Aldrich Station', 0x531: '9.25km', 0x540: 'Old place', 0x541: '5.0Ls', 0x550: 'No distance yet',
+        }
+        classes = {0x501: 'NavMarker', 0x502: 'components::TargetData', 0x503: 'NavMarker', 0x504: 'NavMarker'}
+        graph = Mock()
+        graph.nodes = {0x500: large}
+        graph.menu.children.side_effect = lambda n: children.get(n['address'], ())
+        graph.menu.text.side_effect = lambda n: texts[n['address']]
+        graph.from_display.side_effect = lambda addr, _slot: {'as3': addr, 'own_visible': True}
+        refs = {'_largeIndicators': {'as3': 0x500, 'display': 0x500, 'owner_slot': 0x500, 'own_visible': True}}
+        root = {'as3': 0x310, 'own_visible': True}
+        with patch('native.scaleform.memory._cached_class_name', side_effect=lambda _g, obj, _c: classes.get(obj['as3'], '')), \
+             patch('native.scaleform.hud.combat._read_reference_fast', side_effect=lambda _g, _obj, fld, _c, **_kw: refs.get(fld)):
+            self.assertEqual(_read_target_sights(graph, root, None, with_markers=True).markers, (('Stefansson Laboratory', '790Ls'),))
+            graph.menu.text.reset_mock()
+            self.assertEqual(_read_target_sights(graph, root, None).markers, ())
+            graph.menu.text.assert_not_called()
 
     def test_combat_hud_skips_uninitialised_utility_pool_and_formats_radar_compass(self):
         from unittest.mock import Mock, patch
@@ -5186,6 +5322,64 @@ class UnifiedScaleformHandlerTests(unittest.TestCase):
                         self.assertNotIn(selected_tok, speech)
                         self.assertNotIn(expanded_tok, speech)
                         self.assertNotIn(collapsed_tok, speech)
+
+    def test_main_menu_unfocused_screen_text_fallback_ko_en(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from elite_access.i18n import use_language
+        from native.current_menu_probe import BUILD_ID
+        from native.scaleform.focus import read_active_ui_focus
+
+        game = {'pid': 123, 'creation': 456, 'path': str(Path(__file__).resolve())}
+
+        class _MockSession:
+            module_base = 0x140000000
+            build_id = BUILD_ID
+            closed = False
+            connection_failed = False
+            command_id = 0
+            def __init__(self):
+                self.game = game
+            def begin(self, max_cmds, max_ms):
+                pass
+            def end(self):
+                return {'validated': True, 'identity_and_file_verified_at_end': True, 'elapsed_ms': 1}
+
+        for lang in ('ko', 'en'):
+            for with_texts in (True, False):
+                with self.subTest(lang=lang, with_texts=with_texts), use_language(lang):
+                    nodes = {
+                        0x10: {'address': 0x10, 'owner_slot': 1, 'name': None, 'kind': 'container', 'own_visible': True},
+                        0x11: {'address': 0x11, 'owner_slot': 2, 'name': 'startLabel', 'kind': 'text', 'own_visible': True},
+                        0x12: {'address': 0x12, 'owner_slot': 3, 'name': 'socialLabel', 'kind': 'text', 'own_visible': True},
+                        0x13: {'address': 0x13, 'owner_slot': 4, 'name': 'optionsLabel', 'kind': 'text', 'own_visible': True},
+                    }
+                    objs = {
+                        0x10: {'as3': 0x100, 'traits': 1, 'owner_slot': 1, 'display': 0x10, 'class': 'MainMenuApp', 'values': {'isOpen': True}},
+                    }
+                    if with_texts:
+                        children = {0x10: [nodes[0x11], nodes[0x12], nodes[0x13]]}
+                        texts_map = {0x11: 'START', 0x12: 'SOCIAL', 0x13: 'OPTIONS'}
+                    else:
+                        children = {0x10: []}
+                        texts_map = {}
+                    g = _FakeGraph(nodes, objs, children, texts_map)
+                    chain = {'root': 0x10}
+                    chosen = (1, 'MainMenuApp', 'main_menu', 'Main Menu', g, chain, objs[0x10])
+                    with (
+                        patch('native.scaleform.focus._select_active_root', return_value=chosen),
+                        patch('native.scaleform.focus._read_focus_via_focus_manager', return_value=None),
+                    ):
+                        snap = read_active_ui_focus(_MockSession(), game=game)
+                    if with_texts:
+                        self.assertIsNotNone(snap)
+                        self.assertEqual(snap.screen_kind, 'main_menu')
+                        self.assertEqual(snap.root_class, 'MainMenuApp')
+                        self.assertEqual(snap.control_name, None)
+                        self.assertEqual(snap.control_class, 'MainMenuApp')
+                        self.assertEqual(snap.texts, ('START', 'SOCIAL', 'OPTIONS'))
+                    else:
+                        self.assertIsNone(snap)
 
 
 if __name__ == '__main__':

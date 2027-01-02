@@ -7,7 +7,6 @@ from typing import Any
 try:
     from elite_access.i18n import (
         format_degrees as _format_degrees,
-        format_duration_short as _format_duration_short,
         is_korean as _is_korean,
         ordinal_text as _ordinal_text,
         pick as _pick,
@@ -41,17 +40,3 @@ except Exception:  # pragma: no cover - standalone fallback when src/ is not on 
         if _is_korean(lang):
             return f'{deg}도'
         return f'{deg} degree' if deg == 1 else f'{deg} degrees'
-
-    def _format_duration_short(seconds: float, *, lang: str | None = None) -> str:
-        sec = max(0, int(round(seconds)))
-        if sec < 60:
-            return f'{sec}초' if _is_korean(lang) else _plural_en(sec, 'second')
-        mins, rem = divmod(sec, 60)
-        if mins < 60:
-            if rem == 0:
-                return f'{mins}분' if _is_korean(lang) else _plural_en(mins, 'minute')
-            return f'{mins}분 {rem}초' if _is_korean(lang) else f'{_plural_en(mins, "minute")} {_plural_en(rem, "second")}'
-        hrs, rem_m = divmod(mins, 60)
-        if rem_m == 0:
-            return f'{hrs}시간' if _is_korean(lang) else _plural_en(hrs, 'hour')
-        return f'{hrs}시간 {rem_m}분' if _is_korean(lang) else f'{_plural_en(hrs, "hour")} {_plural_en(rem_m, "minute")}'

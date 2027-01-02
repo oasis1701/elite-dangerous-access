@@ -8,12 +8,15 @@ ShipActionRequest backed by the user's verified active keyboard bindings.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import re
 from typing import Any, Mapping
 
 from .accessibility import AccessibilityEngine, FOCUS, GUI_FOCUS, INFO
-from .i18n import format_credits, format_tons, is_korean, pick, plural_en, position_text, t
+from .approach_speed import TOO_FAST_S
+from .docking_reasons import docking_denied_reason
+from .destination import route_goal
+from .i18n import format_credits, format_tons, is_korean, join_names, pick, plural_en, position_text, t
+from .missions import mission_detail, mission_name, offer_detail, offers_line
 from .protocol import SpeechMessage
 from .state_catalog import (
     StateEntry,
@@ -140,6 +143,12 @@ def _format_scalar_unit(num_str: str, unit: str | None) -> str:
     return f'{num_str} {unit}'
 
 
+def _must_slow_down(nav_target: Any) -> bool:
+    """Whether the ship will overshoot. It is above the drop speed for the whole trip, so that alone says nothing."""
+    seconds = getattr(nav_target, 'eta_seconds', None)
+    return bool(getattr(nav_target, 'speed_too_fast', False)) and seconds is not None and seconds <= TOO_FAST_S
+
+
 def _is_reverse_speed(raw_speed: Any, throttle_desired: Any) -> bool:
     if isinstance(raw_speed, str):
         s = raw_speed.strip()
@@ -264,23 +273,26 @@ def dashboard_help_text() -> str:
     return pick(
         '대시보드 도움말. 좌우 화살표, 범주 이동. 위아래 화살표, 항목 이동. '
         '엔터 또는 스페이스, 상세 읽기 또는 함선 제어 항목 전환 실행. '
-        '대시보드 밖 비행 중 즉시 읽기: 왼쪽 Alt+S 속도, 왼쪽 Alt+D 성계 안 목표 거리와 도달 시간, '
-        '왼쪽 Alt+H 보호막·선체·열, 왼쪽 Alt+V 한 줄 요약, 왼쪽 Alt+C 3D 나침반 비콘, '
+        '대시보드 밖 비행 중 즉시 읽기: 왼쪽 Alt+S 속도, 왼쪽 Alt+D 목적지 거리와 현재 속도 기준 시간 또는 다음 도약, '
+        '왼쪽 Alt+H 보호막·선체·열, 왼쪽 Alt+V 한 줄 요약, 왼쪽 Alt+C 3D 나침반 비콘, 왼쪽 Alt+Q 비콘을 표적과 목적지 사이에서 전환, '
         '왼쪽 Alt+G 목적지 각도, 왼쪽 Alt+R 다음 성계 도약 준비, 왼쪽 Alt+M 함선 컴퓨터 메시지, '
         '왼쪽 Alt+O 목표·튜토리얼 안내, 왼쪽 Alt+P 행성 자세·고도, 왼쪽 Alt+A 수평 유도음, '
-        '왼쪽 Alt+L 수동 도킹 패드 정렬, 왼쪽 Alt+T 전투 표적·무기 상태, 왼쪽 Alt+B 3D 레이더 주변 현황, '
-        '왼쪽 Alt+F 가까운 항성·연료 보충 상태, 왼쪽 Alt+E 적대 표적 방향·거리. '
+        '왼쪽 Alt+L 수동 도킹 패드 정렬, 왼쪽 Alt+T 표적·무기 상태, 왼쪽 Alt+B 3D 레이더 주변 현황, '
+        '왼쪽 Alt+F 가까운 항성·연료 보충 상태, 왼쪽 Alt+E 적대 표적 방향·거리, 왼쪽 Alt+N 착륙할 평지 찾기. '
+        '내비게이션 상세 정보 창에서는 왼쪽 Alt+아래/위 화살표로 다음/이전 줄을 읽습니다. '
         '바로 읽기: F 연료, S 보호막, H 선체와 열, P 전력 배분, G 함선 시스템 상태, '
         'T 표적, N 항법과 FSD, L 위치와 도킹, C 화물, M 임무, W 경고, R 최근 통신, A 좌표. '
         'ESC 또는 슬래시로 닫습니다.',
         'Dashboard help. Left and Right arrows switch categories. Up and Down arrows move between items. '
         'Enter or Space reads details or triggers a ship control item. '
-        'In-flight quick-reads outside the dashboard: Left Alt+S speed, Left Alt+D in-system target distance and ETA, '
-        'Left Alt+H shields, hull, and heat, Left Alt+V one-line summary, Left Alt+C 3D compass beacon, '
+        'In-flight quick-reads outside the dashboard: Left Alt+S speed, Left Alt+D destination distance and seconds at current speed, or next jump, '
+        'Left Alt+H shields, hull, and heat, Left Alt+V one-line summary, Left Alt+C 3D compass beacon, Left Alt+Q beacon between target and destination, '
         'Left Alt+G destination angle, Left Alt+R next star system jump readiness, Left Alt+M ship computer messages, '
         'Left Alt+O objectives and tutorial prompts, Left Alt+P planetary attitude and altitude, Left Alt+A horizon audio beacon, '
-        'Left Alt+L manual docking alignment, Left Alt+T combat target and weapons, Left Alt+B 3D radar summary, '
-        'Left Alt+F nearest star and fuel-scoop status, Left Alt+E hostile contact bearing and distance. '
+        'Left Alt+L manual docking alignment, Left Alt+T target and weapons, Left Alt+B 3D radar summary, '
+        'Left Alt+F nearest star and fuel-scoop status, Left Alt+E hostile contact bearing and distance, Left Alt+N flat ground to land on. '
+        'In the Navigation list Details pop-up, Left Alt+Down and Left Alt+Up read the next and previous line. '
+        'On the Fire Groups tab they read a summary of your groups, and on the page of a mission they read the mission. '
         'Dashboard quick-read keys: F fuel, S shields, H hull and heat, P power distribution, G ship systems, '
         'T target, N navigation and FSD, L location and docking, C cargo, M missions, W warnings, '
         'R recent comms, A coordinates. Press Escape or slash to close.',
@@ -445,78 +457,6 @@ def find_module_issues(
     return disabled, damaged, powered_off
 
 
-_MISSION_CAMEL_BOUNDARY_RE = re.compile(r'(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
-
-
-def _humanize_mission_key(raw: str) -> str:
-    cleaned = raw.strip()
-    if not cleaned:
-        return ''
-    low = cleaned.casefold()
-    if cleaned.startswith('$') or cleaned.endswith(';') or low.startswith('mission_') or low.endswith('_name') or '_' in cleaned:
-        cleaned = cleaned.strip('$').rstrip(';').strip()
-        if cleaned.casefold().startswith('mission_'):
-            cleaned = cleaned[len('mission_'):]
-        if cleaned.casefold().endswith('_name'):
-            cleaned = cleaned[:-len('_name')]
-        parts: list[str] = []
-        for part in cleaned.split('_'):
-            part = part.strip()
-            if not part:
-                continue
-            parts.append(_MISSION_CAMEL_BOUNDARY_RE.sub(' ', part))
-        return ' '.join(parts).strip()
-    return cleaned
-
-
-def _format_mission_name(mission: Mapping[str, Any]) -> str:
-    for key in ('LocalisedName', 'Name_Localised'):
-        val = mission.get(key)
-        if isinstance(val, str):
-            stripped = val.strip()
-            if stripped and not stripped.startswith('$'):
-                return stripped
-    raw_name = mission.get('Name')
-    if isinstance(raw_name, str):
-        humanized = _humanize_mission_key(raw_name)
-        if humanized:
-            return humanized
-    return t('임무 {mid}', 'Mission {mid}', mid=mission.get('MissionID'))
-
-
-def _parse_mission_expiry(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-
-
-def _format_mission_detail(mission: Mapping[str, Any], now: datetime | None) -> str:
-    """One mission with its verified destination and remaining time (only fields that exist)."""
-    parts = [_format_mission_name(mission)]
-    system = mission.get('NewDestinationSystem') or mission.get('DestinationSystem')
-    station = mission.get('NewDestinationStation') or mission.get('DestinationStation')
-    dest = [v.strip() for v in (system, station) if isinstance(v, str) and v.strip() and not v.strip().startswith('$')]
-    if dest:
-        parts.append(t('목적지 {dest}', 'destination {dest}', dest=', '.join(dest)))
-    expiry = _parse_mission_expiry(mission.get('Expiry'))
-    if expiry is not None and now is not None:
-        remaining = (expiry - now).total_seconds()
-        if remaining <= 0:
-            parts.append(pick('기한 만료', 'expired'))
-        else:
-            mins = max(1, int(remaining // 60))
-            hours, mins_rem = divmod(mins, 60)
-            if hours:
-                parts.append(t('남은 시간 {h}시간 {m}분', '{h} h {m} min left', h=hours, m=mins_rem))
-            else:
-                parts.append(t('남은 시간 {m}분', '{m} min left', m=mins))
-    return ', '.join(parts)
-
-
 def _summarize_installed_modules(
     loadout_mods: list[dict[str, Any]],
     snap_mods: list[dict[str, Any]],
@@ -538,14 +478,14 @@ def _summarize_installed_modules(
             '비활성 {n}개({items})',
             '{n} disabled ({items})',
             n=len(disabled),
-            items=', '.join(disabled[:3]),
+            items=join_names(disabled, 3),
         ))
     if damaged:
         issue_bits.append(t(
             '손상 {n}개({items})',
             '{n} damaged ({items})',
             n=len(damaged),
-            items=', '.join(damaged[:3]),
+            items=join_names(damaged, 3),
         ))
     issue_suffix = f', {", ".join(issue_bits)}' if issue_bits else ''
 
@@ -582,7 +522,7 @@ def _summarize_installed_modules(
     ]
     key_mods = (issue_mods + normal_mods) or functional
     detail_parts: list[str] = []
-    for m in key_mods[:14]:
+    for m in key_mods:
         name = _format_module_name(m)
         health = m.get('Health')
         if isinstance(health, (int, float)) and health <= 0.0:
@@ -596,7 +536,7 @@ def _summarize_installed_modules(
             detail_parts.append(f"{name} {_fmt_num(float(m['Power']))}MW")
         else:
             detail_parts.append(name)
-    return summary, ', '.join(detail_parts) if detail_parts else None
+    return summary, join_names(detail_parts) if detail_parts else None
 
 
 class ShipDashboard:
@@ -627,6 +567,9 @@ class ShipDashboard:
         orbital_snapshot_getter=None,
         ui_root_snapshot_getter=None,
         ship_state_snapshot_getter=None,
+        target_status_getter=None,
+        scoop_guidance_getter=None,
+        on_toggle_scoop_guidance=None,
     ) -> None:
         self.engine = engine
         self._bindings = bindings
@@ -637,6 +580,9 @@ class ShipDashboard:
         self._orbital_snapshot_getter = orbital_snapshot_getter
         self._ui_root_snapshot_getter = ui_root_snapshot_getter
         self._ship_state_snapshot_getter = ship_state_snapshot_getter
+        self._target_status_getter = target_status_getter
+        self._scoop_guidance_getter = scoop_guidance_getter
+        self._on_toggle_scoop_guidance = on_toggle_scoop_guidance
         self._hud_snapshot = None
         self._open = False
         self._cat_index = 0
@@ -834,20 +780,20 @@ class ShipDashboard:
                 warnings.append(t(
                     '실시간 모듈 이상: {faults}',
                     'Live module faults: {faults}',
-                    faults=', '.join(rt_faults[:3]),
+                    faults=join_names(rt_faults, 3),
                 ))
             mod_disabled, mod_damaged, _ = find_module_issues(self.engine.loadout_modules())
             if mod_disabled:
                 warnings.append(t(
                     '비활성 모듈: {mods}',
                     'Disabled modules: {mods}',
-                    mods=', '.join(mod_disabled[:3]),
+                    mods=join_names(mod_disabled, 3),
                 ))
             if mod_damaged:
                 warnings.append(t(
                     '손상 모듈: {mods}',
                     'Damaged modules: {mods}',
-                    mods=', '.join(mod_damaged[:3]),
+                    mods=join_names(mod_damaged, 3),
                 ))
             ship_state = self._ship_state_snapshot()
             docked_warn = self._entry_flag_true(by_id.get('vehicle.docked'))
@@ -887,7 +833,8 @@ class ShipDashboard:
                 thr_desired = getattr(self._hud_snapshot, 'throttle_desired', None)
                 spd = format_speed_value(raw_speed, throttle_desired=thr_desired)
                 in_sc = _flag_true('flight.supercruise')
-                thr = format_throttle_value(thr_desired, supercruise=in_sc)
+                thr = format_throttle_value(
+                    thr_desired, supercruise=in_sc, top=getattr(self._hud_snapshot, 'throttle_top', None))
                 is_reverse = _is_reverse_speed(raw_speed, thr_desired)
                 spd_label = (spd if is_reverse else t('속도 {spd}', 'Speed {spd}', spd=spd)) if spd else None
                 hud_bits = [b for b in (spd_label, thr) if b]
@@ -1069,13 +1016,12 @@ class ShipDashboard:
             mod_text, mod_detail = _summarize_installed_modules(loadout_mods, snap_mods)
             rt_faults = self._runtime_module_faults()
             if rt_faults:
-                rt_note = t(
-                    '실시간 이상: {faults}',
-                    'Live faults: {faults}',
-                    faults=', '.join(rt_faults[:3]),
+                rt_note, rt_detail = (
+                    t('실시간 이상: {faults}', 'Live faults: {faults}', faults=join_names(rt_faults, limit))
+                    for limit in (3, None)
                 )
                 mod_text = f'{rt_note}, {mod_text}' if has_mods else rt_note
-                mod_detail = f'{rt_note} / {mod_detail}' if mod_detail else rt_note
+                mod_detail = f'{rt_detail} / {mod_detail}' if mod_detail else rt_detail
             hud = self._hud_snapshot
             def _vital_txt(hud_attr: str, sid: str, view_attr: str, pct_attr: str) -> str:
                 raw_h = getattr(hud, hud_attr, None) if hud is not None else None
@@ -1092,6 +1038,13 @@ class ShipDashboard:
                 by_id.get('vehicle.shields_up'),
                 bool_labels=(pick('켜짐', 'up'), pick('꺼짐', 'down')),
             )
+            shields_entry = by_id.get('vehicle.shields_up')
+            if self._entry_current(shields_entry) and state_entry_value(shields_entry) is False:
+                # While the shields are down, the percent is how far their restart has got, not their strength.
+                restarting = any(ch in '123456789' for ch in shield_val) and '%' in shield_val
+                shield_line = t('꺼짐, 재가동 중, {val}', 'down, restarting, {val}', val=shield_val) if restarting else shields_up_txt
+            else:
+                shield_line = t('{up} (연속 잔량 {val})', '{up} (strength {val})', up=shields_up_txt, val=shield_val)
             overheat_txt = self._status_text(
                 by_id.get('warning.overheating'),
                 bool_labels=(pick('발생', 'active'), pick('없음', 'none')),
@@ -1101,7 +1054,7 @@ class ShipDashboard:
                 DashboardItem(
                     'ship.shields',
                     pick('보호막', 'Shields'),
-                    t('{up} (연속 잔량 {val})', '{up} (strength {val})', up=shields_up_txt, val=shield_val),
+                    shield_line,
                 ),
                 DashboardItem(
                     'ship.hull',
@@ -1134,7 +1087,7 @@ class ShipDashboard:
             route_text = pick('설정된 항로 없음', 'No plotted route')
             if route_snap and isinstance(route_snap.get('Route'), list) and route_snap['Route']:
                 route = route_snap['Route']
-                dest_name = route[-1].get('StarSystem') or pick('알 수 없음', 'Unknown')
+                dest_name = route_goal(route_snap) or pick('알 수 없음', 'Unknown')
                 hops = len(route) - 1
                 route_text = t(
                     '{hops}회 경유, 최종 목적지 {dest}',
@@ -1179,8 +1132,8 @@ class ShipDashboard:
             if pad_e and pad_e.status in {'current', 'last_known'} and pad_e.value is not None:
                 dock_text += t(', {pad}번 패드', ', pad {pad}', pad=pad_e.value)
             denied_e = by_id.get('docking.denied_reason')
-            if denied_e and denied_e.status in {'current', 'last_known'} and denied_e.value:
-                dock_text += t(', 사유 {reason}', ', reason {reason}', reason=denied_e.value)
+            if denied_e and denied_e.status in {'current', 'last_known'} and (reason := docking_denied_reason(denied_e.value)):
+                dock_text += t(', 사유 {reason}', ', reason {reason}', reason=reason)
             ship_state = self._ship_state_snapshot()
             ship_assist = getattr(ship_state, 'assist', None) if ship_state is not None else None
             has_native_alt = (
@@ -1221,7 +1174,7 @@ class ShipDashboard:
                 if nav_t is not None and getattr(nav_t, 'has_locked_target', False):
                     if getattr(nav_t, 'safe_disengage_ready', False):
                         dest_text = f"{dest_text}, {pick('안전 해제 가능', 'Safe disengage ready')}"
-                    elif getattr(nav_t, 'speed_too_fast', False):
+                    elif _must_slow_down(nav_t):
                         dest_text = f"{dest_text}, {pick('감속 필요', 'Slow down')}"
             elif nav_t is not None and getattr(nav_t, 'has_locked_target', False):
                 from native.ship_state import format_nav_distance
@@ -1232,7 +1185,7 @@ class ShipDashboard:
                     dest_text = t('{dest}, 거리 {dist}', '{dest}, distance {dist}', dest=dest_text, dist=dist_str)
                 if getattr(nav_t, 'safe_disengage_ready', False):
                     dest_text = f"{dest_text}, {pick('안전 해제 가능', 'Safe disengage ready')}"
-                elif getattr(nav_t, 'speed_too_fast', False):
+                elif _must_slow_down(nav_t):
                     dest_text = f"{dest_text}, {pick('감속 필요', 'Slow down')}"
             nav_items = [
                 DashboardItem('nav.destination', pick('목적지', 'Destination'), dest_text),
@@ -1268,6 +1221,12 @@ class ShipDashboard:
                     gl_v = bool(gl_e and gl_e.status in {'current', 'last_known'} and gl_e.value is True)
                     orb_text = format_orbital_hud(orb, body_name=body_nm, mass_locked=ml_v, glide_mode=gl_v)
                     nav_items.append(DashboardItem('nav.orbital', pick('행성 자세', 'Planetary attitude'), orb_text))
+            if callable(self._scoop_guidance_getter):
+                try:
+                    text, possible = self._scoop_guidance_getter()
+                except Exception:  # the other lines and the quick keys must still work
+                    text, possible = pick('확인 불가', 'Unavailable'), False
+                nav_items.insert(0, DashboardItem('nav.scoop_guidance', pick('연료 스쿠핑 안내', 'Fuel scoop guidance'), text, action_name='__toggle_scoop_guidance__' if possible else None))
             return nav_items
         if cat_id == 'target':
             warnings = [e.label for k, e in by_id.items() if k.startswith('warning.')
@@ -1283,20 +1242,20 @@ class ShipDashboard:
                 warnings.append(t(
                     '실시간 모듈 이상: {faults}',
                     'Live module faults: {faults}',
-                    faults=', '.join(rt_faults[:3]),
+                    faults=join_names(rt_faults, 3),
                 ))
             mod_disabled, mod_damaged, _ = find_module_issues(self.engine.loadout_modules())
             if mod_disabled:
                 warnings.append(t(
                     '비활성 모듈: {mods}',
                     'Disabled modules: {mods}',
-                    mods=', '.join(mod_disabled[:3]),
+                    mods=join_names(mod_disabled, 3),
                 ))
             if mod_damaged:
                 warnings.append(t(
                     '손상 모듈: {mods}',
                     'Damaged modules: {mods}',
-                    mods=', '.join(mod_damaged[:3]),
+                    mods=join_names(mod_damaged, 3),
                 ))
             ship_state = self._ship_state_snapshot()
             docked_warn = self._entry_flag_true(by_id.get('vehicle.docked'))
@@ -1313,7 +1272,8 @@ class ShipDashboard:
                     '{ship}, pilot {pilot}, status {legal}, shields {sh}, hull {hull}',
                     ship=self._status_text(by_id.get('target.ship')),
                     pilot=self._status_text(by_id.get('target.pilot')),
-                    legal=self._status_text(by_id.get('target.legal_status')),
+                    legal=(self._target_status_getter() if callable(self._target_status_getter) else None)
+                    or self._status_text(by_id.get('target.legal_status')),
                     sh=self._status_text(by_id.get('target.shield_percent')),
                     hull=self._status_text(by_id.get('target.hull_percent')),
                 )
@@ -1379,12 +1339,20 @@ class ShipDashboard:
             cargo_detail = None
             if cargo_snap and isinstance(cargo_snap.get('Inventory'), list):
                 inv = [i for i in cargo_snap['Inventory'] if isinstance(i, dict) and i.get('Count', 0) > 0]
-                if inv:
-                    cargo_detail = ', '.join(
-                        f"{i.get('Name_Localised') or i.get('Name', '?')} {format_tons(i['Count'])}"
-                        + (pick(' (도난)', ' (stolen)') if i.get('Stolen') else '')
-                        for i in inv[:10]
+                if cargo_snap.get('ListUnread') and cargo_snap.get('Count', 0) > 0:
+                    cargo_text = t(  # there is cargo, but what it is could not be read
+                        '{mass} / 최대 {cap}, 화물 목록을 지금 읽을 수 없음',
+                        "{mass} / {cap} max, the list can't be read right now",
+                        mass=mass,
+                        cap=cap,
                     )
+                elif inv:
+                    cargo_names = [
+                        f"{self.engine.cargo_names.name(i)} {format_tons(i['Count'])}"
+                        + (pick(' (도난)', ' (stolen)') if i.get('Stolen') else '')
+                        for i in inv
+                    ]
+                    cargo_detail = join_names(cargo_names)  # Enter reads all of it
                     cargo_text = t(
                         '{mass} / 최대 {cap}, {n}종류: {detail}',
                         '{mass} / {cap} max, {n_en}: {detail}',
@@ -1392,7 +1360,7 @@ class ShipDashboard:
                         cap=cap,
                         n=len(inv),
                         n_en=plural_en(len(inv), 'item'),
-                        detail=cargo_detail,
+                        detail=join_names(cargo_names, 10),
                     )
                 else:
                     cargo_text = t(
@@ -1403,16 +1371,16 @@ class ShipDashboard:
                     )
             else:
                 cargo_text = t('{mass} / 최대 {cap}', '{mass} / {cap} max', mass=mass, cap=cap)
-            missions = self.engine.active_missions()
+            missions, offers = self.engine.missions.active(), self.engine.missions.offers()
             m_detail = None
             if missions:
-                m_names = [_format_mission_name(m) for m in missions[:6]]
+                m_names = [mission_name(m) for m in missions]
                 m_text = t(
                     '{n}건: {names}',
                     '{n_en}: {names}',
                     n=len(missions),
                     n_en=plural_en(len(missions), 'mission'),
-                    names=', '.join(m_names),
+                    names=join_names(m_names, 6),
                 )
                 # Enter (activate) reads each mission's verified destination and remaining time;
                 # the browse value above stays concise.
@@ -1425,7 +1393,7 @@ class ShipDashboard:
                     '{n_en}: {items}',
                     n=len(missions),
                     n_en=plural_en(len(missions), 'mission'),
-                    items=' / '.join(_format_mission_detail(m, now_dt) for m in missions[:6]),
+                    items=join_names((mission_detail(m, now_dt) for m in missions), sep=' / '),
                 )
             else:
                 ep_view = getattr(ui_root, 'external_panel', None) if ui_root is not None else None
@@ -1445,8 +1413,9 @@ class ShipDashboard:
                             '{n_en}: {names}',
                             n=ep_view.active_mission_count,
                             n_en=plural_en(ep_view.active_mission_count, 'mission'),
-                            names=', '.join(ep_view.mission_titles[:6]),
+                            names=join_names(ep_view.mission_titles, 6, total=ep_view.active_mission_count),
                         )
+                        m_detail = join_names(ep_view.mission_titles, total=ep_view.active_mission_count)
                     else:
                         try:
                             from native.ui_root import format_external_panel_summary
@@ -1455,8 +1424,13 @@ class ShipDashboard:
                             m_text = pick('진행 중인 임무 기록 없음', 'No active missions recorded')
                 elif gf_val != 0 and mb_active_cnt > 0:
                     m_text = t('진행 임무 {p}', 'Active missions {p}', p=mb_prog.strip())
+                elif offers:
+                    m_text = pick('진행 중인 임무 없음', 'No active missions')
                 else:
                     m_text = pick('진행 중인 임무 기록 없음', 'No active missions recorded')
+            if offers:
+                m_detail = f'{m_detail or m_text}. {offers_line(offers, offer_detail)}'
+                m_text = f'{m_text}. {offers_line(offers, mission_name)}'
             return [
                 DashboardItem('cm.cargo', pick('화물', 'Cargo'), cargo_text, detail_text=cargo_detail),
                 DashboardItem('cm.missions', pick('임무', 'Missions'), m_text, detail_text=m_detail),
@@ -1529,6 +1503,9 @@ class ShipDashboard:
                     t('도약 후 자동 안전 회피 {state}', 'Post-jump star avoidance {state}', state=state_lbl),
                     'action',
                 ),))
+            if item.action_name == '__toggle_scoop_guidance__' and callable(self._on_toggle_scoop_guidance):
+                self._open = False  # the beacon is silent while the dashboard is open
+                return DashboardResult((self._msg(self._on_toggle_scoop_guidance(), 'action'),), opened=False)
             binding = self._lookup_binding(item.action_name, item.action_context)
             if binding is None:
                 text = t(
@@ -1559,6 +1536,10 @@ class ShipDashboard:
             topic = command.split(':', 1)[1]
             return DashboardResult((self._msg(self._quick_read(topic), f'quick_{topic}'),))
         return DashboardResult(())
+
+    def _nav_items(self, by_id: dict[str, StateEntry], *wanted: str) -> list[DashboardItem]:
+        items = {item.id: item for item in self._build_category_items('navigation', by_id=by_id)}
+        return [items[item_id] for item_id in wanted]
 
     def _quick_read(self, topic: str) -> str:
         if topic == 'help':
@@ -1602,12 +1583,11 @@ class ShipDashboard:
             items = self._build_category_items('target', by_id=by_id)
             return f'{items[1].label}: {items[1].value_text}. {items[2].label}: {items[2].value_text}'
         if topic == 'navigation':
-            items = self._build_category_items('navigation', by_id=by_id)
-            return f'{items[0].label}: {items[0].value_text}. {items[1].label}: {items[1].value_text}. {items[3].label}: {items[3].value_text}'
+            return '. '.join(f'{item.label}: {item.value_text}' for item in self._nav_items(by_id, 'nav.destination', 'nav.next_jump', 'nav.fsd'))
         if topic == 'location':
             items = self._build_category_items('summary', by_id=by_id)
-            nav_items = self._build_category_items('navigation', by_id=by_id)
-            return f'{items[3].label}: {items[3].value_text}. {nav_items[4].label}: {nav_items[4].value_text}'
+            docking, = self._nav_items(by_id, 'nav.docking')
+            return f'{items[3].label}: {items[3].value_text}. {docking.label}: {docking.value_text}'
         if topic == 'cargo':
             return self._build_category_items('cargo_missions', by_id=by_id)[0].value_text
         if topic == 'missions':
@@ -1617,5 +1597,5 @@ class ShipDashboard:
         if topic == 'comms':
             return t('최근 통신: {val}', 'Recent comms: {val}', val=self._build_category_items('target', by_id=by_id)[3].value_text)
         if topic == 'position':
-            return t('좌표: {val}', 'Coordinates: {val}', val=self._build_category_items('navigation', by_id=by_id)[5].value_text)
+            return t('좌표: {val}', 'Coordinates: {val}', val=self._nav_items(by_id, 'nav.position')[0].value_text)
         return pick('확인할 수 없는 바로 읽기 항목입니다.', 'Unknown quick-read topic.')

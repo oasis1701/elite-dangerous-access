@@ -19,6 +19,8 @@ from ..input_observation import InputEpochGate, _UIInputStamp
 from ..menu_acquisition import HostContextProof
 from ..product_provider import ProductContext, ProviderStopProof
 from ..protocol import SpeechMessage
+from .fss_polling import FssPollingMixin
+from .ground_polling import GroundPollingMixin
 from .messages import MessagesMixin
 from .monitor_polling import MonitorPollingMixin
 from .polling import PollingMixin, _HostVerificationError, _ProviderStopped
@@ -35,6 +37,8 @@ class UIProvider(
     TransitionsMixin,
     SnapshotsMixin,
     MessagesMixin,
+    FssPollingMixin,
+    GroundPollingMixin,
 ):
     """Single-worker Scaleform UI provider for menus, options, dialogs, and cockpit panels."""
 
@@ -43,11 +47,14 @@ class UIProvider(
     IDLE_POLL_SECONDS = 0.22
     SETTLE_POLL_SECONDS = 0.004
     SUBMENU_TRANSITION_CONFIRM_S = 0.12
+    # How long a row with a new number and the previous row's name is checked again before it is spoken.
+    # Our own choice: in ten sessions of play the right name was there at the next read, 0.04 to 0.06 s later.
+    LIST_ROW_CONFIRM_S = 0.08
     SUBMENU_TRANSITION_POLL_SECONDS = 0.02
     # Max consecutive deferrals of a transient cockpit empty-section fallback per input/GuiFocus
-    # epoch (~4 x 25 ms): absorbs tab-switch animation frames while keeping genuinely empty
-    # tabs responsive.
-    EMPTY_SECTION_MAX_DEFERS = 4
+    # epoch (~12 x 25 ms plus reads). A live tab switch showed no focused row until ~250 ms
+    # after 4 deferrals ran out, and was announced as 'No items' under the wrong tab name.
+    EMPTY_SECTION_MAX_DEFERS = 12
     HELD_SCROLL_POLL_SECONDS = 0.032
     ABSENT_POLL_SECONDS = 0.30
     COMPASS_POLL_SECONDS = 0.05
@@ -75,6 +82,9 @@ class UIProvider(
         self._run_id = uuid.uuid4().hex
         self._seq = 0
         self._reason = 'not_started'
+        self._last_observed_reason: str | None = None
+        self._focus_read_count: int = 0
+        self._native_status_last_error: str | None = None
         self._error_type: str | None = None
         self._proof = ProviderStopProof(
             no_attach_verified=True, recovery_required=False, detail='ui_provider_not_started',
@@ -99,6 +109,7 @@ class UIProvider(
         self._settle_retries = 0
         self._empty_defer_key: tuple | None = None
         self._empty_defer_count = 0
+        self._last_row_snapshot = None  # the last focus that was accepted, spoken or not
         self._transition_candidate_sig = None
         self._transition_candidate_since_ns: int | None = None
         self._transition_confirm_pending: bool = False
@@ -168,6 +179,9 @@ class UIProvider(
         self._last_full_orbital_ns: int | None = None
         self._docking_req_event = threading.Event()
         self._docking_done_event = threading.Event()
+        self._fss_callback = None
+        self._ground_callbacks: dict = {}
+        self._ground_interval_s = 0.15
         self._docking_monitor_enabled = False
         self._docking_monitor_callback = None
         self._docking_monitor_interval_s = 0.25
@@ -181,9 +195,24 @@ class UIProvider(
         self._last_combat_ns: int | None = None
         self._survival_req_event = threading.Event()
         self._survival_done_event = threading.Event()
-        self._survival_read_seq = 0
         self._last_survival_snapshot = None
         self._last_survival_ns: int | None = None
+        self._galaxy_map_req_event = threading.Event()
+        self._galaxy_map_done_event = threading.Event()
+        self._last_galaxy_map_snapshot = None
+        self._last_galaxy_map_ns: int | None = None
+        self._system_map_req_event = threading.Event()
+        self._system_map_done_event = threading.Event()
+        self._last_system_map_snapshot = None
+        self._last_system_map_ns: int | None = None
+        self._nav_list_req_event = threading.Event()
+        self._nav_list_done_event = threading.Event()
+        self._last_nav_list_snapshot = None
+        self._last_nav_list_ns: int | None = None
+        # For _request_fresh and _serve_request, by name: what the next reading is for, how many were begun, and the last answer.
+        self._fresh_wanted: dict[str, dict] = {}
+        self._fresh_turns: dict[str, int] = {}
+        self._fresh_answers: dict[str, tuple] = {}
         self._cs_monitor_enabled = False
         self._cs_monitor_callback = None
         self._cs_monitor_interval_s = 0.9
@@ -385,6 +414,12 @@ class UIProvider(
                 or getattr(self, '_prev_announced', None) is not None
             )
 
+    def focus_now(self):
+        """The newest reading of the focus, spoken or not. None right after a key, until it was read again."""
+        with self._lock:
+            self._wake.set()
+            return None if self._paused_for_dashboard else self._current_snapshot
+
     def in_text_input(self) -> bool:
         """True while Scaleform focus is inside an editable text-input control."""
         with self._lock:
@@ -396,7 +431,7 @@ class UIProvider(
             return
         state = gate.status()
         press_epoch = gate.ui_press_epoch() if hasattr(gate, 'ui_press_epoch') else None
-        if self._has_active_ui_locked() and press_epoch is not None:
+        if (self._has_active_ui_locked() or not self._cockpit_ui_absent_confirmed) and press_epoch is not None:
             if press_epoch != self._ui_press_epoch_seen:
                 self._ui_press_epoch_seen = press_epoch
                 self._input_epoch_seen = state['epoch']
@@ -445,6 +480,8 @@ class UIProvider(
                 'current_focus_available': available,
                 'in_text_input': self._in_text_input,
                 'reason': self._reason,
+                'last_observed_reason': self._last_observed_reason,
+                'focus_read_count': self._focus_read_count,
                 'error_type': self._error_type,
                 'text': pick(
                     '통합 Scaleform UI 핸들러가 메뉴와 조종석 패널을 안내합니다.',
@@ -453,6 +490,7 @@ class UIProvider(
                 'worker_alive': bool(self._thread and self._thread.is_alive()),
                 'native_status_live': self._last_native_status is not None,
                 'native_status_read_seq': self._native_status_read_seq,
+                'native_status_last_error': self._native_status_last_error,
                 'outfitting_root_active': self._last_outfitting_root is not None,
                 'mission_board_root_active': bool(
                     self._last_ui_root_snapshot is not None
@@ -501,6 +539,9 @@ class UIProvider(
         self._docking_done_event.set()
         self._combat_done_event.set()
         self._survival_done_event.set()
+        self._galaxy_map_done_event.set()
+        self._system_map_done_event.set()
+        self._nav_list_done_event.set()
         self._ui_root_done_event.set()
         self._ship_state_done_event.set()
         if self._input_gate is not None:
@@ -516,6 +557,8 @@ class UIProvider(
             self._orbital_monitor_callback = None
             self._docking_monitor_enabled = False
             self._docking_monitor_callback = None
+            self._fss_callback = None
+            self._ground_callbacks.clear()
             self._cs_monitor_enabled = False
             self._cs_monitor_callback = None
             self._collision_monitor_enabled = False

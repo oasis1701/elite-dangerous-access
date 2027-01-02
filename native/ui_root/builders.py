@@ -121,7 +121,7 @@ class UIRootViewBuildersMixin:
             obj_blk = raw_info.get('Objectives') if isinstance(raw_info.get('Objectives'), dict) else {}
             d_title = tr(obj_blk.get('missionTitle') or raw_info.get('missionTitle') or raw_info.get('title'))
             d_type = tr(obj_blk.get('missionType') or raw_info.get('missionType'))
-            objectives_list = self._flatten_translated_values(session, game, obj_blk.get('objectives'), max_items=6)
+            objectives_list = self._flatten_translated_values(session, game, obj_blk.get('objectives'), max_items=32)
             rewards_out: list[MissionRewardView] = []
             raw_rews = raw_info.get('Rewards')
             if isinstance(raw_rews, dict):
@@ -334,7 +334,7 @@ class UIRootViewBuildersMixin:
                             raw_en = d.get('available')
                         en = True if raw_en is None else bool(raw_en)
                         target = avail if en else unavail
-                        if lbl not in target and len(target) < 16:
+                        if lbl not in target:
                             target.append(lbl)
                         return
                 for v in d.values():
@@ -369,8 +369,6 @@ class UIRootViewBuildersMixin:
         missions_blk = tx.get('Missions') if isinstance(tx.get('Missions'), dict) else {}
         m_titles: list[str] = []
         for mv in missions_blk.values():
-            if len(m_titles) >= 12:
-                break
             if isinstance(mv, dict):
                 mt = tr(mv.get('missionTitle') or mv.get('title') or mv.get('name'))
                 if mt and mt not in m_titles:
@@ -381,9 +379,9 @@ class UIRootViewBuildersMixin:
             mdet = {}
         sel_title = tr(mdet.get('missionTitle') or mdet.get('title'))
         sel_objs = tuple(self._flatten_translated_values(
-            session, game, mdet.get('Objective') or mdet.get('Objectives') or mdet.get('Details'), max_items=4,
+            session, game, mdet.get('Objective') or mdet.get('Objectives') or mdet.get('Details'), max_items=32,
         ))
-        sel_rews = tuple(self._flatten_translated_values(session, game, mdet.get('Rewards'), max_items=4))
+        sel_rews = tuple(self._flatten_translated_values(session, game, mdet.get('Rewards'), max_items=32))
         sel_depot = ', '.join(self._flatten_translated_values(session, game, mdet.get('DepotData'), max_items=3))
         voucher_txt = ', '.join(self._flatten_translated_values(
             session, game, tx.get('VoucherDetails') or raw_ep.get('VoucherDetails'), max_items=4,
@@ -433,15 +431,6 @@ class UIRootViewBuildersMixin:
         raw_jumps = route.get('remainingJumps') if 'remainingJumps' in route else route.get('jumps')
         route_jumps = _safe_int(raw_jumps) if isinstance(raw_jumps, (int, float)) and not isinstance(raw_jumps, bool) else None
         route_dest = tr(route.get('destinationName') or route.get('destination') or route.get('finalSystem'))
-        pol_txt = ', '.join(self._flatten_translated_values(
-            session, game, sel.get('PoliticalDetails') or raw_map.get('PoliticalDetails'), max_items=4,
-        ))
-        astro_txt = ', '.join(self._flatten_translated_values(
-            session, game, sel.get('AstronomicalDetails') or raw_map.get('AstronomicalDetails'), max_items=4,
-        ))
-        pp_txt = ', '.join(self._flatten_translated_values(
-            session, game, sel.get('PowerplayDetails') or sel.get('Powerplay'), max_items=3,
-        ))
 
         def _count_dict(d: Any) -> int:
             if isinstance(d, dict):
@@ -456,12 +445,9 @@ class UIRootViewBuildersMixin:
             selected_body_name=body_name,
             route_jumps=route_jumps,
             route_destination=route_dest,
-            political_summary=pol_txt,
-            astronomical_summary=astro_txt,
             market_count=_count_dict(sel.get('MarketList') or raw_map.get('MarketList')),
             stored_ships_count=_count_dict(sel.get('StoredShips') or raw_map.get('StoredShips')),
             missions_count=_count_dict(sel.get('Missions') or raw_map.get('Missions')),
-            powerplay_summary=pp_txt,
         )
 
     def build_codex_view(
