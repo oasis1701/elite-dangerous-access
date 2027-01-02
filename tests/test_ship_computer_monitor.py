@@ -146,16 +146,16 @@ class ShipComputerMonitorTests(unittest.TestCase):
             self.assertIn('Live module faults:', summary_en)
             self.assertIn('Recent ship messages:', summary_en)
 
-        # Module coming back online clears that module's runtime fault
+        # A module that the game reports as rebooted loses its runtime fault
         alerts_on = mon.update(
             ShipComputerSnapshot(
                 log_last_index=13,
-                new_log_entries=('Supercruise Assist Online',),
+                new_log_entries=('Supercruise Assist rebooted',),
                 validated=True,
             ),
             now_mono=5.0,
         )
-        self.assertEqual([t for t, _, _ in alerts_on], ['Supercruise Assist Online'])
+        self.assertEqual([t for t, _, _ in alerts_on], ['Supercruise Assist rebooted'])
         self.assertNotIn('Supercruise Assist 비활성', mon.runtime_module_faults())
         self.assertIn('Frame Shift Drive 오작동', mon.runtime_module_faults())
 
@@ -191,7 +191,7 @@ class ShipComputerMonitorTests(unittest.TestCase):
     def test_things_outside_the_ship_that_are_destroyed_are_not_broken_modules(self):
         for text in ('Canister destroyed', 'Material destroyed', 'Mining rig 2 destroyed', 'Vessel destroyed'):
             with self.subTest(text=text):
-                self.assertEqual(translate_ship_computer_message(text, source='log'), (text, 50, 'sc:log', None))
+                self.assertEqual(translate_ship_computer_message(text, source='log'), (text, 50, 'sc:log'))
 
     def test_warnings_about_a_lost_vessel_stay_urgent_without_a_module_fault(self):
         for text in (
@@ -203,24 +203,114 @@ class ShipComputerMonitorTests(unittest.TestCase):
                 with self.subTest(text=text, verbosity=verbosity):
                     found = translate_ship_computer_message(text, source='log', verbosity=verbosity)
                     self.assertIsNotNone(found)
-                    self.assertEqual((found[0], found[1], found[3]), (text, 90, None))
+                    self.assertEqual(found[:2], (text, 90))
+                    self.assertEqual(self._after(text, verbosity=verbosity)[1], ())
 
     def test_a_destroyed_module_is_still_recorded(self):
         # The game says "<module> rendered inoperable" when one of the ship's own modules is destroyed.
-        for text, module in (('Frame Shift Drive rendered inoperable', 'Frame Shift Drive'), ('Refinery offline', 'Refinery')):
-            with self.subTest(text=text):
-                mon = ShipComputerMonitor()
-                mon.update(ShipComputerSnapshot(log_last_index=1, validated=True), now_mono=1.0)
-                alerts = mon.update(
-                    ShipComputerSnapshot(
-                        log_last_index=3, new_log_entries=(text, 'Prospector destroyed'), validated=True,
-                    ),
-                    now_mono=2.0,
-                )
+        for text, module in (
+            ('Frame Shift Drive rendered inoperable', 'Frame Shift Drive'),
+            ('4B Multi-Cannon rendered inoperable', '4B Multi-Cannon'),
+            ('Drives Offline: Zero Thrust Capability', 'Thrusters'),
+            ('Boost failed: Engines disabled', 'Thrusters'),
+            ('Frame shift cancelled: Drive disabled', 'Frame Shift Drive'),
+        ):
+            with self.subTest(text=text), use_language('en'):
+                alerts, faults = self._after(text, 'Prospector destroyed')
                 self.assertEqual([(t, p) for t, p, _ in alerts], [(text, 90), ('Prospector destroyed', 50)])
-                faults = mon.runtime_module_faults()
-                self.assertEqual(len(faults), 1)
-                self.assertTrue(faults[0].startswith(module), faults[0])
+                self.assertEqual(faults, (f'{module} inoperable',))
+
+    @staticmethod
+    def _after(*texts, verbosity='normal'):
+        """What is spoken for new lines in the ship's list of messages, and the faults that are recorded then."""
+        mon = ShipComputerMonitor()
+        mon.update(ShipComputerSnapshot(log_last_index=1, validated=True), now_mono=1.0)
+        alerts = mon.update(
+            ShipComputerSnapshot(log_last_index=1 + len(texts), new_log_entries=texts, validated=True),
+            verbosity=verbosity, now_mono=2.0,
+        )
+        return alerts, mon.runtime_module_faults()
+
+    def test_offline_and_disabled_things_that_are_no_module_are_not_recorded(self):
+        for text in (
+            'Docking Offline', 'Settlement Offline', 'Settlement Communications Offline', 'Team boarding disabled',
+            'Jo Bloggs has gone offline', 'Jo Bloggs has come online', 'Target shields offline', 'Drives Offline',
+            'Warning! Unknown System Malfunction', 'Scan disrupted',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self._after(text), ([(text, 50, 'sc:log')], ()))
+
+    def test_automatic_flight_that_stops_under_attack_stays_urgent(self):
+        for text in (
+            'Under attack, auto dock offline', 'Under attack, auto landing offline', 'Under attack, auto launch offline',
+        ):
+            for verbosity in ('normal', 'quiet'):
+                with self.subTest(text=text, verbosity=verbosity):
+                    alerts, faults = self._after(text, verbosity=verbosity)
+                    self.assertEqual([(t, p) for t, p, _ in alerts], [(text, 90)])
+                    self.assertEqual(faults, ())
+
+    def test_malfunctions_are_recorded_in_the_words_of_the_game(self):
+        # The game's text keys that start with "MALFUNCTION_", and the ones for the drive and the power plant.
+        for text, module in (
+            *((f'Pulse Laser {what}', 'Pulse Laser') for what in (
+                'malfunctioned', 'disrupted', 'jammed', 'misfire', 'overheating', 'misaligned', 'output reduced',
+                'fire control failure', 'filtration broken', 'multiple ordnance primed', 'torpedo failed to detach',
+                'auto ejected', 'jettisoning cargo',
+            )),
+            ('Power distributor scrambled', 'Power Distributor'),
+            ('Engine stabilisers disengaged', 'Thrusters'),
+            ('Power plant is malfunctioning. Output temporarily reduced', 'Power Plant'),
+            ('Frame Shift Drive Malfunction', 'Frame Shift Drive'),
+            ('Frame shift cancelled: Malfunctioning', 'Frame Shift Drive'),
+        ):
+            with self.subTest(text=text), use_language('en'):
+                alerts, faults = self._after(text)
+                self.assertEqual([t for t, _, _ in alerts], [text])
+                self.assertEqual(faults, (f'{module} malfunction',))
+                self.assertEqual(self._after(text, verbosity='quiet')[1], faults)  # also when it is not spoken
+
+    def test_a_module_that_is_back_is_taken_off_the_list(self):
+        self.assertEqual(self._after('Pulse Laser malfunctioned', 'Pulse Laser rebooted')[1], ())
+        self.assertEqual(self._after('Frame Shift Drive rendered inoperable', 'Frame Shift Drive rebooted')[1], ())
+        # The mod has its own line for the drive being ready, so this message is not spoken. It counts all the same.
+        alerts, faults = self._after('Frame Shift Drive Malfunction', 'Frame shift online')
+        self.assertEqual([t for t, _, _ in alerts], ['Frame Shift Drive Malfunction'])
+        self.assertEqual(faults, ())
+
+    def test_a_dead_module_does_not_turn_into_one_that_malfunctions(self):
+        with use_language('en'):
+            self.assertEqual(
+                self._after('Frame Shift Drive rendered inoperable', 'Frame shift cancelled: Malfunctioning')[1],
+                ('Frame Shift Drive inoperable',),
+            )
+            self.assertEqual(
+                self._after('Frame Shift Drive Malfunction', 'Frame Shift Drive rendered inoperable')[1],
+                ('Frame Shift Drive inoperable',),
+            )
+
+    def test_modules_without_power_are_named_as_such(self):
+        with use_language('en'):
+            for text in ('Power limit exceeded. Modules disabled', "Main Ship's power limit exceeded. Modules disabled"):
+                with self.subTest(text=text):
+                    alerts, faults = self._after(text)
+                    self.assertEqual([t for t, _, _ in alerts], [text])
+                    self.assertGreaterEqual(alerts[0][1], 80)
+                    self.assertEqual(faults, ('Modules disabled (power capacity exceeded)',))
+            self.assertEqual(self._after('Suit Modules Disabled')[1], ())  # the suit of a pilot on foot
+
+    def test_only_modules_out_of_action_can_be_asked_for(self):
+        mon = ShipComputerMonitor()
+        mon.update(ShipComputerSnapshot(log_last_index=1, validated=True), now_mono=1.0)
+        mon.update(
+            ShipComputerSnapshot(
+                log_last_index=3, new_log_entries=('Frame Shift Drive Malfunction', 'Thrusters rendered inoperable'), validated=True,
+            ),
+            now_mono=2.0,
+        )
+        with use_language('en'):
+            self.assertEqual(mon.runtime_module_faults(), ('Frame Shift Drive malfunction', 'Thrusters inoperable'))
+            self.assertEqual(mon.runtime_module_faults('inoperable'), ('Thrusters inoperable',))
 
     def test_notifications_alarms_flight_alarm_suppression_and_generic_safe_disengage(self):
         mon = ShipComputerMonitor()

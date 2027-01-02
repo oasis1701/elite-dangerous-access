@@ -22,6 +22,7 @@ from elite_access.runtime.dashboard_tactical_sync import DashboardTacticalSyncMi
 from elite_access.runtime.enhanced_beacon_sync import EnhancedBeaconSyncMixin
 from elite_access.runtime.monitors_tactical import TacticalMonitorsMixin
 from elite_access.runtime.radar_compass import RadarCompassMixin
+from elite_access.ship_computer_monitor import ShipComputerMonitor
 from elite_access.ui import UIProvider
 from native.ship_state.views import ShipDefenceView, ShipHeatView, ShipStateSnapshot
 
@@ -360,6 +361,17 @@ class SeamlessBeaconAndDefenceFallbackTests(unittest.TestCase):
         rt._ship_snap = ShipStateSnapshot(captured_mono=time.monotonic(), defence=ShipDefenceView(hull_ratio=0.55, shield_ratio=0.0, shields_up=False))
         rt._poll_combat_tactical_monitor()
         self.assertTrue(any(m.key.startswith('combat:withdraw_threshold') for m in rt.delivered))
+
+        # A drive that only malfunctions comes back by itself, so it is no reason to leave the fight. A dead one is.
+        for text, leave in (('Frame Shift Drive Malfunction', False), ('Frame Shift Drive rendered inoperable', True)):
+            with self.subTest(text=text):
+                hurt = _DummyTactical(snap_hi, hud_non_num)
+                hurt.ship_computer_monitor = ShipComputerMonitor()
+                hurt.ship_computer_monitor.update(SimpleNamespace(log_last_index=1), now_mono=1.0)
+                hurt.ship_computer_monitor.update(SimpleNamespace(log_last_index=2, new_log_entries=(text,)), now_mono=2.0)
+                self.assertEqual(len(hurt.ship_computer_monitor.runtime_module_faults()), 1)
+                hurt._poll_combat_tactical_monitor()
+                self.assertEqual(any(m.key.startswith('combat:withdraw_threshold') for m in hurt.delivered), leave)
 
         # 2. '/' ShipDashboard reads live ShipStateHub DefenceSystem shield & hull when HUD text is absent/non-numeric
         eng = AccessibilityEngine()

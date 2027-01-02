@@ -40,16 +40,28 @@ _MODULE_MALFUNCTION_RE = re.compile(
     r'^module\s+malfunction\s*[:\-]\s*(.+)$',
     re.IGNORECASE,
 )
-# "Destroyed" is not in here: the game says "rendered inoperable" about the ship's own modules, and
-# "destroyed" only about limpets, canisters, vessels and targets.
-_MODULE_INOPERABLE_RE = re.compile(
-    r'^(.+?)\s+(?:inoperable|offline|disabled)$',
+# The sentences the game has for the ship's own modules, from its text files for version 4.5.0.2. Words such as
+# "destroyed", "offline", "disabled" and "online" alone do not mean a module. The game also says them about limpets,
+# settlements, auto dock and friends.
+_MODULE_INOPERABLE_RE = re.compile(r'^(.+?)(?:\s+rendered)?\s+inoperable$', re.IGNORECASE)  # $ModuleDestroyed
+_MODULE_REBOOTED_RE = re.compile(r'^(.+?)\s+rebooted$', re.IGNORECASE)  # $ModuleRebooted
+_MODULE_TROUBLE_RE = re.compile(  # $MALFUNCTION_...
+    r'^(?!scan\s|alert:)(.+?)\s+(?:malfunctioned|disrupted|jammed|misfire|overheating|misaligned|output reduced|fire control failure'
+    r'|filtration broken|multiple ordnance primed|torpedo failed to detach|auto ejected|jettisoning cargo)$',
     re.IGNORECASE,
 )
-_MODULE_ONLINE_RE = re.compile(
-    r'^(.+?)\s+(?:online|restored|operational|repaired)$',
-    re.IGNORECASE,
-)
+# Sentences that name the module in other words, each with the module's name in Outfitting.
+_NAMED_MODULE_FAULTS: dict[str, tuple[str, str]] = {
+    'drives offline: zero thrust capability': ('Thrusters', 'inoperable'),
+    'boost failed: engines disabled': ('Thrusters', 'inoperable'),
+    'engine stabilisers disengaged': ('Thrusters', 'malfunction'),
+    'frame shift cancelled: drive disabled': ('Frame Shift Drive', 'inoperable'),
+    'frame shift cancelled: malfunctioning': ('Frame Shift Drive', 'malfunction'),
+    'frame shift drive malfunction': ('Frame Shift Drive', 'malfunction'),
+    'power distributor scrambled': ('Power Distributor', 'malfunction'),
+    'power plant is malfunctioning. output temporarily reduced': ('Power Plant', 'malfunction'),
+    "main ship's power plant is malfunctioning. output temporarily reduced": ('Power Plant', 'malfunction'),
+}
 _OXYGEN_MMSS_RE = re.compile(r'^(\d{1,2}):(\d{2})$')
 
 # Priority and category classification rules (longer / more-specific substrings first).
@@ -64,6 +76,7 @@ _PRIORITY_RULES: tuple[tuple[str, int, str], ...] = (
     ('warning! srv destroyed', 90, 'sc:vessel_destroyed'),
     ('will be destroyed', 90, 'sc:vessel_in_danger'),
     ('mothership is about to be destroyed', 90, 'sc:vessel_in_danger'),
+    ('under attack, auto', 90, 'sc:auto_flight_off'),
     ('canopy compromised', 80, 'sc:canopy_damaged'),
     ('canopy critical', 90, 'sc:canopy_critical'),
     ('canopy breached', 100, 'sc:canopy_breached'),
@@ -184,14 +197,6 @@ _FLIGHT_ALARM_KEYS = frozenset({
     'sc:proximity_danger',
     'sc:slow_down',
     'sc:nav_alarm',
-})
-
-# Non-module subjects that must NEVER be recorded as disabled ship modules.
-_NON_MODULE_FAULT_SUBJECTS = frozenset({
-    'ship', 'all', 'system', 'systems', 'module', 'modules',
-    'shield', 'shields', 'target', 'flight assist', 'assist', 'atmosphere', 'turret', 'srv',
-    'hardpoints', 'landing gear', 'cargo scoop', 'silent running',
-    'night vision', 'lights', 'beacon', 'wing beacon',
 })
 
 
@@ -319,9 +324,35 @@ def is_safe_disengage_text(raw: str | None) -> bool:
     return 'disengage' in low and ('press' in low or 'ready' in low)
 
 
-def _is_non_module_subject(raw_mod: str) -> bool:
-    low = raw_mod.strip().lower()
-    return not low or low in _NON_MODULE_FAULT_SUBJECTS
+def module_fault_op(raw: str | None) -> tuple[str, str, str] | None:
+    """What a message of the game says about the ship's own modules, whether or not it is spoken.
+
+    That is ``('fault', module, 'malfunction' or 'inoperable')``, ``('clear', module, '')`` when it is back, ``('clear_all', '', '')``
+    after a repair sequence, or ``None`` when the message is about something else.
+    """
+    cleaned = clean_ship_computer_text(raw)
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if _REPAIR_SEQ_RE.search(cleaned):
+        return ('clear_all', '', '')
+    if low == 'frame shift online':
+        return ('clear', 'Frame Shift Drive', '')
+    if low in _NAMED_MODULE_FAULTS:
+        return ('fault', *_NAMED_MODULE_FAULTS[low])
+    if ('power capacity exceeded' in low or 'modules disabled' in low) and not low.startswith('suit '):
+        return ('fault', '__power_exceeded__', 'power_exceeded')
+    for pattern, op, fault_kind in (
+        (_MODULE_MALFUNCTION_RE, 'fault', 'malfunction'),
+        (_MODULE_TROUBLE_RE, 'fault', 'malfunction'),
+        (_MODULE_INOPERABLE_RE, 'fault', 'inoperable'),
+        (_MODULE_REBOOTED_RE, 'clear', ''),
+    ):
+        found = pattern.match(cleaned)
+        name = _clean_module_name(found.group(1)) if found and len(found.group(1)) <= 48 else ''
+        if name:
+            return (op, name, fault_kind)
+    return None
 
 
 def _format_fault_entry(mod_name: str, fault_kind: str) -> str:
@@ -339,13 +370,10 @@ def translate_ship_computer_message(
     verbosity: str = 'normal',
     suppress_safe_disengage: bool = False,
     nearby_ship_confirmed: bool = False,
-) -> tuple[str, int, str, tuple[str, str, str] | None] | None:
-    """Classify a live ship computer HUD string into ``(verbatim_text, prio, key, fault_op)``.
+) -> tuple[str, int, str] | None:
+    """Classify a live ship computer HUD string into ``(verbatim_text, prio, key)``.
 
     Speaks the cleaned game HUD string verbatim without forced translation.
-    ``fault_op`` is ``('fault', mod_name, fault_kind)`` when a module malfunctions or goes
-    offline/inoperable, ``('clear', mod_name, '')`` when a module comes back online,
-    ``('clear_all', '', '')`` when a repair sequence succeeds, or ``None``.
     Returns ``None`` when the string should be suppressed as noise/duplicate.
     """
     cleaned = clean_ship_computer_text(raw)
@@ -355,7 +383,7 @@ def translate_ship_computer_message(
 
     if is_benign_contact_chatter(cleaned) or low in _CHATTER_TEXTS:
         if verbosity == 'verbose':
-            return (cleaned, 10, 'sc:contact', None)
+            return (cleaned, 10, 'sc:contact')
         return None
 
     # Suppress exact routine toggle / Status / Journal echoes across all sources.
@@ -363,38 +391,22 @@ def translate_ship_computer_message(
         return None
 
     if low == 'prox':
-        return (cleaned, 80, 'sc:proximity', None)
+        return (cleaned, 80, 'sc:proximity')
 
-    # Repair Sequence Success: N Modules Repaired
-    if _REPAIR_SEQ_RE.search(cleaned):
-        return (cleaned, 65, 'sc:repair_seq', ('clear_all', '', ''))
-
-    # Module Malfunction: <Module>
-    m_mal = _MODULE_MALFUNCTION_RE.match(cleaned)
-    if m_mal:
-        mod_name = _clean_module_name(m_mal.group(1))
-        if mod_name:
-            return (cleaned, 85, f'sc:mod_malfunction:{mod_name.casefold()}', ('fault', mod_name, 'malfunction'))
-        return (cleaned, 85, 'sc:mod_malfunction', None)
-
-    # <Module> Inoperable / Offline / Disabled
-    m_inop = _MODULE_INOPERABLE_RE.match(cleaned)
-    if m_inop and len(m_inop.group(1)) <= 48:
-        raw_mod = _clean_module_name(m_inop.group(1))
-        if raw_mod and not _is_non_module_subject(raw_mod):
-            return (cleaned, 90, f'sc:mod_inop:{raw_mod.casefold()}', ('fault', raw_mod, 'inoperable'))
-
-    # <Module> Online / Restored / Operational / Repaired
-    m_on = _MODULE_ONLINE_RE.match(cleaned)
-    if m_on and len(m_on.group(1)) <= 48:
-        raw_mod = _clean_module_name(m_on.group(1))
-        if raw_mod and not _is_non_module_subject(raw_mod):
-            return (cleaned, 60, f'sc:mod_online:{raw_mod.casefold()}', ('clear', raw_mod, ''))
+    op, mod_name, fault_kind = module_fault_op(cleaned) or ('', '', '')
+    if op == 'clear_all':
+        return (cleaned, 65, 'sc:repair_seq')
+    if op == 'clear':
+        return (cleaned, 60, f'sc:mod_online:{mod_name.casefold()}')
+    if fault_kind == 'inoperable':
+        return (cleaned, 90, f'sc:mod_inop:{mod_name.casefold()}')
+    if fault_kind == 'malfunction' and _MODULE_MALFUNCTION_RE.match(cleaned):
+        return (cleaned, 85, f'sc:mod_malfunction:{mod_name.casefold()}')
 
     if is_safe_disengage_text(cleaned):
         if suppress_safe_disengage:
             return None
-        return (cleaned, 80, 'flight:safe_disengage', None)
+        return (cleaned, 80, 'flight:safe_disengage')
 
     # Disruptive mass-lock during Supercruise charge (e.g. 'Frame shift inhibited by a factor of 23: disruptive mass').
     # Only attribute to a nearby ship when confirmed by live 3D radar ship contacts; otherwise stay neutral
@@ -417,7 +429,7 @@ def translate_ship_computer_message(
                     f'Mass disruption factor of {factor}, supercruise charge is severely slowed. '
                     f'Cancel FSD and move clear or high-wake to another star system',
                 )
-            return (msg, 92, 'sc:mass_inhibited', None)
+            return (msg, 92, 'sc:mass_inhibited')
         if nearby_ship_confirmed:
             msg = pick(
                 f'주변 함선 질량 방해 {factor}배로 슈퍼크루즈 충전이 느려졌습니다. 함선에서 멀어지거나 성간 도약하세요',
@@ -428,7 +440,7 @@ def translate_ship_computer_message(
                 f'질량 방해 {factor}배로 슈퍼크루즈 충전이 느려졌습니다. 멀어지거나 다른 성계로 성간 도약하세요',
                 f'Mass disruption factor of {factor}, supercruise charge slowed. Move clear or high-wake',
             )
-        return (msg, 78, 'sc:mass_inhibited', None)
+        return (msg, 78, 'sc:mass_inhibited')
 
     # FSD-blocked specific messages (e.g. 'Frame Shift Cancelled: Destination target obscured').
     if any(ctx in low for ctx in _FSD_BLOCK_CONTEXT_HINTS):
@@ -436,7 +448,7 @@ def translate_ship_computer_message(
             if needle in low:
                 if verbosity == 'quiet' and prio < 75:
                     return None
-                return (cleaned, prio, key, None)
+                return (cleaned, prio, key)
 
     for needle, prio, key in _PRIORITY_RULES:
         if needle in low:
@@ -445,17 +457,12 @@ def translate_ship_computer_message(
                 return None
             if verbosity == 'quiet' and prio < 75:
                 return None
-            fault_op = (
-                ('fault', '__power_exceeded__', 'power_exceeded')
-                if key in ('sc:power_exceeded', 'sc:modules_disabled')
-                else None
-            )
-            return (cleaned, prio, key, fault_op)
+            return (cleaned, prio, key)
 
     if verbosity == 'quiet':
         return None
     prio = 65 if source in ('middle', 'right', 'alarm', 'generic') else 50
-    return (cleaned, prio, f'sc:{source}', None)
+    return (cleaned, prio, f'sc:{source}')
 
 
 class ShipComputerMonitor:
@@ -641,10 +648,12 @@ class ShipComputerMonitor:
         """Clear runtime module-fault flags after RepairAll / RebootRepair / Docked."""
         self._runtime_faults.clear()
 
-    def runtime_module_faults(self) -> tuple[str, ...]:
+    def runtime_module_faults(self, only: str | None = None) -> tuple[str, ...]:
+        """The modules with a fault, or only those with one kind of fault, such as 'inoperable'."""
         return tuple(
             _format_fault_entry(mod_name, fault_kind)
             for mod_name, fault_kind in self._runtime_faults.values()
+            if only is None or fault_kind == only
         )
 
     def recent_messages(self, limit: int = 5) -> tuple[str, ...]:
@@ -676,16 +685,16 @@ class ShipComputerMonitor:
             )
         return '. '.join(parts)
 
-    def _apply_fault_op(self, fault_op: tuple[str, str, str] | None) -> None:
-        if fault_op is None:
-            return
-        op, mod_name, fault_kind = fault_op
+    def _note_module_fault(self, raw: str | None) -> None:
+        op, mod_name, fault_kind = module_fault_op(raw) or ('', '', '')
         if op == 'clear_all':
             self._runtime_faults.clear()
-        elif op == 'clear' and mod_name:
+        elif op == 'clear':
             self._runtime_faults.pop(mod_name.casefold(), None)
-        elif op == 'fault' and mod_name and fault_kind:
-            self._runtime_faults[mod_name.casefold()] = (mod_name, fault_kind)
+        elif op == 'fault':
+            known = self._runtime_faults.get(mod_name.casefold())
+            if fault_kind != 'malfunction' or known is None or known[1] != 'inoperable':  # a dead module stays dead
+                self._runtime_faults[mod_name.casefold()] = (mod_name, fault_kind)
 
     def _emit(
         self,
@@ -831,6 +840,7 @@ class ShipComputerMonitor:
             if type(curr_idx) is int:
                 self._last_log_index = curr_idx
             for raw in new_entries:
+                self._note_module_fault(raw)
                 tr = translate_ship_computer_message(
                     raw, source='log', verbosity=verbosity,
                     suppress_safe_disengage=suppress_safe_disengage,
@@ -838,10 +848,9 @@ class ShipComputerMonitor:
                 )
                 if tr is None:
                     continue
-                msg_text, prio, key, fault_op = tr
+                msg_text, prio, key = tr
                 if key in ('sc:proximity', 'sc:impact'):
                     saw_prox_or_impact_text = True
-                self._apply_fault_op(fault_op)
                 if self._scanner_echoes.is_echo(clean_ship_computer_text(raw), now):
                     continue
                 self._emit(
@@ -856,6 +865,7 @@ class ShipComputerMonitor:
         if mid_raw:
             if mid_raw != self._last_middle_text:
                 self._last_middle_text = mid_raw
+                self._note_module_fault(mid_raw)
                 tr = translate_ship_computer_message(
                     mid_raw, source='middle', verbosity=verbosity,
                     suppress_safe_disengage=suppress_safe_disengage,
@@ -864,7 +874,6 @@ class ShipComputerMonitor:
                 if tr is not None:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
-                    self._apply_fault_op(tr[3])
                     spoken = self._emit(
                         alerts, tr[0], max(tr[1], 65), tr[2], now,
                         raw_text=mid_raw,
@@ -880,6 +889,7 @@ class ShipComputerMonitor:
         if right_raw:
             if right_raw != self._last_right_text:
                 self._last_right_text = right_raw
+                self._note_module_fault(right_raw)
                 tr = translate_ship_computer_message(
                     right_raw, source='right', verbosity=verbosity,
                     suppress_safe_disengage=suppress_safe_disengage,
@@ -888,7 +898,6 @@ class ShipComputerMonitor:
                 if tr is not None:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
-                    self._apply_fault_op(tr[3])
                     spoken = self._emit(
                         alerts, tr[0], max(tr[1], 65), tr[2], now,
                         raw_text=right_raw,
@@ -905,6 +914,7 @@ class ShipComputerMonitor:
         if alarm_raw:
             if alarm_raw != self._last_alarm_text:
                 self._last_alarm_text = alarm_raw
+                self._note_module_fault(alarm_raw)
                 tr = translate_ship_computer_message(
                     alarm_raw, source='alarm', verbosity=verbosity,
                     suppress_safe_disengage=suppress_safe_disengage,
@@ -913,7 +923,6 @@ class ShipComputerMonitor:
                 if tr is not None:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
-                    self._apply_fault_op(tr[3])
                     if tr[2] == 'sc:proximity' and prox_state >= 2 and self._prox_episode_max_level == 1:
                         # Escalation from Level 1 -> Level 2 speaks a distinct danger cue.
                         self._emit(
@@ -938,6 +947,7 @@ class ShipComputerMonitor:
         if flight_alarm_raw:
             if flight_alarm_raw != self._last_flight_alarm_text:
                 self._last_flight_alarm_text = flight_alarm_raw
+                self._note_module_fault(flight_alarm_raw)
                 tr = translate_ship_computer_message(
                     flight_alarm_raw, source='flight_alarm', verbosity=verbosity,
                     suppress_safe_disengage=suppress_safe_disengage,
@@ -946,7 +956,6 @@ class ShipComputerMonitor:
                 if tr is not None:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
-                    self._apply_fault_op(tr[3])
                     self._emit(
                         alerts, tr[0], max(tr[1], 75), tr[2], now,
                         raw_text=flight_alarm_raw,
@@ -960,6 +969,7 @@ class ShipComputerMonitor:
         if generic_raw:
             if generic_raw != self._last_generic_text:
                 self._last_generic_text = generic_raw
+                self._note_module_fault(generic_raw)
                 tr = translate_ship_computer_message(
                     generic_raw, source='generic', verbosity=verbosity,
                     suppress_safe_disengage=suppress_safe_disengage,
@@ -968,7 +978,6 @@ class ShipComputerMonitor:
                 if tr is not None:
                     if tr[2] in ('sc:proximity', 'sc:impact'):
                         saw_prox_or_impact_text = True
-                    self._apply_fault_op(tr[3])
                     self._emit(
                         alerts, tr[0], tr[1], tr[2], now,
                         raw_text=generic_raw,

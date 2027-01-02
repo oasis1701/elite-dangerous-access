@@ -741,7 +741,7 @@ class TacticalMonitorsMixin:
         if sc_mon is not None and hasattr(sc_mon, 'runtime_module_faults'):
             active_faults = tuple(
                 fault.strip()
-                for fault in sc_mon.runtime_module_faults()
+                for fault in sc_mon.runtime_module_faults('inoperable')  # a module that only malfunctions comes back by itself
                 if isinstance(fault, str) and fault.strip()
             )
 
