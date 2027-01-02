@@ -69,8 +69,12 @@ class RouteEndReader:
         self._looks = 0
 
     def invalidate(self) -> None:
-        self._registry.invalidate()
+        self.forget_places()
         self._end = None
+
+    def forget_places(self) -> None:
+        """Look for the components again, but keep the end and its name, which were not wrong."""
+        self._registry.invalidate()
 
     def read_in_packet(self, session: Any, game: dict[str, Any], *, build_id: str) -> End | None:
         """The numbers of the end, or None when they can't be read."""

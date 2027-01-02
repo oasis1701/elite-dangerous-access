@@ -282,7 +282,6 @@ def parse_inventory_modules_view(
     *,
     ship_snapshot: Any = None,
     status_snapshot: Any = None,
-    entity_ctx: Any = None,
     native_modules: tuple[ModuleItemView, ...] | None = None,
     native_cargo_items: tuple[CargoItemView, ...] | None = None,
     prev: InventoryModulesView | None = None,
@@ -386,7 +385,6 @@ def parse_inventory_modules_view(
     ship_id_view = getattr(ship_snapshot, 'identity', None) if ship_snapshot is not None else None
     ship_type = (
         parse_clean_text(getattr(ship_id_view, 'ship_type', ''))
-        or parse_clean_text(getattr(entity_ctx, 'ship_type', ''))
         or parse_clean_text(ship_st.get('shipType') or ship_st.get('type'))
         or (prev.ship_type if prev is not None else '')
     )

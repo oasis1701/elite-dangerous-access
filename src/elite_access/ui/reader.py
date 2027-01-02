@@ -417,7 +417,8 @@ class _DefaultScaleformReader:
         events = hub.drain_events()
         if snap is None and not events:
             return None
-        return snap, events, time.monotonic_ns()
+        # After a failed reading the hub returns the snapshot from before, which must not pass for a new one.
+        return snap, events, time.monotonic_ns() if snap is None else int(snap.captured_mono * 1_000_000_000)
 
     def read_galaxy_map(self, context: ProductContext, **wanted):
         """Read the camera of the Galaxy Map and the stars around a place."""

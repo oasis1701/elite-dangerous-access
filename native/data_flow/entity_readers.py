@@ -1,8 +1,8 @@
 """Always-on 1-hop Cobra pool readers for non-ship game context (zero UI menus required).
 
 Reads live verified Cobra component singletons directly via ``CobraPoolRegistry`` so
-``DataFlowHub`` retains current star system, docked station metadata, commander name,
-and ship archetype even while flying in cockpit with no Scaleform menu mounted.
+``DataFlowHub`` retains current star system, docked station metadata and commander name
+even while flying in cockpit with no Scaleform menu mounted.
 """
 from __future__ import annotations
 
@@ -81,15 +81,14 @@ _NSMC_READ_SIZE = 0x1B0
 _SMH_SYSTEM_OFF = 0x0F0
 _SMH_READ_SIZE = 0x110
 
+# The object is 0x228 bytes long on b1e9c86c, and the next one follows it, so nothing may be read further on.
 _MPC_STATION_ID_OFF = 0x188
-_MPC_SHIP_SIG_OFF = 0x3B0
-_MPC_READ_SIZE = 0x3D0
+_MPC_READ_SIZE = 0x190
 
 _PM_COMMANDER_OFF = 0x210
 _PM_READ_SIZE = 0x230
 
 _RE_STATION_ID = re.compile(r'^station:(\d+)$')
-_RE_LOCAL_SHIP_SIG = re.compile(r'^localplayer_ship:([^:]+):([A-Za-z0-9_]+?)(?:-[^:]+)?:')
 _RE_SIMPLE_GOV_ECON = re.compile(r'^\$(?:government|economy)_([A-Za-z0-9_]+);?$')
 _RE_STATION_TYPE_TOK = re.compile(r'^\$([A-Za-z0-9_]+)_NAME;?$')
 
@@ -104,16 +103,6 @@ def parse_station_market_id(raw: str) -> int | None:
         return int(m.group(1))
     except ValueError:
         return None
-
-
-def parse_localplayer_ship_signature(raw: str) -> tuple[str, str]:
-    """Parse ``localplayer_ship:<CMDR>:<ship_type>-<mode>:<id>`` -> ``(cmdr, ship_type)``."""
-    if not raw:
-        return '', ''
-    m = _RE_LOCAL_SHIP_SIG.match(raw.strip())
-    if not m:
-        return '', ''
-    return m.group(1).strip(), m.group(2).strip()
 
 
 def clean_named_token(raw: str) -> str:
@@ -144,7 +133,6 @@ class NativeEntityContext:
     station_government: str = ''
     station_economy: str = ''
     station_market_id: int | None = None
-    ship_type: str = ''
     active_pools: tuple[str, ...] = ()
 
 
@@ -214,7 +202,6 @@ class NativeEntityContextReader:
         station_government = ''
         station_economy = ''
         station_market_id: int | None = None
-        ship_type = ''
 
         # 1. CockpitServicesActivity -> station name, star system, faction/gov/econ/type
         csa = _read_comp('CockpitServicesActivity', _CSA_READ_SIZE)
@@ -248,16 +235,11 @@ class NativeEntityContextReader:
             if smh is not None:
                 star_system = _parse_system_name_token(_ref_str(smh[0], smh[1], _SMH_SYSTEM_OFF, 96))
 
-        # 4. MissionProgressionComponent -> market id, commander name & ship type signature
+        # 4. MissionProgressionComponent -> market id
         mpc = _read_comp('MissionProgressionComponent', _MPC_READ_SIZE)
         if mpc is not None:
             inst, buf = mpc
             station_market_id = parse_station_market_id(_ref_str(inst, buf, _MPC_STATION_ID_OFF, 64))
-            cmdr_sig, ship_sig = parse_localplayer_ship_signature(_ref_str(inst, buf, _MPC_SHIP_SIG_OFF, 144))
-            if cmdr_sig:
-                commander_name = cmdr_sig
-            if ship_sig:
-                ship_type = ship_sig
 
         # 5. PlayerManager -> authoritative always-on commander name
         pm = _read_comp('PlayerManager', _PM_READ_SIZE)
@@ -275,6 +257,5 @@ class NativeEntityContextReader:
             station_government=station_government,
             station_economy=station_economy,
             station_market_id=station_market_id,
-            ship_type=ship_type,
             active_pools=tuple(sorted(active.keys())),
         )

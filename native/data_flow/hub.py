@@ -9,6 +9,7 @@ from typing import Any
 from elite_access.native_client import NativeReadError
 from native.datastore_bridge import DataStoreBridge
 from native.menu_watch_probe import PacketAnchorChanged
+from native.scaleform.cuts import note_limit
 from native.status_bridge import LiveStatusSnapshot, NativeStatusBridge
 
 from .datastore_views import (
@@ -57,6 +58,8 @@ _ROOT_SUBTREE_DEPTH: dict[str, int] = {
     'StarportMenu': 2,
     'ServerStatus': 2,
 }
+# One or two failures in a row are normal when the game moves things. More go into the session log (our own choice).
+_FAILED_READS_TO_NOTE = 3
 
 
 class DataFlowHub:
@@ -99,14 +102,18 @@ class DataFlowHub:
         self._prev_hull_bucket: int | None = None
         self._events: deque[DataFlowEvent] = deque(maxlen=128)
         self._zero_frame_drops: int = 0
+        self._failed_reads: int = 0  # in a row
+
+    def _forget_places(self) -> None:
+        """Look for everything that is read in the one packet again, because its places move and go."""
+        for part in (self.datastore, self.entity_reader, self.loadout_reader, self.mission_reader, self.route_reader):
+            part.invalidate()
+        self.route_end_reader.forget_places()
 
     def invalidate(self) -> None:
-        self.datastore.invalidate()
+        self._forget_places()
+        self._failed_reads = 0
         self.status_bridge.invalidate()
-        self.entity_reader.invalidate()
-        self.loadout_reader.invalidate()
-        self.mission_reader.invalidate()
-        self.route_reader.invalidate()
         self.galaxy_map_reader.invalidate()
         self.system_map_reader.invalidate()
         self.route_end_reader.invalidate()
@@ -538,13 +545,10 @@ class DataFlowHub:
             end_res = end_fn() if callable(end_fn) else None
             packet_open = False
             if isinstance(end_res, dict) and end_res.get('validated', True) is not True:
-                self.loadout_reader.invalidate()
-                self.route_reader.invalidate()
-                return self._latest
-        except (PacketAnchorChanged, NativeReadError, ValueError, KeyError):
-            self.loadout_reader.invalidate()
-            self.route_reader.invalidate()
-            return self._latest
+                return self._read_failed('end of the packet')
+        except (PacketAnchorChanged, NativeReadError, ValueError, KeyError) as exc:
+            inside = exc.__traceback__.tb_next if exc.__traceback__ is not None else None
+            return self._read_failed(inside.tb_frame.f_code.co_qualname if inside is not None else 'read_snapshot')
         finally:
             if packet_open and getattr(session, 'packet_id', None) is not None:
                 discard = getattr(session, 'discard', None)
@@ -554,6 +558,7 @@ class DataFlowHub:
                     except Exception:
                         pass
 
+        self._failed_reads = 0
         # Commit staged subtree updates/evictions atomically only after packet validation.
         for ctx_name in evicted_roots:
             self._cached_subtrees.pop(ctx_name, None)
@@ -589,7 +594,6 @@ class DataFlowHub:
             _cached('CommanderMenuData'),
             ship_snapshot=ship_snapshot,
             status_snapshot=eff_status,
-            entity_ctx=entity_ctx,
             native_modules=native_modules,
             native_cargo_items=native_cargo_items,
             prev=(prev.inventory_modules if prev is not None else None),
@@ -624,6 +628,14 @@ class DataFlowHub:
         self._emit_deltas(prev, snap, ship_snapshot=ship_snapshot, status_snapshot=eff_status, now_mono=now)
         self._latest = snap
         return snap
+
+    def _read_failed(self, part: str) -> DataFlowSnapshot | None:
+        """Keep the snapshot from before. Whoever gets it can tell by ``captured_mono`` how old it is."""
+        self._forget_places()
+        self._failed_reads += 1
+        if self._failed_reads == _FAILED_READS_TO_NOTE:
+            note_limit('reader_failed', {'name': f'DataFlowHub: {part}'}, 0)
+        return self._latest
 
     def read_system_map(self, session, game: dict[str, Any] | None):
         """Read the open System Map (fail-closed by build)."""
