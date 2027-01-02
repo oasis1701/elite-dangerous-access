@@ -189,12 +189,10 @@ _FLIGHT_ALARM_KEYS = frozenset({
 # Non-module subjects that must NEVER be recorded as disabled ship modules.
 _NON_MODULE_FAULT_SUBJECTS = frozenset({
     'ship', 'all', 'system', 'systems', 'module', 'modules',
-    'shield', 'shields', 'target', 'limpet', 'drone', 'fighter',
-    'skimmer', 'flight assist', 'assist', 'atmosphere', 'turret', 'srv',
+    'shield', 'shields', 'target', 'flight assist', 'assist', 'atmosphere', 'turret', 'srv',
     'hardpoints', 'landing gear', 'cargo scoop', 'silent running',
     'night vision', 'lights', 'beacon', 'wing beacon',
 })
-_NON_MODULE_FAULT_SUFFIXES = (' limpet', ' drone', ' fighter', ' skimmer')
 
 
 def clean_ship_computer_text(raw: str | None) -> str | None:
@@ -323,9 +321,7 @@ def is_safe_disengage_text(raw: str | None) -> bool:
 
 def _is_non_module_subject(raw_mod: str) -> bool:
     low = raw_mod.strip().lower()
-    if not low or low in _NON_MODULE_FAULT_SUBJECTS:
-        return True
-    return any(low.endswith(sfx) for sfx in _NON_MODULE_FAULT_SUFFIXES)
+    return not low or low in _NON_MODULE_FAULT_SUBJECTS
 
 
 def _format_fault_entry(mod_name: str, fault_kind: str) -> str:
